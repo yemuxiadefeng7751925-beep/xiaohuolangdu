@@ -5,6 +5,7 @@
 import hashlib
 import json
 import logging
+import os
 import time
 import zlib
 from pathlib import Path
@@ -142,3 +143,56 @@ def synth_chapter(work: Path, chapter: dict, doc: dict, voice: str, adapter,
     atomic_write_json(marker_path(work, idx), marker)
     log.info(f"章节合成完成 | 第{idx}章 {chapter.get('title', '')[:20]} | {marker['duration_s']}s | {len(parts)} 段（新合成 {seg_total}）")
     return marker
+
+
+# ---------------- 逐条朗读（网页“直接朗读”：按句子条目取 WAV，边合成边听，不必等整章/MP3） ----------------
+def live_dir(work: Path) -> Path:
+    d = work / "live"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def line_key(engine: str, voice: str, line: dict) -> str:
+    raw = "\u241f".join(["line", f"v{SYNTH_VER}", engine, str(voice),
+                         (line.get("emotion") or "").strip(), line.get("text", "")])
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def line_audio_path(work: Path, idx: int, li: int, line: dict, voice: str, engine: str) -> Path:
+    """单条朗读音频的缓存路径：章节+条目序号+文本/情绪/音色 hash，改稿或换音色自动变新文件。"""
+    return live_dir(work) / f"ch{idx:04d}_{li:04d}_{line_key(engine, voice, line)}.wav"
+
+
+def synth_line(work: Path, idx: int, li: int, line: dict, voice: str, adapter) -> Path:
+    """合成一条朗读条目（text+emotion）为一个 WAV：段级走 wav 缓存，整条拼好后再缓存。
+    首次约 1~3 秒/句，之后命中缓存直接返回。"""
+    out = line_audio_path(work, idx, li, line, voice, adapter.name)
+    if out.exists() and out.stat().st_size > 44:
+        return out
+    emotion = (line.get("emotion") or config.DEFAULT_EMOTION).strip()
+    text = strip_for_tts(line.get("text", ""))
+    if not text:
+        raise TTSError("该条没有可朗读的文字")
+    seed = voice_seed(adapter.name, voice)
+    cap_fn = getattr(adapter, "max_seconds_for", None)
+    cache = wav_cache_dir(work)
+    segs = split_sentences(text, config.TTS_MAX_CHARS)
+    parts: list[Path] = []
+    gaps: list[int] = []
+    for si, seg in enumerate(segs):
+        key = seg_key(adapter.name, seg, voice, emotion, seed)
+        wpath = cache / f"{key}.wav"
+        if not wpath.exists():
+            raw = _synth_retry(adapter, seg, voice, emotion, seed)
+            normalize_wav(raw, wpath)
+            if cap_fn is not None:
+                cap = float(cap_fn(seg))
+                if wav_duration(wpath) >= cap - 0.06:
+                    fade_out_tail(wpath, 80)
+                    log.warning(f"单段触及时长上限被截断：{cap}s | 文本 {seg[:30]!r}")
+        parts.append(wpath)
+        gaps.append(SEG_GAP_MS if si < len(segs) - 1 else 0)
+    if not parts:
+        raise TTSError("该条没有可朗读的文字")
+    concat_wavs(parts, gaps, out, lead_ms=60, tail_ms=120)
+    return out

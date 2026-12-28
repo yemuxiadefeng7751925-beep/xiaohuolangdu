@@ -361,6 +361,68 @@ async def api_chapter_save(bid: str, idx: int, request: Request):
     return {"ok": True, "lines": len(new_lines)}
 
 
+# ---------------- 直接朗读（逐条取 WAV）+ 朗读断点 ----------------
+_live_lock = threading.Lock()  # 逐条合成串行化：同一句被并发请求、或与 concat 临时文件冲突时只合成一次
+
+
+@app.get("/api/book/{bid}/chapter/{idx}/line/{li}/audio")
+def api_line_audio(bid: str, idx: int, li: int):
+    """直接朗读：返回单条（句）朗读的 WAV。首次现合成（约 1~3 秒），之后按内容 hash 命中缓存。"""
+    if not library.get_meta(bid):
+        return _err("找不到这本书（先打开书）", 404)
+    j = pipeline.runner.job
+    if j and j.status == "running":
+        return _err("有任务正在运行，等它结束或先停止任务再朗读", 409)
+    wd = library.work_dir(bid)
+    doc = annotate.load_script(wd, idx)
+    if not doc:
+        return _err("本章还没有情绪稿：先点【只标注情绪】或【批量生成有声书】", 409)
+    lines = doc.get("lines") or []
+    if li < 0 or li >= len(lines):
+        return _err(f"条目超出范围（0~{len(lines) - 1}）", 404)
+    adapter = get_adapter()
+    voice = library.book_voice(bid)
+    with _live_lock:
+        ok, h = adapter.health()
+        if not ok:
+            ok2, msg, _ = modelctl.ensure_tts(None)
+            if not ok2:
+                logger.error(f"直接朗读：语音服务启动失败 | {msg}")
+                return _err(f"语音服务启动失败：{msg}", 500)
+        try:
+            path = synth.synth_line(wd, idx, li, lines[li], voice, adapter)
+        except Exception as e:
+            logger.exception(f"直接朗读：逐条合成失败 | 第{idx}章 第{li}条")
+            return _err(f"合成失败：{type(e).__name__}: {e}", 500)
+    return FileResponse(path, media_type="audio/wav", filename=path.name,
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/book/{bid}/progress")
+def api_get_progress(bid: str):
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    return {"progress": library.load_progress(bid)}
+
+
+@app.post("/api/book/{bid}/progress")
+async def api_set_progress(bid: str, request: Request):
+    """保存朗读断点：{chapter, line}（章节号 + 条目序号）。"""
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    body = await request.json() if await request.body() else {}
+    try:
+        ch = int(body.get("chapter"))
+        li = int(body.get("line", 0))
+    except (TypeError, ValueError):
+        return _err("chapter / line 必须是整数")
+    if ch < 0 or li < 0:
+        return _err("chapter / line 不能为负")
+    if not any(int(c["index"]) == ch for c in library.load_chapters(bid)):
+        return _err(f"章节 {ch} 不存在", 404)
+    return {"ok": True, "progress": library.save_progress(bid, ch, li)}
+
+
 # ---------------- 阶段任务 ----------------
 def _chapters_param(body: dict):
     chs = body.get("chapters")

@@ -326,6 +326,32 @@ def outputs_for(bid: str) -> list[dict]:
     return res
 
 
+def load_progress(bid: str) -> dict | None:
+    """网页“直接朗读”的断点：work/<bid>/progress.json = {chapter, line, ts}。"""
+    p = work_dir(bid) / "progress.json"
+    if not p.exists():
+        return None
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(d, dict) and isinstance(d.get("chapter"), int) and isinstance(d.get("line"), int):
+            return {"chapter": d["chapter"], "line": max(0, d["line"]), "ts": d.get("ts", 0)}
+    except Exception:
+        pass
+    return None
+
+
+def save_progress(bid: str, chapter: int, line: int) -> dict:
+    """原子写朗读断点（先写临时文件再替换，避免半截 JSON）。"""
+    wd = work_dir(bid)
+    wd.mkdir(parents=True, exist_ok=True)
+    d = {"chapter": int(chapter), "line": max(0, int(line)), "ts": time.time()}
+    p = wd / "progress.json"
+    tmp = p.with_name("progress.json.tmp")
+    tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, p)
+    return d
+
+
 def book_detail(bid: str) -> dict:
     meta = get_meta(bid)
     if not meta:
@@ -371,5 +397,6 @@ def book_detail(bid: str) -> dict:
                     "est_script_s": round((total_chars - script_chars) / 11),
                     "est_tts_s": round((script_chars - synth_chars) / 11)},
         "voice": book_voice(bid),
+        "progress": load_progress(bid),
         "outputs": outputs_for(bid),
     }

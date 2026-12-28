@@ -65,6 +65,9 @@
   .dl{display:inline-flex;gap:6px;align-items:center;padding:3px 11px;border:1px solid rgba(52,211,153,.45);border-radius:999px;color:#b8f5dd;text-decoration:none;font-size:12px}
   .dl:hover{background:rgba(52,211,153,.14)}
   .ctrlbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:9px 18px;border-bottom:1px solid var(--line);background:rgba(8,13,24,.35)}
+  .playerbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:9px 18px;border-bottom:1px solid var(--line);background:linear-gradient(90deg,rgba(79,124,255,.16),rgba(34,211,238,.07))}
+  .playerbar button.big{padding:7px 20px}
+  .playerbar #playInfo{font-size:13px;color:var(--text)}
   .ctrlbar label{font-size:12px;color:var(--muted);display:inline-flex;gap:4px;align-items:center;white-space:nowrap}
   .ctrlbar select{max-width:220px}
   .jobbox{margin:8px 18px 4px;padding:9px 14px;border:1px solid rgba(251,191,36,.35);border-radius:12px;background:var(--panel)}
@@ -159,12 +162,20 @@
         </div>
         <div class="statline" id="bkStats"></div>
       </div>
+      <div class="playerbar">
+        <button class="primary big" id="btnPlay" onclick="togglePlay()">▶ 开始朗读</button>
+        <button id="btnPlayStop" onclick="stopPlay()" disabled>⏹ 停止朗读</button>
+        <span id="playInfo">从第 1 条开始朗读</span>
+        <span class="spacer"></span>
+        <span class="muted" id="playStatus"></span>
+      </div>
       <div class="ctrlbar">
-        <button class="primary big" id="btnAuto" onclick="runAuto()">▶ 一键朗读</button>
+        <button class="primary big" id="btnAuto" onclick="runAuto()" title="对已勾选的章节：标注情绪 → 合成语音 → 封装成 M4B/MP3">⚡ 批量生成有声书</button>
         <span class="muted" id="voiceInfo"></span>
         <label><input type="checkbox" id="fmtM4b" checked> M4B</label>
         <label><input type="checkbox" id="fmtMp3"> MP3</label>
         <label><input type="checkbox" id="forceAll"> 强制重做</label>
+        <span class="muted" id="selInfo"></span>
         <span class="spacer"></span>
         <button id="btnScript" onclick="runStep('script')">只标注情绪</button>
         <button id="btnTts" onclick="runStep('tts')">只合成语音</button>
@@ -215,7 +226,8 @@
 const PID = Math.random().toString(36).slice(2) + Date.now().toString(36);
 const EMOTIONS = "平静,温柔,低沉,悲伤,愤怒,激动,急促,惊讶,恐惧,高兴,压抑,慵懒,哭泣,笑声,嘲弄,冷淡,焦急,不安,委屈,倔强,无奈,宠溺,怜爱,深情,得意,调侃,命令,哀求,哽咽,叹息,沉吟,耳语,暧昧,魅惑,娇媚,娇羞,挑逗,撩拨,轻佻,痴迷,迷离,动情,难耐,渴望,喘息,沙哑,气声,克制,隐忍,占有欲,霸道,顺从,迎合,羞恼,嗔怒,冷笑,嘲讽,羞辱,难堪,屈辱,抗拒,挣扎,惊恐,绝望,麻木,冷漠,决绝,不甘".split(",");
 const S = {ov:null, bid:null, book:null, tab:'chapters', lib:{q:'', offset:0, limit:60, total:0, items:[]},
-           logSrc:null, edit:null, lastDetailPull:0, prevJobStatus:null, detailBusy:false};
+           logSrc:null, edit:null, lastDetailPull:0, prevJobStatus:null, detailBusy:false,
+           sel:null, selBid:null};  // sel=null 表示全选；否则为勾选的章节号集合
 const STATE_TXT = {ready:'就绪', starting:'加载中', loading:'加载中', down:'未启动', stopped:'未启动', error:'出错'};
 
 function $(id){ return document.getElementById(id); }
@@ -299,20 +311,24 @@ function renderBooks(){
 async function openBook(bid){
   try{
     const d = await api('/api/book/' + encodeURIComponent(bid));
-    S.bid = bid; S.book = d;
-    localStorage.setItem('nr_lite_bid', bid);
-    showBook();
+    setBook(bid, d);
     if(S.tab === 'logs') loadLog(S.logSrc || 'job');
   }catch(e){ toast(e.message); }
+}
+function setBook(bid, d){
+  if(S.bid !== bid) stopPlay(false);   // 换书：停掉上一本书的朗读
+  S.bid = bid; S.book = d;
+  if(S.selBid !== bid){ S.selBid = bid; S.sel = null; }  // 新书默认全选
+  localStorage.setItem('nr_lite_bid', bid);
+  showBook();
 }
 async function openPath(){
   const path = $('pathInput').value.trim();
   if(!path){ toast('请先填写文件路径'); return; }
   try{
     const d = await api('/api/books/open', {method:'POST', body: JSON.stringify({path})});
-    S.bid = d.meta.id; S.book = d;
-    localStorage.setItem('nr_lite_bid', S.bid);
-    showBook(); refreshBooks(false);
+    setBook(d.meta.id, d);
+    refreshBooks(false);
   }catch(e){ toast(e.message); }
 }
 async function uploadFile(inp){
@@ -322,9 +338,8 @@ async function uploadFile(inp){
     const r = await fetch('/api/books/upload', {method:'POST', body: fd});
     const d = await r.json();
     if(!r.ok) throw new Error(d.error || '上传失败');
-    S.bid = d.meta.id; S.book = d;
-    localStorage.setItem('nr_lite_bid', S.bid);
-    showBook(); refreshBooks(false);
+    setBook(d.meta.id, d);
+    refreshBooks(false);
     toast('已导入：' + d.meta.title);
   }catch(e){ toast(e.message); }
   inp.value = '';
@@ -356,6 +371,7 @@ function renderBook(){
   const rows = d.chapters.map(c => {
     const run = S.ov && S.ov.job && S.ov.job.status === 'running' && S.ov.job.book_id === S.bid && S.ov.job.chapter_index === c.index;
     return `<tr class="${run?'run':''}">
+      <td><input type="checkbox" ${isSel(c.index) ? 'checked' : ''} onclick="toggleOne(${c.index}, this.checked)"></td>
       <td>${c.index}</td>
       <td>${esc(c.title)}</td>
       <td>${c.chars}</td>
@@ -372,9 +388,35 @@ function renderBook(){
     </tr>`;
   }).join('');
   $('panelChapters').innerHTML = `<table><thead><tr>
+      <th style="width:26px"><input type="checkbox" id="chkAll" onclick="toggleAll(this.checked)" title="全选/全不选"></th>
       <th>章号</th><th>章节名</th><th>字数</th><th>块</th><th>条目</th><th>情绪标注</th><th>语音合成</th><th>时长</th><th>操作</th>
-    </tr></thead><tbody>${rows || '<tr><td colspan="9" class="muted">没有章节</td></tr>'}</tbody></table>`;
+    </tr></thead><tbody>${rows || '<tr><td colspan="10" class="muted">没有章节</td></tr>'}</tbody></table>`;
+  const all = d.chapters.map(c => c.index);
+  const selCount = all.filter(i => isSel(i)).length;
+  const chkAll = $('chkAll');
+  if(chkAll){ chkAll.checked = all.length > 0 && selCount === all.length; chkAll.indeterminate = selCount > 0 && selCount < all.length; }
+  const si = $('selInfo'); if(si) si.textContent = `已勾选 ${selCount}/${all.length} 章`;
+  updatePlayInfo();
   applyJobState(S.ov && S.ov.job);
+}
+
+/* ---------------- 章节勾选 ---------------- */
+function isSel(idx){ return S.sel === null ? true : S.sel.has(idx); }
+function allIndices(){ return ((S.book && S.book.chapters) || []).map(c => c.index); }
+function selIndices(){ return allIndices().filter(i => isSel(i)); }
+function chaptersParam(){
+  const all = allIndices(), sel = selIndices();
+  if(sel.length === all.length) return null;   // 全部勾选 = 整本（null 表示全部）
+  return sel;
+}
+function toggleAll(checked){
+  S.sel = checked ? null : new Set();   // 勾选只影响批量生成的范围，不影响正在进行的朗读
+  renderBook();
+}
+function toggleOne(idx, checked){
+  if(S.sel === null) S.sel = new Set(allIndices());
+  if(checked) S.sel.add(idx); else S.sel.delete(idx);
+  renderBook();
 }
 
 function fmts(){
@@ -383,6 +425,7 @@ function fmts(){
 }
 async function startJob(kind, body){
   if(!S.bid) return;
+  stopPlay(false);   // 任务与直接朗读共用模型/显存：开任务前先停朗读
   try{
     const r = await api(`/api/book/${S.bid}/${kind}`, {method:'POST', body: JSON.stringify(body||{})});
     if(!r.ok) throw new Error(r.message || '启动失败');
@@ -390,10 +433,12 @@ async function startJob(kind, body){
   }catch(e){ toast(e.message); }
 }
 function runAuto(){
-  startJob('auto', {formats: fmts(), force_script: $('forceAll').checked, force_tts: $('forceAll').checked});
+  if(!selIndices().length){ toast('请先在章节列表里勾选要处理的章节'); return; }
+  startJob('auto', {formats: fmts(), chapters: chaptersParam(), force_script: $('forceAll').checked, force_tts: $('forceAll').checked});
 }
 function runStep(kind){
-  startJob(kind, {formats: fmts(), force: $('forceAll').checked});
+  if(!selIndices().length){ toast('请先在章节列表里勾选要处理的章节'); return; }
+  startJob(kind, {formats: fmts(), chapters: chaptersParam(), force: $('forceAll').checked});
 }
 function redoScript(idx){
   startJob('script', {chapters:[idx], force:true});
@@ -405,6 +450,154 @@ function config_voice_default(){ return (S.ov && S.ov.voice_default) || 'Serena'
 function applyJobState(job){
   const running = !!(job && job.status === 'running');
   ['btnAuto','btnScript','btnTts','btnMux'].forEach(id => { const el=$(id); if(el) el.disabled = running; });
+  const bp = $('btnPlay'); if(bp) bp.disabled = running;   // 任务跑着时不能开朗读（共用 GPU/模型服务）
+}
+
+/* ---------------- 直接朗读：逐条现合成边听边缓存，断点续听（不依赖先合成 MP3） ---------------- */
+const P = {job:0, playing:false, paused:false, chapter:null, line:0, audio:null, url:null, resolve:null, timer:0};
+
+function chapterByIndex(idx){ return ((S.book && S.book.chapters) || []).find(c => c.index === idx) || null; }
+function nextChapter(idx){
+  const chs = (S.book && S.book.chapters) || [];
+  const i = chs.findIndex(c => c.index === idx);
+  return (i >= 0 && i + 1 < chs.length) ? chs[i + 1].index : null;
+}
+function setPlayStatus(txt){ const el = $('playStatus'); if(el) el.textContent = txt || ''; }
+
+function updatePlayInfo(){
+  if(!S.book) return;
+  const btn = $('btnPlay'), info = $('playInfo'), stopBtn = $('btnPlayStop');
+  if(!btn || !info) return;
+  if(P.playing){
+    btn.textContent = P.paused ? '▶ 继续播放' : '⏸ 暂停';
+    const ch = chapterByIndex(P.chapter);
+    const total = ch ? (ch.lines || 0) : 0;
+    info.textContent = `第 ${P.chapter} 章《${ch ? ch.title : ''}》 · 第 ${Math.min(P.line + 1, Math.max(total, 1))}${total ? '/' + total : ''} 条`;
+  }else{
+    const pr = S.book.progress;
+    btn.textContent = pr ? '▶ 继续朗读' : '▶ 开始朗读';
+    if(pr){
+      const c0 = chapterByIndex(pr.chapter), tot = c0 ? c0.lines : 0;
+      info.textContent = `上次听到：第 ${pr.chapter} 章 · 第 ${Math.min(pr.line + 1, Math.max(tot, 1))}${tot ? '/' + tot : ''} 条`;
+    }else info.textContent = '从第 1 条开始朗读';
+  }
+  if(stopBtn) stopBtn.disabled = !P.playing;
+}
+
+function stopPlay(keepStatus){
+  P.job += 1;   // 使正在进行的 playLoop 失效
+  if(P.resolve){ const r = P.resolve; P.resolve = null; try{ r(); }catch(e){} }
+  if(P.audio){ P.audio.onended = null; P.audio.onerror = null; try{ P.audio.pause(); }catch(e){} P.audio.src = ''; P.audio = null; }
+  if(P.url){ try{ URL.revokeObjectURL(P.url); }catch(e){} P.url = null; }
+  P.playing = false; P.paused = false;
+  if(!keepStatus) setPlayStatus('');
+  updatePlayInfo();
+}
+
+function saveProgress(chapter, line){
+  if(!S.bid) return;
+  const bid = S.bid;
+  if(S.book) S.book.progress = {chapter, line, ts: Date.now() / 1000};
+  clearTimeout(P.timer);
+  P.timer = setTimeout(() => {
+    fetch('/api/book/' + encodeURIComponent(bid) + '/progress', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({chapter, line})
+    }).catch(() => {});
+  }, 250);
+}
+
+async function togglePlay(){
+  if(P.playing){
+    if(P.paused){
+      P.paused = false;
+      if(P.audio){ try{ await P.audio.play(); }catch(e){ toast('播放失败：' + e.message); } }
+    }else{
+      P.paused = true;
+      if(P.audio) P.audio.pause();
+    }
+    updatePlayInfo();
+    return;
+  }
+  if(!S.bid || !S.book) return;
+  if(S.ov && S.ov.job && S.ov.job.status === 'running'){ toast('有任务正在运行，等它结束或先停止再朗读'); return; }
+  let ch = null, line = 0;
+  const pr = S.book.progress;
+  if(pr && chapterByIndex(pr.chapter) && chapterByIndex(pr.chapter).script){ ch = chapterByIndex(pr.chapter); line = pr.line || 0; }
+  if(!ch){ ch = selIndices().map(chapterByIndex).find(c => c && c.script) || S.book.chapters.find(c => c.script) || null; }
+  if(!ch){ toast('还没有情绪稿：先点【只标注情绪】或【批量生成有声书】'); return; }
+  if(line >= (ch.lines || 0)){
+    const nx = nextChapter(ch.index);
+    if(nx == null){ toast('这本书已经读到最后一条了'); return; }
+    ch = chapterByIndex(nx); line = 0;
+  }
+  startPlay(ch.index, line);
+}
+
+function startPlay(chIdx, lineIdx){
+  stopPlay(true);
+  const job = ++P.job;
+  P.playing = true; P.paused = false; P.chapter = chIdx; P.line = Math.max(0, lineIdx || 0);
+  setPlayStatus('准备中…');
+  updatePlayInfo();
+  playLoop(job);
+}
+
+async function playLoop(job){
+  while(P.playing && P.job === job && S.bid && S.book){
+    const ch = chapterByIndex(P.chapter);
+    if(!ch){ stopPlay(); return; }
+    if(!ch.script){
+      const nx = nextChapter(ch.index);
+      if(nx == null){ setPlayStatus('后面没有已标注的章节了'); stopPlay(true); return; }
+      P.chapter = nx; P.line = 0; continue;
+    }
+    const total = ch.lines || 0;
+    if(P.line >= total){
+      const nx = nextChapter(ch.index);
+      if(nx == null){ saveProgress(ch.index, total); toast('已读到最后一章最后一条'); stopPlay(true); return; }
+      P.chapter = nx; P.line = 0; continue;
+    }
+    updatePlayInfo();
+    setPlayStatus('正在合成这一条…');
+    const bid = S.bid;
+    try{
+      const res = await fetch(`/api/book/${encodeURIComponent(bid)}/chapter/${P.chapter}/line/${P.line}/audio`);
+      if(P.job !== job) return;
+      if(!res.ok){
+        let msg = '合成失败（' + res.status + '）';
+        try{ const d = await res.json(); if(d && d.error) msg = d.error; }catch(e){}
+        throw new Error(msg);
+      }
+      const blob = await res.blob();
+      if(P.job !== job) return;
+      if(P.url){ try{ URL.revokeObjectURL(P.url); }catch(e){} }
+      P.url = URL.createObjectURL(blob);
+      const audio = new Audio(P.url);
+      P.audio = audio;
+      saveProgress(P.chapter, P.line);   // 开始念这一条就记下断点
+      setPlayStatus('朗读中');
+      await new Promise((resolve, reject) => {
+        P.resolve = resolve;
+        audio.onended = () => resolve();
+        audio.onerror = () => reject(new Error('音频播放失败'));
+        audio.play().catch(reject);
+      });
+      P.resolve = null;
+      if(P.job !== job) return;
+      P.audio = null;
+      P.line += 1;
+      saveProgress(P.chapter, Math.min(P.line, total));
+    }catch(e){
+      if(P.job === job){
+        P.resolve = null;
+        setPlayStatus('出错：' + e.message);
+        toast('朗读失败：' + e.message);
+        stopPlay(true);
+      }
+      return;
+    }
+  }
 }
 
 /* ---------------- 任务面板 ---------------- */
@@ -520,7 +713,9 @@ async function refreshBook(silent){
   S.detailBusy = true;
   try{
     const d = await api('/api/book/' + encodeURIComponent(S.bid));
+    const localPr = P.playing && S.book ? S.book.progress : null;
     S.book = d;
+    if(localPr) S.book.progress = localPr;   // 播放中别被轮询拉回的旧断点覆盖
     S.lastDetailPull = Date.now();
     if(S.tab === 'chapters') renderBook();
   }catch(e){ if(!silent) toast(e.message); }
