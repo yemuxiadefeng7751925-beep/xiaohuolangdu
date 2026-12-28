@@ -1,0 +1,569 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小说朗读 · 情感单音色</title>
+<style>
+  :root{
+    --bg:#05070c; --panel:rgba(13,19,33,.86); --panel2:rgba(18,26,44,.92); --line:rgba(120,150,220,.16);
+    --text:#e8eefb; --muted:#8090b3; --dim:#5b6a8a; --blue:#4f7cff; --cyan:#22d3ee; --green:#34d399; --red:#fb7185; --amber:#fbbf24; --purple:#a78bfa;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;background:radial-gradient(1200px 600px at 80% -10%,rgba(79,124,255,.15),transparent 60%),var(--bg);color:var(--text);
+       font:14px/1.55 "Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;overflow:hidden}
+  button,input,select,textarea{font:inherit;color:inherit}
+  button{cursor:pointer;border:1px solid var(--line);background:rgba(79,124,255,.12);color:var(--text);border-radius:8px;padding:5px 11px;white-space:nowrap;transition:background .15s}
+  button:hover{background:rgba(79,124,255,.26)}
+  button:disabled{opacity:.4;cursor:not-allowed}
+  button.primary{background:linear-gradient(135deg,#4f7cff,#22d3ee);border:none;color:#071021;font-weight:700}
+  button.primary:hover{filter:brightness(1.1)}
+  button.danger{background:rgba(251,113,133,.14);border-color:rgba(251,113,133,.4);color:#ffd5dd}
+  button.ghost{background:transparent}
+  button.mini{padding:2px 8px;font-size:12px;border-radius:6px}
+  button.big{font-size:15px;padding:9px 22px;border-radius:11px}
+  input[type=text],select,textarea{background:rgba(8,13,24,.85);border:1px solid var(--line);border-radius:8px;padding:5px 8px;outline:none}
+  input[type=text]:focus,select:focus,textarea:focus{border-color:var(--blue)}
+  input[type=checkbox]{accent-color:var(--blue)}
+  .chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border:1px solid var(--line);border-radius:999px;background:rgba(13,19,33,.7);font-size:12px;color:var(--muted);white-space:nowrap}
+  .chip b{color:var(--text);font-weight:600}
+  .dot{width:8px;height:8px;border-radius:50%;background:#475569;flex:none}
+  .dot.ok{background:var(--green);box-shadow:0 0 8px var(--green)}
+  .dot.bad{background:var(--red);box-shadow:0 0 8px rgba(251,113,133,.6)}
+  .dot.wait{background:var(--amber);box-shadow:0 0 8px rgba(251,191,36,.7);animation:pulse 1.1s infinite}
+  @keyframes pulse{50%{opacity:.35}}
+  .vbar{display:inline-block;width:54px;height:6px;border-radius:4px;background:rgba(120,150,220,.18);overflow:hidden;vertical-align:middle}
+  .vbar i{display:block;height:100%;background:linear-gradient(90deg,#34d399,#fbbf24);border-radius:4px}
+  header{height:54px;display:flex;align-items:center;gap:8px;padding:0 14px;border-bottom:1px solid var(--line);background:rgba(6,10,18,.9)}
+  header h1{font-size:17px;margin:0 10px 0 0;letter-spacing:1px;background:linear-gradient(90deg,#8fb4ff,#22d3ee);-webkit-background-clip:text;background-clip:text;color:transparent;white-space:nowrap}
+  .svc{display:inline-flex;align-items:center;gap:6px;padding:3px 6px 3px 10px;border:1px solid var(--line);border-radius:999px;background:rgba(13,19,33,.7);font-size:12px;color:var(--muted);white-space:nowrap}
+  .svc b{color:var(--text);font-weight:600}
+  .svc button{padding:1px 9px;font-size:12px;border-radius:999px}
+  .spacer{flex:1}
+  main{display:flex;height:calc(100% - 54px)}
+  aside{width:310px;flex:none;border-right:1px solid var(--line);display:flex;flex-direction:column;background:rgba(7,11,20,.6);min-height:0}
+  .pad{padding:10px 12px}
+  .row{display:flex;gap:8px;align-items:center}
+  .col{display:flex;flex-direction:column;gap:8px}
+  .booklist{flex:1;overflow:auto;padding:0 8px 8px}
+  .book{padding:7px 10px;border-radius:10px;cursor:pointer;border:1px solid transparent;margin-bottom:2px}
+  .book:hover{background:rgba(79,124,255,.1)}
+  .book.active{background:rgba(79,124,255,.18);border-color:rgba(79,124,255,.4)}
+  .book .t{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .book .s{font-size:11px;color:var(--muted);display:flex;gap:8px}
+  .badge{font-size:11px;padding:0 6px;border-radius:6px;background:rgba(52,211,153,.16);color:var(--green)}
+  .pager{display:flex;align-items:center;justify-content:space-between;padding:8px 12px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
+  section.content{flex:1;min-width:0;display:flex;flex-direction:column;overflow:hidden}
+  .empty{flex:1;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:15px;text-align:center;padding:30px;line-height:1.9}
+  .bookhead{padding:10px 18px 8px;border-bottom:1px solid var(--line)}
+  .bookhead h2{margin:0 0 3px;font-size:19px}
+  .meta{color:var(--muted);font-size:12px;word-break:break-all}
+  .statline{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}
+  .stat{font-size:12px;color:var(--muted);padding:2px 9px;border:1px solid var(--line);border-radius:999px;background:rgba(13,19,33,.6)}
+  .stat b{color:var(--text)}
+  .dl{display:inline-flex;gap:6px;align-items:center;padding:3px 11px;border:1px solid rgba(52,211,153,.45);border-radius:999px;color:#b8f5dd;text-decoration:none;font-size:12px}
+  .dl:hover{background:rgba(52,211,153,.14)}
+  .ctrlbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:9px 18px;border-bottom:1px solid var(--line);background:rgba(8,13,24,.35)}
+  .ctrlbar label{font-size:12px;color:var(--muted);display:inline-flex;gap:4px;align-items:center;white-space:nowrap}
+  .ctrlbar select{max-width:220px}
+  .jobbox{margin:8px 18px 4px;padding:9px 14px;border:1px solid rgba(251,191,36,.35);border-radius:12px;background:var(--panel)}
+  .jobbox.done{border-color:rgba(52,211,153,.35)}
+  .jobbox.err{border-color:rgba(251,113,133,.45)}
+  .jobtop{display:flex;gap:9px;align-items:center;font-size:13px;flex-wrap:wrap}
+  .jobtop .grow{flex:1;min-width:120px}
+  .st{font-size:11px;padding:1px 8px;border-radius:6px;white-space:nowrap;display:inline-block}
+  .st.y{background:rgba(52,211,153,.16);color:var(--green)}
+  .st.n{background:rgba(124,141,176,.16);color:var(--muted)}
+  .st.w{background:rgba(251,191,36,.18);color:var(--amber)}
+  .st.e{background:rgba(251,113,133,.18);color:var(--red)}
+  .st.b{background:rgba(79,124,255,.2);color:#b9ccff}
+  .jsteps{display:flex;gap:6px;margin:7px 0 5px;flex-wrap:wrap}
+  .jstep{font-size:11.5px;padding:2px 9px;border-radius:999px;border:1px solid var(--line);color:var(--muted);background:rgba(8,13,24,.5)}
+  .jstep.running{border-color:rgba(251,191,36,.6);color:var(--amber)}
+  .jstep.done{border-color:rgba(52,211,153,.5);color:var(--green)}
+  .jstep.error{border-color:rgba(251,113,133,.6);color:var(--red)}
+  .jstep.skipped,.jstep.stopped{opacity:.55}
+  .jbar{height:7px;border-radius:6px;background:rgba(120,150,220,.16);overflow:hidden;margin-top:6px}
+  .jbar i{display:block;height:100%;width:0;background:linear-gradient(90deg,#4f7cff,#22d3ee);transition:width .4s}
+  .jmeta{font-size:12px;color:var(--muted);display:flex;gap:14px;flex-wrap:wrap;margin-top:5px}
+  .jmeta b{color:var(--text)}
+  .joblog{margin:7px 0 0;max-height:104px;overflow:auto;font:11.5px/1.55 Consolas,monospace;color:#9fb0d0;white-space:pre-wrap;word-break:break-all;background:rgba(4,7,13,.6);border-radius:8px;padding:6px 9px}
+  .tabs{display:flex;gap:6px;padding:6px 18px 0;border-bottom:1px solid var(--line)}
+  .tab{padding:6px 14px;border-radius:9px 9px 0 0;cursor:pointer;color:var(--muted);border:1px solid transparent;border-bottom:none;font-size:13px}
+  .tab.active{color:var(--text);background:var(--panel2);border-color:var(--line)}
+  .panel{flex:1;overflow:auto;padding:10px 18px 24px;min-height:0}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{padding:6px 8px;border-bottom:1px solid rgba(120,150,220,.1);text-align:left;vertical-align:middle}
+  th{color:var(--muted);font-weight:500;position:sticky;top:0;background:#0a101d;z-index:1;white-space:nowrap}
+  tr:hover td{background:rgba(79,124,255,.05)}
+  tr.run td{background:rgba(251,191,36,.09)}
+  .clk{cursor:pointer;color:#9ec1ff}
+  .clk:hover{text-decoration:underline}
+  .small{font-size:12px;color:var(--muted)}
+  .lines td textarea{width:100%;min-height:44px;resize:vertical;padding:4px 6px}
+  .lines td input{width:100%;padding:4px 6px}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:9px;flex-wrap:wrap}
+  .muted{color:var(--muted);font-size:12px}
+  .hint{font-size:11.5px;color:var(--dim)}
+  .logpre{white-space:pre-wrap;word-break:break-all;font:12px/1.55 Consolas,monospace;color:#a9b8d6;background:rgba(4,7,13,.6);border-radius:10px;padding:10px 12px;margin:0;min-height:120px}
+  .modal{position:fixed;inset:0;background:rgba(0,0,0,.62);display:none;align-items:center;justify-content:center;z-index:50}
+  .modal.show{display:flex}
+  .modal .box{width:min(1060px,94vw);height:min(700px,88vh);background:#0a101d;border:1px solid var(--line);border-radius:14px;display:flex;flex-direction:column}
+  .mhead{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--line)}
+  .mbody{flex:1;overflow:auto;padding:10px 14px}
+  .mfoot{display:flex;align-items:center;gap:10px;padding:10px 14px;border-top:1px solid var(--line)}
+  .toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);background:rgba(20,30,52,.95);border:1px solid var(--line);border-radius:10px;padding:8px 16px;font-size:13px;z-index:99;display:none;max-width:80vw}
+  #fileLabel{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:rgba(79,124,255,.12);border-radius:8px;padding:4px 10px;cursor:pointer;font-size:12px}
+</style>
+</head>
+<body>
+<header>
+  <h1>小说朗读 · 情感单音色</h1>
+  <span class="svc" id="svcLlm"><span class="dot"></span><span>标注模型 35B</span><span id="svcLlmState">…</span></span>
+  <span class="svc" id="svcTts"><span class="dot"></span><span>语音服务</span><span id="svcTtsState">…</span></span>
+  <span class="spacer"></span>
+  <span class="chip" id="chipGpu">显存 -</span>
+  <span class="chip" id="chipDisk">磁盘 -</span>
+</header>
+<main>
+  <aside>
+    <div class="pad col">
+      <div class="row">
+        <input id="q" type="text" placeholder="搜索书名" style="flex:1" onkeydown="if(event.key==='Enter')refreshBooks(true)">
+        <button onclick="refreshBooks(true)">搜索</button>
+      </div>
+      <div class="row">
+        <label id="fileLabel">上传 TXT / EPUB<input type="file" id="file" accept=".txt,.epub" hidden onchange="uploadFile(this)"></label>
+        <span class="hint" id="libCount"></span>
+      </div>
+    </div>
+    <div id="booklist" class="booklist"></div>
+    <div class="pager">
+      <button class="mini" onclick="pageMove(-1)">上一页</button>
+      <span id="pginfo"></span>
+      <button class="mini" onclick="pageMove(1)">下一页</button>
+    </div>
+    <div class="pad col">
+      <div class="hint">或输入本地文件路径直接打开</div>
+      <div class="row"><input id="pathInput" type="text" placeholder="I:\...\书名.txt" style="flex:1"><button onclick="openPath()">打开</button></div>
+    </div>
+  </aside>
+  <section class="content">
+    <div id="empty" class="empty">从左侧选一本书，或上传 TXT / EPUB 文件<br>整本书用同一个音色，按每句的情绪来朗读</div>
+    <div id="main" style="display:none;flex:1;min-height:0;flex-direction:column">
+      <div class="bookhead">
+        <div class="row" style="align-items:flex-start">
+          <div style="flex:1;min-width:0"><h2 id="bkTitle"></h2><div class="meta" id="bkMeta"></div></div>
+          <div id="bkDl" class="row"></div>
+        </div>
+        <div class="statline" id="bkStats"></div>
+      </div>
+      <div class="ctrlbar">
+        <button class="primary big" id="btnAuto" onclick="runAuto()">▶ 一键朗读</button>
+        <span class="muted" id="voiceInfo"></span>
+        <label><input type="checkbox" id="fmtM4b" checked> M4B</label>
+        <label><input type="checkbox" id="fmtMp3"> MP3</label>
+        <label><input type="checkbox" id="forceAll"> 强制重做</label>
+        <span class="spacer"></span>
+        <button id="btnScript" onclick="runStep('script')">只标注情绪</button>
+        <button id="btnTts" onclick="runStep('tts')">只合成语音</button>
+        <button id="btnMux" onclick="runStep('mux')">只封装</button>
+      </div>
+      <div id="jobBox"></div>
+      <div class="tabs">
+        <div class="tab active" data-tab="chapters" onclick="switchTab('chapters')">章节明细</div>
+        <div class="tab" data-tab="logs" onclick="switchTab('logs')">运行日志</div>
+      </div>
+      <div class="panel" id="panelChapters"></div>
+      <div class="panel" id="panelLogs" style="display:none">
+        <div class="toolbar">
+          <button class="mini" onclick="loadLog('job')">任务日志</button>
+          <button class="mini" onclick="loadLog('app')">应用日志</button>
+          <button class="mini" onclick="loadLog('llm')">标注模型日志</button>
+          <button class="mini" onclick="loadLog('tts')">语音服务日志</button>
+          <span class="muted" id="logPath"></span>
+        </div>
+        <pre id="logText" class="logpre"></pre>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="modal" id="editModal">
+  <div class="box">
+    <div class="mhead"><b id="editTitle">情绪稿</b><span class="spacer"></span><span class="muted">每一行是一条朗读条目：文本逐字保留，情绪决定这一句的念法</span></div>
+    <div class="mbody">
+      <table class="lines">
+        <thead><tr><th style="width:38px">#</th><th>朗读文本</th><th style="width:120px">情绪</th><th style="width:52px"></th></tr></thead>
+        <tbody id="editBody"></tbody>
+      </table>
+    </div>
+    <div class="mfoot">
+      <button onclick="addEditLine()">+ 添加一条</button>
+      <span class="spacer"></span>
+      <span class="muted" id="editCount"></span>
+      <button onclick="closeEdit()">取消</button>
+      <button class="primary" onclick="saveEdit()">保存</button>
+    </div>
+  </div>
+</div>
+<datalist id="emoList"></datalist>
+<div class="toast" id="toast"></div>
+
+<script>
+const PID = Math.random().toString(36).slice(2) + Date.now().toString(36);
+const EMOTIONS = "平静,温柔,低沉,悲伤,愤怒,激动,急促,惊讶,恐惧,高兴,压抑,慵懒,哭泣,笑声,嘲弄,冷淡,焦急,不安,委屈,倔强,无奈,宠溺,怜爱,深情,得意,调侃,命令,哀求,哽咽,叹息,沉吟,耳语,暧昧,魅惑,娇媚,娇羞,挑逗,撩拨,轻佻,痴迷,迷离,动情,难耐,渴望,喘息,沙哑,气声,克制,隐忍,占有欲,霸道,顺从,迎合,羞恼,嗔怒,冷笑,嘲讽,羞辱,难堪,屈辱,抗拒,挣扎,惊恐,绝望,麻木,冷漠,决绝,不甘".split(",");
+const S = {ov:null, bid:null, book:null, tab:'chapters', lib:{q:'', offset:0, limit:60, total:0, items:[]},
+           logSrc:null, edit:null, lastDetailPull:0, prevJobStatus:null, detailBusy:false};
+const STATE_TXT = {ready:'就绪', starting:'加载中', loading:'加载中', down:'未启动', stopped:'未启动', error:'出错'};
+
+function $(id){ return document.getElementById(id); }
+function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function fmtDur(sec){ sec=Math.max(0,Math.round(Number(sec)||0)); if(sec<60) return sec+' 秒'; const m=Math.floor(sec/60), s=sec%60; if(m<60) return m+' 分 '+s+' 秒'; const h=Math.floor(m/60); return h+' 小时 '+(m%60)+' 分'; }
+function fmtSize(n){ n=Number(n)||0; if(n>=1048576) return (n/1048576).toFixed(1)+' MB'; if(n>=1024) return (n/1024).toFixed(0)+' KB'; return n+' B'; }
+let toastTimer=null;
+function toast(msg, ms=3200){ const t=$('toast'); t.textContent=msg; t.style.display='block'; clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.style.display='none', ms); }
+
+async function api(url, opt){
+  const r = await fetch(url, Object.assign({headers:{'Content-Type':'application/json'}}, opt||{}));
+  let data=null; try{ data=await r.json(); }catch(e){}
+  if(!r.ok) throw new Error((data && data.error) || ('请求失败 '+r.status));
+  return data;
+}
+
+/* ---------------- 顶栏 ---------------- */
+function renderTop(){
+  const ov = S.ov; if(!ov) return;
+  const svcs = ov.services || {};
+  const llm = svcs.llm || {}, tts = svcs.tts || {};
+  const dotCls = st => st==='ready' ? 'ok' : (st==='starting'||st==='loading' ? 'wait' : (st==='error' ? 'bad' : ''));
+  const block = (el, info, btnId, name) => {
+    el.querySelector('.dot').className = 'dot ' + dotCls(info.state);
+    el.querySelector('#'+btnId.replace('Btn','State')).textContent = STATE_TXT[info.state] || info.state || '未知';
+    let btn = el.querySelector('button');
+    const running = ov.job && ov.job.status === 'running';
+    if(!btn){ btn = document.createElement('button'); btn.onclick = () => svcAction(name, btn.dataset.act); el.appendChild(btn); }
+    const canStop = (info.state === 'ready' || info.state === 'starting' || info.state === 'loading');
+    btn.dataset.act = canStop ? 'stop' : 'start';
+    btn.textContent = canStop ? '停止' : '启动';
+    btn.disabled = !!running;
+  };
+  block($('svcLlm'), llm, 'svcLlmBtn', 'llm');
+  block($('svcTts'), tts, 'svcTtsBtn', 'tts');
+  const g = ov.gpu;
+  if(g){ const pct = Math.min(100, Math.round(g.used_mb / g.total_mb * 100));
+    $('chipGpu').innerHTML = `<b>显存</b> <span class="vbar"><i style="width:${pct}%"></i></span> 已用 ${g.used_mb} / ${g.total_mb} MB（空闲 ${g.free_mb}）`;
+  } else $('chipGpu').textContent = '显存 不可用';
+  const d = ov.disk || {};
+  $('chipDisk').innerHTML = Object.keys(d).map(k => `<b>${k}盘</b> ${d[k].free_gb}G`).join(' · ');
+  if(ov.job) renderJob(ov.job);
+}
+
+async function svcAction(name, act){
+  try{
+    const r = await api(`/api/service/${name}/${act}`, {method:'POST', body: act==='start' ? '{}' : undefined});
+    toast(name==='llm' ? (act==='start' ? '已发出启动标注模型指令' : '已停止标注模型') : (act==='start' ? '已发出启动语音服务指令' : '已停止语音服务'));
+  }catch(e){ toast(e.message); }
+  pollOnce();
+}
+
+/* ---------------- 书库 ---------------- */
+async function refreshBooks(force){
+  S.lib.q = $('q').value.trim();
+  try{
+    const url = `/api/books?q=${encodeURIComponent(S.lib.q)}&offset=${S.lib.offset}&limit=${S.lib.limit}&refresh=${force?1:0}`;
+    const r = await api(url);
+    S.lib.total = r.total; S.lib.items = r.items;
+    renderBooks();
+  }catch(e){ toast(e.message); }
+}
+function pageMove(d){
+  const maxOff = Math.max(0, Math.ceil(S.lib.total / S.lib.limit) - 1) * S.lib.limit;
+  S.lib.offset = Math.max(0, Math.min(maxOff, S.lib.offset + d * S.lib.limit));
+  refreshBooks(false);
+}
+function renderBooks(){
+  const pg = Math.floor(S.lib.offset / S.lib.limit) + 1;
+  const pages = Math.max(1, Math.ceil(S.lib.total / S.lib.limit));
+  $('pginfo').textContent = `${pg} / ${pages}（共 ${S.lib.total} 本）`;
+  const box = $('booklist');
+  if(!S.lib.items.length){ box.innerHTML = '<div class="empty" style="font-size:13px">没有匹配的书</div>'; return; }
+  box.innerHTML = S.lib.items.map(it => `
+    <div class="book ${it.id===S.bid?'active':''}" onclick="openBook('${esc(it.id)}')">
+      <div class="t" title="${esc(it.path)}">${esc(it.name)}</div>
+      <div class="s"><span>${esc(it.ext)} · ${fmtSize(it.size)}</span>${it.has_work ? '<span class="badge">已有进度</span>' : ''}</div>
+    </div>`).join('');
+}
+
+async function openBook(bid){
+  try{
+    const d = await api('/api/book/' + encodeURIComponent(bid));
+    S.bid = bid; S.book = d;
+    localStorage.setItem('nr_lite_bid', bid);
+    showBook();
+    if(S.tab === 'logs') loadLog(S.logSrc || 'job');
+  }catch(e){ toast(e.message); }
+}
+async function openPath(){
+  const path = $('pathInput').value.trim();
+  if(!path){ toast('请先填写文件路径'); return; }
+  try{
+    const d = await api('/api/books/open', {method:'POST', body: JSON.stringify({path})});
+    S.bid = d.meta.id; S.book = d;
+    localStorage.setItem('nr_lite_bid', S.bid);
+    showBook(); refreshBooks(false);
+  }catch(e){ toast(e.message); }
+}
+async function uploadFile(inp){
+  const f = inp.files && inp.files[0]; if(!f) return;
+  const fd = new FormData(); fd.append('file', f);
+  try{
+    const r = await fetch('/api/books/upload', {method:'POST', body: fd});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.error || '上传失败');
+    S.bid = d.meta.id; S.book = d;
+    localStorage.setItem('nr_lite_bid', S.bid);
+    showBook(); refreshBooks(false);
+    toast('已导入：' + d.meta.title);
+  }catch(e){ toast(e.message); }
+  inp.value = '';
+}
+
+/* ---------------- 书籍主区 ---------------- */
+function showBook(){
+  $('empty').style.display = 'none';
+  $('main').style.display = 'flex';
+  renderBook();
+}
+function renderBook(){
+  const d = S.book; if(!d) return;
+  const m = d.meta, s = d.summary;
+  $('bkTitle').textContent = m.title || m.id;
+  $('bkMeta').textContent = m.source || '';
+  $('bkStats').innerHTML = `
+    <span class="stat">章节 <b>${s.chapters}</b></span>
+    <span class="stat">字数 <b>${s.chars}</b></span>
+    <span class="stat">已标情绪 <b>${s.script_done}/${s.chapters}</b></span>
+    <span class="stat">已合成 <b>${s.synth_done}/${s.chapters}</b></span>
+    <span class="stat">条目 <b>${s.lines}</b></span>
+    <span class="stat">音频时长 <b>${fmtDur(s.duration_s)}</b></span>`;
+  $('bkDl').innerHTML = (d.outputs || []).map(o =>
+    `<a class="dl" href="${esc(o.url)}" download>⬇ ${esc(o.format.toUpperCase())} · ${fmtSize(o.bytes)}</a>`).join('');
+  const v = ((S.ov && S.ov.voices) || []).find(x => x.id === d.voice);
+  $('voiceInfo').textContent = '音色：' + (v ? `${v.id} · ${v.label}` : (d.voice || config_voice_default()));
+  // 章节表
+  const rows = d.chapters.map(c => {
+    const run = S.ov && S.ov.job && S.ov.job.status === 'running' && S.ov.job.book_id === S.bid && S.ov.job.chapter_index === c.index;
+    return `<tr class="${run?'run':''}">
+      <td>${c.index}</td>
+      <td>${esc(c.title)}</td>
+      <td>${c.chars}</td>
+      <td>${c.blocks}</td>
+      <td>${c.script ? c.lines : '-'}${c.fallback_blocks ? `<span class="small">（兜底${c.fallback_blocks}块）</span>` : ''}</td>
+      <td>${c.script ? '<span class="st y">已标注</span>' : '<span class="st n">未标注</span>'}</td>
+      <td>${c.synth ? '<span class="st y">已合成</span>' : '<span class="st n">未合成</span>'}</td>
+      <td>${c.synth ? fmtDur(c.duration_s) : '-'}</td>
+      <td>
+        ${c.script ? `<button class="mini" onclick="openEdit(${c.index})">看/改情绪稿</button>` : ''}
+        <button class="mini" onclick="redoScript(${c.index})">重标</button>
+        <button class="mini" onclick="redoTts(${c.index})">重合成</button>
+      </td>
+    </tr>`;
+  }).join('');
+  $('panelChapters').innerHTML = `<table><thead><tr>
+      <th>章号</th><th>章节名</th><th>字数</th><th>块</th><th>条目</th><th>情绪标注</th><th>语音合成</th><th>时长</th><th>操作</th>
+    </tr></thead><tbody>${rows || '<tr><td colspan="9" class="muted">没有章节</td></tr>'}</tbody></table>`;
+  applyJobState(S.ov && S.ov.job);
+}
+
+function fmts(){
+  const f=[]; if($('fmtM4b').checked) f.push('m4b'); if($('fmtMp3').checked) f.push('mp3');
+  return f.length ? f : ['m4b'];
+}
+async function startJob(kind, body){
+  if(!S.bid) return;
+  try{
+    const r = await api(`/api/book/${S.bid}/${kind}`, {method:'POST', body: JSON.stringify(body||{})});
+    if(!r.ok) throw new Error(r.message || '启动失败');
+    pollOnce();
+  }catch(e){ toast(e.message); }
+}
+function runAuto(){
+  startJob('auto', {formats: fmts(), force_script: $('forceAll').checked, force_tts: $('forceAll').checked});
+}
+function runStep(kind){
+  startJob(kind, {formats: fmts(), force: $('forceAll').checked});
+}
+function redoScript(idx){
+  startJob('script', {chapters:[idx], force:true});
+}
+function redoTts(idx){
+  startJob('tts', {chapters:[idx], force:true});
+}
+function config_voice_default(){ return (S.ov && S.ov.voice_default) || 'Serena'; }
+function applyJobState(job){
+  const running = !!(job && job.status === 'running');
+  ['btnAuto','btnScript','btnTts','btnMux'].forEach(id => { const el=$(id); if(el) el.disabled = running; });
+}
+
+/* ---------------- 任务面板 ---------------- */
+function renderJob(job){
+  const box = $('jobBox'); if(!box) return;
+  if(!job){ box.innerHTML = ''; applyJobState(null); return; }
+  applyJobState(job);
+  const cls = job.status === 'done' ? 'done' : (job.status === 'error' ? 'err' : '');
+  const stTxt = {running:'运行中', done:'已完成', error:'出错', stopped:'已停止'}[job.status] || job.status;
+  const stCls = {running:'w', done:'y', error:'e', stopped:'n'}[job.status] || 'n';
+  const pct = job.unit_n ? Math.round(job.unit_i / job.unit_n * 100) : 0;
+  const steps = (job.steps || []).map(s => `<span class="jstep ${s.state}" title="${esc(s.detail||'')}">${esc(s.label)}${s.detail ? '：'+esc(s.detail) : ''}</span>`).join('');
+  const otherBook = job.book_id !== S.bid ? `（${esc(job.book_id)}）` : '';
+  const logs = (job.logs || []).join('\n');
+  box.innerHTML = `
+  <div class="jobbox ${cls}">
+    <div class="jobtop">
+      <b>${esc(job.kind_label)}${otherBook}</b>
+      <span class="st ${stCls}">${stTxt}${job.paused && job.status==='running' ? ' · 已暂停' : ''}</span>
+      <span class="grow muted">${esc(job.message || job.phase || '')}</span>
+      ${job.status === 'running' ? `
+        <button class="mini" onclick="jobAction('${job.paused ? 'resume' : 'pause'}')">${job.paused ? '继续' : '暂停'}</button>
+        <button class="mini danger" onclick="jobAction('stop')">停止</button>` : ''}
+    </div>
+    ${steps ? `<div class="jsteps">${steps}</div>` : ''}
+    <div class="jbar"><i style="width:${pct}%"></i></div>
+    <div class="jmeta">
+      <span>当前步骤 <b>${esc(job.phase || '-')}</b></span>
+      ${job.chapter_n ? `<span>章节 <b>${job.chapter_i}/${job.chapter_n}</b> ${esc(job.chapter_title||'')}</span>` : ''}
+      ${job.unit_n ? `<span>${esc(job.unit_name||'进度')} <b>${job.unit_i}/${job.unit_n}</b></span>` : ''}
+      <span>已用 <b>${fmtDur(job.elapsed_s)}</b></span>
+      <span>预计剩余 <b>${job.eta_s != null ? fmtDur(job.eta_s) : '-'}</b></span>
+      ${job.speed ? `<span>速度 <b>${esc(job.speed)}</b></span>` : ''}
+    </div>
+    ${job.error ? `<div class="small" style="color:#ffb4c0;margin-top:5px">${esc(job.error)}</div>` : ''}
+    ${logs ? `<pre class="joblog">${esc(logs)}</pre>` : ''}
+  </div>`;
+}
+async function jobAction(act){
+  try{ await api('/api/job/' + act, {method:'POST'}); }catch(e){ toast(e.message); }
+  pollOnce();
+}
+
+/* ---------------- 情绪稿编辑 ---------------- */
+async function openEdit(idx){
+  try{
+    const r = await api(`/api/book/${S.bid}/chapter/${idx}`);
+    const lines = (r.script && r.script.lines ? r.script.lines : []).map(x => ({text:x.text||'', emotion:x.emotion||'平静'}));
+    S.edit = {idx, lines};
+    $('editTitle').textContent = `第 ${idx} 章 · ${r.title}（${r.chars} 字）`;
+    renderEdit();
+    $('editModal').classList.add('show');
+  }catch(e){ toast(e.message); }
+}
+function renderEdit(){
+  const dl = $('emoList');
+  if(!dl.children.length) dl.innerHTML = EMOTIONS.map(e => `<option value="${e}">`).join('');
+  const lines = S.edit ? S.edit.lines : [];
+  $('editBody').innerHTML = lines.map((l, i) => `
+    <tr>
+      <td>${i+1}</td>
+      <td><textarea oninput="S.edit.lines[${i}].text=this.value">${esc(l.text)}</textarea></td>
+      <td><input list="emoList" value="${esc(l.emotion)}" oninput="S.edit.lines[${i}].emotion=this.value"></td>
+      <td><button class="mini danger" onclick="delEditLine(${i})">删</button></td>
+    </tr>`).join('');
+  $('editCount').textContent = `共 ${lines.length} 条`;
+}
+function addEditLine(){
+  S.edit.lines.push({text:'', emotion:'平静'});
+  renderEdit();
+  const rows = $('editBody').querySelectorAll('textarea');
+  if(rows.length) rows[rows.length-1].focus();
+}
+function delEditLine(i){ S.edit.lines.splice(i, 1); renderEdit(); }
+function closeEdit(){ $('editModal').classList.remove('show'); S.edit = null; }
+async function saveEdit(){
+  if(!S.edit) return;
+  const lines = S.edit.lines.filter(l => (l.text||'').trim());
+  if(!lines.length){ toast('至少保留一条'); return; }
+  try{
+    const r = await api(`/api/book/${S.bid}/chapter/${S.edit.idx}`, {method:'POST', body: JSON.stringify({lines})});
+    toast(`已保存 ${r.lines} 条；该章需要重新合成`);
+    closeEdit(); refreshBook(true);
+  }catch(e){ toast(e.message); }
+}
+
+/* ---------------- 页签 / 日志 ---------------- */
+function switchTab(tab){
+  S.tab = tab;
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tab));
+  $('panelChapters').style.display = tab === 'chapters' ? '' : 'none';
+  $('panelLogs').style.display = tab === 'logs' ? '' : 'none';
+  if(tab === 'logs') loadLog(S.logSrc || 'job');
+}
+async function loadLog(src){
+  S.logSrc = src;
+  try{
+    if(src === 'job'){
+      const j = S.ov && S.ov.job;
+      $('logPath').textContent = '';
+      $('logText').textContent = j && j.logs && j.logs.length ? j.logs.join('\n') : '（当前没有任务日志）';
+    }else{
+      const r = await api(`/api/logs/source?src=${src}&lines=300`);
+      $('logPath').textContent = r.path || '';
+      $('logText').textContent = r.text || '（暂无日志）';
+    }
+  }catch(e){ $('logText').textContent = e.message; }
+}
+
+/* ---------------- 轮询 ---------------- */
+async function refreshBook(silent){
+  if(!S.bid || S.detailBusy) return;
+  S.detailBusy = true;
+  try{
+    const d = await api('/api/book/' + encodeURIComponent(S.bid));
+    S.book = d;
+    S.lastDetailPull = Date.now();
+    if(S.tab === 'chapters') renderBook();
+  }catch(e){ if(!silent) toast(e.message); }
+  finally{ S.detailBusy = false; }
+}
+async function pollOnce(){
+  try{
+    const r = await fetch(`/api/overview?pid=${PID}&vis=${document.visibilityState === 'visible' ? 1 : 0}`);
+    if(r.ok){
+      const ov = await r.json();
+      S.ov = ov;
+      renderTop();
+      const job = ov.job;
+      if(job){
+        const st = job.status;
+        if(st === 'running' && S.bid && job.book_id === S.bid && Date.now() - S.lastDetailPull > 3000){
+          refreshBook(true);
+        }
+        if(S.prevJobStatus === 'running' && st !== 'running'){
+          refreshBook(true);
+          if(S.tab === 'logs' && S.logSrc === 'job') loadLog('job');
+          if(st === 'done') toast('任务完成：' + (job.kind_label || ''));
+          if(st === 'error') toast('任务出错：' + (job.error || ''));
+        }
+        S.prevJobStatus = st;
+      }else S.prevJobStatus = null;
+    }
+  }catch(e){ /* 网页服务暂时不可达：下一轮再试 */ }
+  setTimeout(pollOnce, 1200);
+}
+
+window.addEventListener('pagehide', () => {
+  try{ navigator.sendBeacon('/api/pagehide?pid=' + encodeURIComponent(PID)); }catch(e){}
+});
+document.addEventListener('visibilitychange', () => { pollOnce(); });
+
+(async function init(){
+  await refreshBooks(false);
+  pollOnce();
+  const last = localStorage.getItem('nr_lite_bid');
+  if(last){ try{ await openBook(last); }catch(e){ localStorage.removeItem('nr_lite_bid'); } }
+  document.addEventListener('keydown', e => { if(e.key === 'Escape' && S.edit) closeEdit(); });
+})();
+</script>
+</body>
+</html>
