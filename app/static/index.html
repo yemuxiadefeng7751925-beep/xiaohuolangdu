@@ -447,13 +447,81 @@ function ttsModelShort(){
   return m ? m[1] : '';
 }
 function zhAppLogLine(line){
-  const raw = String(line == null ? '' : line);
+  let raw = String(line == null ? '' : line);
   if(/TTS 健康信息\s*=/.test(raw)){
     const pre = raw.slice(0, raw.indexOf('TTS 健康信息'));
     return `${pre}语音模型：${ttsModelFile() || '未知'}（${ttsModelLabel()}）`;
   }
   if(/全书单音色：/.test(raw) && ttsModelFile()){
-    return raw.replace(/全书单音色：([^\s（]+)/, `全书单音色：$1（${ttsModelFile()} · ${ttsModelLabel()}）`);
+    raw = raw.replace(/全书单音色：([^\s（]+)/, `全书单音色：$1（${ttsModelFile()} · ${ttsModelLabel()}）`);
+  }
+  raw = raw.replace(/\|\s*INFO\s*\|/g, '| 信息 |')
+           .replace(/\|\s*WARNING\s*\|/g, '| 警告 |')
+           .replace(/\|\s*ERROR\s*\|/g, '| 错误 |')
+           .replace(/\|\s*DEBUG\s*\|/g, '| 调试 |')
+           .replace(/\|\s*CRITICAL\s*\|/g, '| 严重 |');
+  if(/TTS 模型=/.test(raw)){
+    raw = raw.replace(/TTS 模型=/g, '语音模型：')
+             .replace(/\s*\|\s*标签=/g, '｜标签：')
+             .replace(/\s*\|\s*健康检查=/g, '｜接口检查：')
+             .replace(/[{}]/g, '')
+             .replace(/'status':\s*'ok'/g, '状态正常')
+             .replace(/'status':\s*([^,，]+)/g, '状态：$1')
+             .replace(/,?\s*'model':\s*'([^']+)'/g, '，模型：$1')
+             .replace(/,?\s*'model':\s*([^,，]+)/g, '，模型：$1')
+             .replace(/'([a-z_]+)':\s*/g, '$1：')
+             .replace(/状态正常\s*，\s*，/g, '状态正常，');
+  }
+  if(/任务完成 \|/.test(raw)){
+    const m = raw.match(/任务完成 \| ([^|]+) \| ([^|]+) \| 耗时 ([\d.]+)s \| (.*)$/);
+    if(m){
+      const kind = m[1].trim(), book = m[2].trim(), dur = fmtDur(Number(m[3])), body = m[4];
+      const parts = [];
+      const script = body.match(/'script':\s*\{([^}]*)\}/);
+      if(script){
+        const b = script[1];
+        if(/'skipped':\s*True/.test(b)) parts.push('情绪标注：已跳过');
+        else{
+          const g = k => (b.match(new RegExp(`'${k}':\\s*([\\d.]+)`)) || [])[1] || '0';
+          parts.push(`情绪标注：${g('chapters_done')} 章 / ${g('blocks')} 块 / ${g('chars')} 字 / 用时 ${fmtDur(Number(g('seconds')))}`);
+        }
+      }
+      const tts = body.match(/'tts':\s*\{([^}]*)\}/);
+      if(tts){
+        const b = tts[1];
+        if(/'skipped':\s*True/.test(b)) parts.push('语音合成：已跳过');
+        else{
+          const g = k => (b.match(new RegExp(`'${k}':\\s*([\\d.]+)`)) || [])[1] || '0';
+          const v = (b.match(/'voice':\s*'([^']*)'/) || [])[1] || '';
+          parts.push(`语音合成：${g('chapters_done')} 章 / ${g('lines')} 条 / 音色 ${v} / 用时 ${fmtDur(Number(g('seconds')))}`);
+        }
+      }
+      const outsRaw = [...body.matchAll(/'format':\s*'([^']+)',\s*'file':\s*'([^']+)',\s*'bytes':\s*(\d+),\s*'duration_s':\s*([\d.]+),\s*'chapters':\s*(\d+)/g)];
+      const seen = new Set();
+      const outs = outsRaw.filter(o => { const k = `${o[1]}|${o[2]}|${o[3]}|${o[4]}|${o[5]}`; if(seen.has(k)) return false; seen.add(k); return true; });
+      if(outs.length){
+        const txt = outs.map(o => `${String(o[1]).toUpperCase()} 成品 ${o[2]}（${(Number(o[3]) / 1048576).toFixed(2)} MB，${fmtDur(Number(o[4]))}，${o[5]} 章）`).join('、');
+        parts.push(`封装：${outs.length} 个成品：${txt}`);
+      }
+      const asm = body.match(/'assembled':\s*(\d+)/);
+      if(asm && Number(asm[1]) > 0) parts.push(`补拼章节：${asm[1]} 章`);
+      return `任务完成 | ${kind} | ${book} | 耗时 ${dur}` + (parts.length ? ' | ' + parts.join('；') : '');
+    }
+  }
+  if(/任务开始 \|/.test(raw)){
+    const km = {chapters:'章节', force:'强制重做', force_tts:'强制重做语音', formats:'输出格式', tts_model:'语音模型'};
+    raw = raw.replace(/params=\{([\s\S]*)\}\s*$/, (mm, body) => {
+      let b = body;
+      b = b.replace(/'chapters':\s*\[([^\]]*)\]/, (m0, arr) => {
+        const xs = arr.split(',').map(x => x.trim()).filter(Boolean);
+        return '章节：' + (xs.length <= 6 ? xs.map(x => `第${x}章`).join('、') : `${xs.length} 章`);
+      });
+      b = b.replace(/'formats':\s*\[([^\]]*)\]/, (m0, arr) => '输出格式：' + arr.replace(/'/g, '').split(',').map(x => x.trim().toUpperCase()).join('、'));
+      b = b.replace(/'tts_model':\s*'auto'/g, "语音模型：自动");
+      b = b.replace(/'([a-z_]+)':\s*/g, (m0, k) => (k in km ? km[k] + '：' : m0))
+           .replace(/\bTrue\b/g, '是').replace(/\bFalse\b/g, '否').replace(/\bNone\b/g, '自动');
+      return b.replace(/['{}]/g, '').replace(/,\s*/g, '；');
+    });
   }
   return raw;
 }
@@ -748,6 +816,7 @@ function renderBook(){
     <span class="stat">字数 <b>${s.chars}</b></span>
     <span class="stat">已标情绪 <b>${s.script_done}/${s.chapters}</b></span>
     <span class="stat">已合成 <b>${s.synth_done}/${s.chapters}</b></span>
+    ${s.pending_join ? `<span class="stat">待拼接 <b>${s.pending_join}</b> 章</span>` : ''}
     <span class="stat">条目 <b>${s.lines}</b></span>
     <span class="stat">音频时长 <b>${fmtDur(s.duration_s)}</b></span>`;
   $('bkDl').innerHTML = (d.outputs || []).map(o =>
@@ -1009,8 +1078,8 @@ function chapterRowHtml(c){
     <td>${c.blocks ? c.blocks : '—'}</td>
     <td>${c.script ? c.lines : '-'}${c.fallback_blocks ? `<span class="small">（兜底${c.fallback_blocks}块）</span>` : ''}</td>
     <td>${c.script ? '<span class="st y">已标注</span>' : '<span class="st n">未标注</span>'}</td>
-    <td>${c.synth ? '<span class="st y">已合成</span>' : '<span class="st n">未合成</span>'}</td>
-    <td>${c.synth ? fmtDur(c.duration_s) : '-'}</td>
+    <td>${c.synth_state === 'lines' ? '<span class="st y" title="全部逐条音频已生成，点“只封装”会直接拼接章节音频，不调用语音模型">逐条已合成<br><span class="small">待拼接/封装</span></span>' : c.synth_state === 'partial' ? `<span class="st n">逐条 ${c.synth_lines_ready || 0}/${c.synth_lines_total || c.lines || 0}</span>` : (c.synth ? '<span class="st y">已合成</span>' : '<span class="st n">未合成</span>')}</td>
+    <td>${c.duration_s ? fmtDur(c.duration_s) : (c.synth_state === 'lines' ? '待拼接' : '-')}</td>
     <td>
       ${c.script ? `<button class="mini" onclick="openEdit(${c.index})">看/改情绪稿</button>` : ''}
       <button class="mini" onclick="redoScript(${c.index})">重标</button>
@@ -1159,7 +1228,16 @@ function renderReaderHead(idx, ch, r){
   const chars = r ? (r.chars || 0) : ((ch && ch.chars) || 0);
   const lines = (r && r.script && r.script.lines) || [];
   let stat = '';
-  if(r) stat = r.script && lines.length ? ` · ${lines.length} 条 · ${ch && ch.synth ? '已合成' : '未合成'}` : ' · 未标注情绪';
+  if(r){
+    if(r.script && lines.length){
+      const cst = ch && ch.synth_state;
+      if(cst === 'lines') stat = ` · ${lines.length} 条 · 逐条已合成（${ch.synth_lines_ready || lines.length}/${ch.synth_lines_total || lines.length}）· 待拼接/封装`;
+      else if(cst === 'partial') stat = ` · ${lines.length} 条 · 逐条已合成 ${ch.synth_lines_ready || 0}/${ch.synth_lines_total || lines.length}`;
+      else stat = ` · ${lines.length} 条 · ${ch && ch.synth ? '已合成' : '未合成'}`;
+    }else{
+      stat = ' · 未标注情绪';
+    }
+  }
   head.innerHTML = `
     <button class="mini" onclick="stepChapter(-1)" title="上一章">◀ 上一章</button>
     <div class="rtitle"><b>第 ${idx} 章</b> <span>${esc(title)}</span></div>
@@ -1804,7 +1882,7 @@ function renderJob(job){
   const pct = job.unit_n ? Math.round(job.unit_i / job.unit_n * 100) : 0;
   const steps = (job.steps || []).map(s => `<span class="jstep ${s.state}" title="${esc(s.detail||'')}">${esc(s.label)}${s.detail ? '：'+esc(s.detail) : ''}</span>`).join('');
   const otherBook = job.book_id !== S.bid ? `（${esc(job.book_id)}）` : '';
-  const logs = (job.logs || []).join('\n');
+  const logs = (job.logs || []).slice().reverse().join('\n');   // 任务面板日志最新在最上面
   const flags = (job.paused && job.status === 'running' ? ' · 已暂停' : '') + (job.stopping && job.status === 'running' ? ' · 停止中…' : '');
   const nextHtml = `
   <div class="jobbox ${cls}">
@@ -1831,15 +1909,15 @@ function renderJob(job){
   </div>`;
   if(nextHtml === jobHtmlSig) return;            // 内容没变：不碰 DOM，点击不会落空
   if(jobPointerDown){ jobPendingRender = true; return; }   // 正按着按钮：等松手、click 派发完再重绘
-  // 轮询会重建任务面板：保留任务日志的滚动位置。用户在底部时跟随最新一行；往上翻看旧日志时不被拉回顶部。
+  // 轮询会重建任务面板：日志最新在最上面。停在顶部时跟随最新一行；往下翻看旧日志时不被拉回顶部。
   const oldLog = box.querySelector('.joblog');
   const oldScroll = oldLog ? oldLog.scrollTop : 0;
-  const oldAtBottom = !oldLog || (oldLog.scrollHeight - oldLog.scrollTop - oldLog.clientHeight <= 6);
+  const oldAtTop = !oldLog || oldLog.scrollTop <= 4;
   jobHtmlSig = nextHtml; jobPendingRender = false;
   box.innerHTML = nextHtml;
   const newLog = box.querySelector('.joblog');
   if(newLog){
-    newLog.scrollTop = oldAtBottom ? newLog.scrollHeight : oldScroll;
+    newLog.scrollTop = oldAtTop ? 0 : oldScroll;
   }
 }
 async function jobAction(act){

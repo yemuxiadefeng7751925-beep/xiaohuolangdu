@@ -215,7 +215,7 @@ def _synth_segment_cached(work: Path, seg: str, voice: str, emotion: str, base_s
                 ok, f0 = _pitch_ok(wpath, voice)
                 if not ok:
                     stats["pitch_fail"] += 1
-                    log.warning(f"音高守卫：检测到 F0={f0}Hz 越出 {voice} 音域，保留当前结果且不换 seed | 文本 {seg[:24]!r}")
+                    log.warning(f"音高守卫：检测到基频 F0={f0} 赫兹，越出 {voice} 音域，保留当前结果且不更换随机种子 | 文本 {seg[:24]!r}")
             if not hit:
                 saved_ok = True
                 if attempt > 0:
@@ -224,7 +224,7 @@ def _synth_segment_cached(work: Path, seg: str, voice: str, emotion: str, base_s
             hit_once = True
             if attempt < attempts - 1:
                 stats["retried"] += 1
-                log.info(f"单段触及时长上限，改文本重试（第{attempt + 1}次，seed 固定）：{last_dur:.1f}s/{cap}s | 文本 {seg[:24]!r}")
+                log.info(f"单段触及时长上限，改文本重试（第{attempt + 1}次，随机种子固定）：{last_dur:.1f} 秒/{cap} 秒 | 文本 {seg[:24]!r}")
                 continue
             # 最后一次仍触顶：尾部补淡出避免拼接咔哒声，并计入汇总告警
             fade_out_tail(wpath, 80)
@@ -288,8 +288,8 @@ def synth_chapter(work: Path, chapter: dict, doc: dict, voice: str, adapter,
     atomic_write_json(marker_path(work, idx), marker)
     if stats["hit"]:
         log.warning(f"第{idx}章音频触顶汇总：新生成 {stats['new']} 段，触发上限 {stats['hit']} 段"
-                    f"（改文本重试 {stats['retried']} 次，成功恢复 {stats['recovered']} 段，仍截断 {stats['truncated']} 段，seed 固定）")
-    log.info(f"章节合成完成 | 第{idx}章 {chapter.get('title', '')[:20]} | {marker['duration_s']}s | {len(parts)} 段（新合成 {seg_total}）")
+                    f"（改文本重试 {stats['retried']} 次，成功恢复 {stats['recovered']} 段，仍截断 {stats['truncated']} 段，随机种子固定）")
+    log.info(f"章节合成完成 | 第{idx}章 {chapter.get('title', '')[:20]} | {marker['duration_s']} 秒 | {len(parts)} 段（新合成 {seg_total}）")
     return marker
 
 
@@ -340,6 +340,104 @@ def line_ready(work: Path, idx: int, li: int, line: dict, voice: str, engine: st
     if not segs:
         return True   # 纯标点/无实词条目：synth_line 会直接落一个短静音，不需要启动语音模型
     return all(p.exists() and p.stat().st_size > 44 for p in segs)
+
+
+_status_cache: dict[tuple, tuple[tuple, tuple[int, int]]] = {}
+_status_lock = threading.Lock()
+
+
+def _audio_cache_sig(work: Path) -> tuple:
+    """live/、wav/ 两个目录的 mtime 签名：目录里新增音频后，逐条就绪统计需要重算。"""
+    sig = []
+    for sub in ("live", "wav"):
+        try:
+            sig.append((work / sub).stat().st_mtime_ns)
+        except OSError:
+            sig.append(0)
+    return tuple(sig)
+
+
+def chapter_lines_status(work: Path, idx: int, doc: dict | None, voice: str, engine: str) -> tuple[int, int]:
+    """返回该章逐条朗声音频就绪数量 (ready, total)：整条 live wav 或全部分段缓存齐全都算就绪。
+    结果按音频目录签名 + 章节稿 mtime + 种子 + 音色/引擎缓存，避免网页轮询反复扫描每一条文件。"""
+    lines = (doc or {}).get("lines") or []
+    total = len(lines)
+    if not total:
+        return 0, 0
+    sp = work / "script" / f"ch{idx:04d}.json"
+    try:
+        st = sp.stat()
+        script_sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        script_sig = (0, 0)
+    seed = book_seed(work, engine, voice)
+    sig = (_audio_cache_sig(work), script_sig, voice, engine, seed, total)
+    key = (str(work), idx)
+    with _status_lock:
+        hit = _status_cache.get(key)
+        if hit and hit[0] == sig:
+            return hit[1]
+    ready = sum(1 for li, ln in enumerate(lines) if line_ready(work, idx, li, ln, voice, engine))
+    res = (ready, total)
+    with _status_lock:
+        if len(_status_cache) > 512:
+            _status_cache.clear()
+        _status_cache[key] = (sig, res)
+    return res
+
+
+def chapter_has_audio(work: Path, idx: int, doc: dict | None, voice: str, engine: str) -> bool:
+    """该章是否已有可用音频：章节级成品已生成，或全部逐条音频已就绪（待拼接）。"""
+    if load_marker(work, idx):
+        return True
+    ready, total = chapter_lines_status(work, idx, doc, voice, engine)
+    return total > 0 and ready == total
+
+
+def finalize_chapter_from_live(work: Path, chapter: dict, doc: dict, voice: str, adapter,
+                               ctl=None, on_progress=None) -> dict | None:
+    """把已齐全的逐条 live 音频拼成章节 WAV + 标记，不调用语音模型。
+    用于后台强制合成被中断、但逐条缓存已全部落盘的恢复场景；仍有缺条时返回 None。"""
+    idx = int(chapter["index"])
+    lines = doc.get("lines") or []
+    total = len(lines)
+    if not total:
+        return None
+    ready, _ = chapter_lines_status(work, idx, doc, voice, adapter.name)
+    if ready != total:
+        return None
+    parts: list[Path] = []
+    gaps: list[int] = []
+    for li, line in enumerate(lines):
+        if ctl:
+            ctl.checkpoint()
+        p = line_audio_path(work, idx, li, line, voice, adapter.name)
+        if not (p.exists() and p.stat().st_size > 44):
+            # 段缓存齐全但整条 live 缺失：synth_line 只拼段缓存（line_ready 已确认不会请求模型）
+            synth_line(work, idx, li, line, voice, adapter)
+        parts.append(p)
+        emotion = (line.get("emotion") or config.DEFAULT_EMOTION).strip()
+        gaps.append(config.LINE_GAP_MS.get(emotion, 220) if li < total - 1 else 0)
+        if on_progress:
+            on_progress(li + 1, total)
+    out = chapter_wav_path(work, idx)
+    frames = concat_wavs(parts, gaps, out, lead_ms=config.CHAPTER_LEAD_MS, tail_ms=config.CHAPTER_TAIL_MS)
+    marker = {
+        "index": idx,
+        "title": chapter.get("title", ""),
+        "ver": SYNTH_VER,
+        "voice": voice,
+        "frames": frames,
+        "duration_s": round(frames / float(config.TTS_SAMPLE_RATE), 3),
+        "lines": total,
+        "segs": total,
+        "new_segs": 0,
+        "source": "live",
+        "ts": time.time(),
+    }
+    atomic_write_json(marker_path(work, idx), marker)
+    log.info(f"章节音频拼接完成（复用逐条缓存，未调用模型） | 第{idx}章 {chapter.get('title', '')[:20]} | {marker['duration_s']} 秒 | {total} 条")
+    return marker
 
 
 def remove_chapter_outputs(work: Path, idx: int) -> int:

@@ -12,7 +12,8 @@ from . import config
 from .annotate import load_script
 from .parsers import SUPPORTED, PARSER_VER, parse_book
 from .segmenter import build_blocks
-from .synth import chapter_wav_path, load_marker
+from .synth import chapter_lines_status, chapter_wav_path, load_marker
+from .tts import get_adapter
 
 log = logging.getLogger("nr.library")
 
@@ -889,11 +890,13 @@ def book_detail(bid: str) -> dict:
     script_files = _indexed_files(wd / "script")
     synth_files = _indexed_files(wd / "synth")
     ch_list = []
-    script_done = synth_done = 0
+    script_done = synth_done = pending_join = 0
     total_dur = 0.0
     total_lines = 0
     total_chars = 0
     script_chars = synth_chars = 0
+    voice = book_voice(bid)
+    engine = get_adapter().name
     # 经验速度：标注 ≈ 11 字/秒（1509 字 134 秒）；语音 ≈ 11 字/秒（2.5x 实时）
     for e in lite:
         idx = int(e["index"])
@@ -901,10 +904,26 @@ def book_detail(bid: str) -> dict:
         doc = load_script(wd, idx) if idx in script_files else None
         mk = load_marker(wd, idx) if idx in synth_files else None
         n_lines = len(doc["lines"]) if doc else 0
-        dur = float(mk["duration_s"]) if mk else 0.0
+        if mk:
+            synth_state = "chapter"
+            lines_ready, lines_total = n_lines, n_lines
+            dur = float(mk["duration_s"])
+            has_audio = True
+        else:
+            lines_ready, lines_total = chapter_lines_status(wd, idx, doc, voice, engine) if doc and n_lines else (0, 0)
+            if lines_total and lines_ready == lines_total:
+                synth_state = "lines"
+                has_audio = True
+            elif lines_ready:
+                synth_state = "partial"
+                has_audio = False
+            else:
+                synth_state = ""
+                has_audio = False
+            dur = 0.0
         total_chars += n_chars
         script_chars += n_chars if doc else 0
-        synth_chars += n_chars if mk else 0
+        synth_chars += n_chars if has_audio else 0
         ch_list.append({
             "index": idx, "title": e["title"], "chars": n_chars,
             "blocks": (bmap.get(idx, 1) if bmap is not None else 0),
@@ -912,20 +931,24 @@ def book_detail(bid: str) -> dict:
             "est_audio_s": round(n_chars / 4.5),
             "est_tts_s": round(n_chars / 11),
             "script": bool(doc), "lines": n_lines, "fallback_blocks": (doc or {}).get("fallback_blocks", 0),
-            "synth": bool(mk), "duration_s": round(dur, 1),
+            "synth": bool(has_audio), "synth_state": synth_state,
+            "synth_lines_ready": lines_ready, "synth_lines_total": lines_total,
+            "duration_s": round(dur, 1),
         })
         script_done += int(bool(doc))
-        synth_done += int(bool(mk))
+        synth_done += int(has_audio)
+        pending_join += int(synth_state == "lines")
         total_lines += n_lines
         total_dur += dur
     return {
         "meta": meta, "chapters": ch_list, "tree": meta.get("tree"),
         "summary": {"chapters": len(lite), "script_done": script_done, "synth_done": synth_done,
+                    "pending_join": pending_join,
                     "lines": total_lines, "duration_s": round(total_dur, 1),
                     "chars": total_chars, "script_chars": script_chars, "synth_chars": synth_chars,
                     "est_script_s": round((total_chars - script_chars) / 11),
                     "est_tts_s": round((script_chars - synth_chars) / 11)},
-        "voice": book_voice(bid),
+        "voice": voice,
         "progress": load_progress(bid),
         "outputs": outputs_for(bid),
     }

@@ -676,6 +676,15 @@ def api_line_audio(bid: str, idx: int, li: int):
         except Exception as e:
             logger.exception(f"直接朗读：逐条合成失败 | 第{idx}章 第{li}条")
             return _err(f"合成失败：{type(e).__name__}: {e}", 500)
+        if not ready:
+            try:
+                dur = wav_duration(path)
+                logger.info(f"直接朗读：第{idx}章 第{li + 1}/{len(lines)} 条逐条音频完成（{dur:.1f} 秒）")
+                rdy, total = synth.chapter_lines_status(wd, idx, doc, voice, adapter.name)
+                if total and rdy == total:
+                    logger.info(f"直接朗读：第{idx}章 {rdy}/{total} 条逐条音频已齐全（章节音频待拼接/封装）")
+            except Exception:
+                logger.exception(f"直接朗读：记录逐条音频完成日志失败 | 第{idx}章 第{li}条")
     return FileResponse(path, media_type="audio/wav", filename=path.name,
                         headers={"Cache-Control": "no-store"})
 

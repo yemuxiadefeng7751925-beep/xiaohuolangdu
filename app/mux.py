@@ -36,7 +36,8 @@ def run_ffmpeg(args: list[str], timeout: int = 7200) -> tuple[int, str]:
     if not ff:
         raise RuntimeError("找不到 ffmpeg，请检查 config.FFMPEG_CANDIDATES 或设置环境变量 FFMPEG")
     cmd = [ff, "-y", "-hide_banner", "-loglevel", "error"] + args
-    log.info("ffmpeg " + " ".join(cmd[:6]) + " ...")
+    log.info("开始调用 ffmpeg 转码封装…")
+    log.debug("ffmpeg 命令：" + " ".join(cmd))
     # CREATE_NO_WINDOW：隐藏窗口运行时不要让 ffmpeg 闪黑框
     p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
                        creationflags=0x08000000)
@@ -84,7 +85,7 @@ def mux_book(book_id: str, title: str, chapters: list[dict], formats: tuple[str,
             raise RuntimeError(f"ffmpeg 封装 {fmt} 失败（code={code}）: {err.strip()[:500]}")
         tmp_out.replace(out)
         total_d = sum(float(c["duration"]) for c in chapters)
-        log.info(f"封装完成 | {out.name} | {out.stat().st_size / 1048576:.1f} MB | 音频 {total_d / 3600:.2f} h | 耗时 {time.time() - t0:.1f}s")
+        log.info(f"封装完成 | {out.name} | {out.stat().st_size / 1048576:.1f} MB | 音频 {total_d / 3600:.2f} 小时 | 耗时 {time.time() - t0:.1f} 秒")
         # 清掉同格式的旧成品（旧的章节范围/旧书名），并记下本次文件名，页面按索引找文件
         for p in library.output_paths(book_id, fmt):
             if p != out and p.exists():
