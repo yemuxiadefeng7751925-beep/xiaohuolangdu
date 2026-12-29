@@ -25,6 +25,7 @@ from urllib.parse import urlparse
 import requests
 
 from . import config
+from .logging_setup import rotate_if_big
 
 log = logging.getLogger("nr.modelctl")
 
@@ -339,6 +340,7 @@ class _Service:
                 return False, f"找不到模型文件：{model_arg}"
             lp = self.log_path()
             lp.parent.mkdir(parents=True, exist_ok=True)
+            rotate_if_big(lp, int(config.LOG_MAX_MB * 1024 * 1024))   # 服务日志超过上限：启动前轮转成 .1，只留 1 份
             with lp.open("a", encoding="utf-8") as f:
                 f.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} start | {' '.join(cmd)} =====\n")
             logf = lp.open("ab")
@@ -388,10 +390,128 @@ class _Service:
         return False, f"{self.label} 加载超时（{timeout}s）。日志：{_read_tail(self.log_path())}"
 
 
-# ---------------- 35B 情绪标注模型 ----------------
+# ---------------- 标注模型：下拉选择 + 按模型自动配置 ----------------
+_LLM_MODEL_ORDER = [
+    "DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic.Q4_K_M.gguf",
+    "Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf",
+    "Huihui-Qwen3.6-35B-A3B-abliterated-ggml-model-Q3_K.gguf",
+    "Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-Q2_K_P.gguf",
+    "Qwen3.5-0.8B-Q8_0.gguf",
+    "Qwen3.5-0.8B-Q4_K_M.gguf",
+]
+
+
+def llm_model_mode(model_path: str) -> str:
+    """判断模型走哪套自动启动参数：mtp（原生 MTP 投机）或 dense（8K + ngram 投机）。
+    MTP 只给 35B-A3B-MTP 系列；路径带 mtp 的 0.8B 草稿目录按 dense 处理，避免错配。"""
+    low = str(model_path or "").replace("/", "\\").lower()
+    if "mtp" in low and ("35b" in low or "a3b" in low):
+        return "mtp"
+    return "dense"
+
+
+def llm_mode_label(mode: str) -> str:
+    if mode == "mtp":
+        return "自动配置：MTP 投机解码 · 8K 上下文 · 留 2.4G 显存"
+    return "自动配置：8K 上下文 · ngram 投机 · 留 700M 显存"
+
+
+def llm_extra_args(model_path: str) -> list[str]:
+    args = config.LLM_SERVER_ARGS.split()
+    if "--spec-type" in args:   # 环境变量里显式写了投机参数：完全按环境变量走
+        return args
+    mode = llm_model_mode(model_path)
+    if mode == "mtp" and config.LLM_MTP_ARGS.strip():
+        args += config.LLM_MTP_ARGS.split()
+    elif mode == "dense" and config.LLM_DENSE_ARGS.strip():
+        args += config.LLM_DENSE_ARGS.split()
+    return args
+
+
+def llm_model_entry(path: str | Path) -> dict:
+    p = Path(path)
+    name = p.name
+    mode = llm_model_mode(str(p))
+    label = config.LLM_MODEL_LABELS.get(name, name)
+    return {
+        "path": str(p),
+        "name": name,
+        "dir": p.parent.name,
+        "label": label,
+        "mode": mode,
+        "mode_label": llm_mode_label(mode),
+        "recommended": name in _LLM_MODEL_ORDER[:2],
+    }
+
+
+def selected_llm_path() -> str:
+    """当前选中的标注模型：优先 .cache\\llm_selected.json，文件不在就回退 LLM_MODEL_PATH。"""
+    f = config.LLM_SELECTED_FILE
+    try:
+        if f.exists():
+            d = json.loads(f.read_text(encoding="utf-8"))
+            saved = str(d.get("path") or "").strip()
+            if saved and Path(saved).exists():
+                return str(Path(saved).resolve())
+            if saved:
+                log.warning(f"已保存的标注模型不存在，回退默认模型：{saved}")
+    except Exception as e:
+        log.warning(f"读取标注模型选择失败，回退默认模型：{e}")
+    p = Path(config.LLM_MODEL_PATH)
+    return str(p.resolve()) if p.exists() else str(p)
+
+
+def set_selected_llm_model(model: str) -> str:
+    """校验并保存下拉框选择的标注模型路径（原子写）；支持传完整路径或文件名。"""
+    raw = str(model or "").strip().strip('"')
+    if not raw:
+        raise ValueError("缺少模型路径")
+    p = Path(raw)
+    if not p.exists():
+        matches = [m for m in llm_service.list_models() if m["name"] == raw or m["name"] == p.name]
+        if not matches:
+            raise ValueError(f"找不到模型文件：{raw}")
+        p = Path(matches[0]["path"])
+    if "mmproj" in p.name.lower() or p.suffix.lower() != ".gguf":
+        raise ValueError(f"不是可用的标注模型 GGUF：{p.name}")
+    rp = str(p.resolve())
+    f = config.LLM_SELECTED_FILE
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_name(f.name + ".tmp")
+    tmp.write_text(json.dumps({"path": rp, "updated_at": time.strftime("%Y-%m-%d %H:%M:%S")}, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, f)
+    log.info(f"标注模型选择已保存：{rp}")
+    return rp
+
+
+def llm_active_model_id() -> str:
+    """向 llama-server /v1/models 查当前真正加载的模型 id；服务不在线返回空串。"""
+    try:
+        r = requests.get(config.LLM_BASE_URL.rstrip("/") + "/models", timeout=2.0)
+        if r.status_code == 200:
+            items = r.json().get("data") or []
+            if items:
+                return str(items[0].get("id") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def llm_model_matches(active: str, desired: str) -> bool:
+    """比较 llama-server 返回的模型 id 与下拉框选择的路径/文件名。"""
+    if not active or not desired:
+        return False
+    a = str(active).replace("/", "\\").strip().lower()
+    d = str(desired).replace("/", "\\").strip().lower()
+    if a == d or Path(a).name == Path(d).name or Path(a).stem == Path(d).stem:
+        return True
+    return d.endswith("\\" + a) or d.endswith("/" + a)
+
+
+# ---------------- 情绪标注模型（可选 9B / 35B）----------------
 class LLMService(_Service):
     name = "llm"
-    label = "情绪标注模型 35B"
+    label = "情绪标注模型"
     port = LLM_PORT
     exe_name = "llama-server.exe"
     log_file = "llm-server.log"
@@ -399,7 +519,7 @@ class LLMService(_Service):
 
     def __init__(self):
         super().__init__()
-        self.cur_model = config.LLM_MODEL_PATH
+        self.cur_model = selected_llm_path()
         self._exe: str | None = None
 
     def _health_url(self) -> str:
@@ -435,6 +555,12 @@ class LLMService(_Service):
         paths: list[Path] = []
         if config.LLM_MODEL_PATH:
             paths.append(Path(config.LLM_MODEL_PATH))
+        try:
+            saved = selected_llm_path()
+            if saved:
+                paths.append(Path(saved))
+        except Exception:
+            pass
         for d in config.LLM_MODEL_DIRS:
             dp = Path(d)
             if dp.exists():
@@ -445,26 +571,38 @@ class LLMService(_Service):
                 if rp in seen or not p.exists() or "mmproj" in p.name.lower():
                     continue
                 seen.add(rp)
-                out.append({"path": rp, "name": p.name, "dir": p.parent.name, "size_mb": round(p.stat().st_size / 1048576)})
+                ent = llm_model_entry(rp)
+                ent["size_mb"] = round(p.stat().st_size / 1048576)
+                out.append(ent)
             except OSError:
                 continue
+        order = {n: i for i, n in enumerate(_LLM_MODEL_ORDER)}
+        out.sort(key=lambda x: (order.get(x["name"], len(order)), x["name"].lower()))
         return out
 
     def _model_arg(self, cmd: list[str]) -> str:
         return cmd[2] if len(cmd) > 2 and cmd[1] in ("-m", "--model") else cmd[2]
 
     def _extra_args(self, model_path: str) -> list[str]:
-        """MTP 模型（路径/文件名含 mtp）追加投机解码参数；其他模型不加，避免不支持的引擎报错。"""
-        args = config.LLM_SERVER_ARGS.split()
-        if "mtp" in model_path.lower() and "--spec-type" not in args and config.LLM_MTP_ARGS.strip():
-            args += config.LLM_MTP_ARGS.split()
-        return args
+        return llm_extra_args(model_path)
 
     def _model_info(self) -> dict:
         cur = self.cur_model or config.LLM_MODEL_PATH
-        return {"model": Path(cur).name, "model_path": cur,
-                "exe": self.find_exe() or "", "args": " ".join(self._extra_args(cur)),
-                "models": self.list_models(), "default_model": config.LLM_MODEL_PATH}
+        sel = selected_llm_path()
+        mode = llm_model_mode(cur)
+        sel_mode = llm_model_mode(sel)
+        running = bool(self.proc and self.proc.poll() is None) or bool(_port_pid(self.port))
+        return {
+            "model": Path(cur).name, "model_path": cur,
+            "model_label": config.LLM_MODEL_LABELS.get(Path(cur).name, Path(cur).name),
+            "mode": mode, "mode_label": llm_mode_label(mode),
+            "exe": self.find_exe() or "", "args": " ".join(self._extra_args(cur)),
+            "models": self.list_models(), "default_model": config.LLM_MODEL_PATH,
+            "selected_model": sel,
+            "selected_label": config.LLM_MODEL_LABELS.get(Path(sel).name, Path(sel).name),
+            "selected_mode": sel_mode, "selected_mode_label": llm_mode_label(sel_mode),
+            "restart_required": bool(running and not llm_model_matches(cur, sel)),
+        }
 
     def _build(self, model: str | None) -> tuple[list[str], Path]:
         exe = self.find_exe()
@@ -542,16 +680,27 @@ def stop_other(name: str) -> None:
         time.sleep(1.0)
 
 
-def ensure_llm(ctl=None, tick=None) -> tuple[bool, str, bool]:
-    """确保 35B 在线。返回 (ok, msg, started_by_us)。"""
+def ensure_llm(ctl=None, tick=None, model: str | None = None) -> tuple[bool, str, bool]:
+    """确保所选标注模型在线；在线但模型不一致时自动停掉旧模型换新模型。
+    返回 (ok, msg, started_by_us)。"""
+    desired = str(Path(model or selected_llm_path()))
     st = llm_service.status()
     if st["state"] == "ready":
-        return True, "已在运行", False
-    if st["state"] == "loading" or st["state"] == "starting":
-        ok, msg = llm_service.wait_ready(config.LLM_START_TIMEOUT, tick=tick, ctl=ctl)
-        return ok, msg, False
+        active = llm_active_model_id()
+        if not active or llm_model_matches(active, desired):
+            return True, "已在运行", False
+        log.info(f"在线标注模型与所选不一致，自动切换 | 当前={active} | 目标={desired}")
+        llm_service.stop()
+    elif st["state"] in ("loading", "starting"):
+        cur = str(llm_service.cur_model or "")
+        if cur and not llm_model_matches(cur, desired):
+            log.info(f"正在加载的标注模型与所选不一致，自动切换 | 当前={cur} | 目标={desired}")
+            llm_service.stop()
+        else:
+            ok, msg = llm_service.wait_ready(config.LLM_START_TIMEOUT, tick=tick, ctl=ctl)
+            return ok, msg, False
     stop_other("llm")
-    ok, msg = llm_service.start()
+    ok, msg = llm_service.start(desired)
     if not ok:
         return False, msg, False
     ok, msg = llm_service.wait_ready(config.LLM_START_TIMEOUT, tick=tick, ctl=ctl)

@@ -61,6 +61,8 @@ def mux_book(book_id: str, title: str, chapters: list[dict], formats: tuple[str,
     for fmt in formats:
         fmt = fmt.lower().lstrip(".")
         out = library.output_file(book_id, fmt, title, chapters)
+        # 每本小说独立目录：out\\已合成语音\\<书名>\\，目录不存在先建
+        out.parent.mkdir(parents=True, exist_ok=True)
         # 先写到同目录临时文件，成功后原子替换：ffmpeg 中途失败不会把上一次的成品弄丢
         tmp_out = out.with_name(out.stem + ".part" + out.suffix)
         if tmp_out.exists():
@@ -90,7 +92,7 @@ def mux_book(book_id: str, title: str, chapters: list[dict], formats: tuple[str,
                     p.unlink()
                 except OSError:
                     pass
-        library.save_out_index(book_id, fmt, out.name)
+        library.save_out_index(book_id, fmt, out)
         outputs.append({"format": fmt, "file": out.name, "bytes": out.stat().st_size, "duration_s": round(total_d, 1),
                         "chapters": len(chapters)})
     return outputs

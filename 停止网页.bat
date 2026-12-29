@@ -1,5 +1,7 @@
 @echo off
 chcp 936 >nul
+cd /d "%~dp0"
+if exist ".cache\ui_alive.json" del /q ".cache\ui_alive.json"
 set "KILLED="
 for /f "tokens=5" %%a in ('netstat -ano ^| findstr /R /C:"127.0.0.1:8503 .*LISTENING"') do (
   taskkill /PID %%a /T /F >nul 2>nul

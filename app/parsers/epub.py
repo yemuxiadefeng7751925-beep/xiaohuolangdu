@@ -1,5 +1,6 @@
 """EPUB 解析：zip + OPF spine 顺序 + lxml 提正文。不引入 ebooklib，lxml 已在依赖里。"""
 import posixpath
+import re
 import zipfile
 from pathlib import Path
 
@@ -25,8 +26,13 @@ def _read(zf: zipfile.ZipFile, name: str) -> bytes | None:
 
 def _html_to_text(raw: bytes) -> tuple[str, str]:
     """返回 (first_heading, 正文)。按块级元素换行，保留段落。"""
+    # 很多 EPUB 的 XHTML 带 <?xml version="1.0" encoding="utf-8"?>；把它解码成 str 再交给 lxml.html 会抛
+    # ValueError（Unicode strings with encoding declaration are not supported），以前被 except 吞掉后整章变空。
+    # 先去掉 BOM 和 XML 声明再解析，正常 XHTML 和带声明的 EPUB 都能提取正文。
+    src = raw.decode("utf-8-sig", errors="replace")
+    src = re.sub(r"^\s*<\?xml[^>]*\?>", "", src, count=1)
     try:
-        doc = html.fromstring(raw.decode("utf-8", errors="replace"))
+        doc = html.fromstring(src)
     except Exception:
         doc = html.fromstring("<html><body></body></html>")
     for bad in doc.xpath("//script|//style"):

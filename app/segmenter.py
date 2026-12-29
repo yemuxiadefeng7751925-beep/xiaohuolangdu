@@ -1,4 +1,4 @@
-"""分块器：把一章切成给模型看的“块”（场景级，250~800 字，目标 600），纯 Python。
+"""分块器：把一章切成给模型看的“块”（场景级，默认 500~1000 字，目标 1000），纯 Python。
 分块只在段落/句子边界断开；单句超长时在分句标点处拆，绝不从句中硬切。"""
 import re
 
@@ -71,7 +71,7 @@ def _partition_units(units: list[str], minimum: int, target: int, hard_max: int)
 
 
 def build_blocks(text: str, target: int | None = None, hard_max: int | None = None, minimum: int | None = None) -> list[dict]:
-    """返回 [{"i": 0-based, "text": str}]；每块 250~800 字（默认），只在段落/句子/分句边界断开。"""
+    """返回 [{"i": 0-based, "text": str}]；每块默认 500~1000 字，只在段落/句子/分句边界断开。"""
     target = target or config.BLOCK_TARGET
     hard_max = hard_max or config.BLOCK_MAX
     minimum = minimum or config.BLOCK_MIN

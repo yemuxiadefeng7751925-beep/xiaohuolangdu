@@ -12,6 +12,11 @@ if not exist ".venv\Scripts\pythonw.exe" (
 )
 netstat -ano | findstr /R /C:"127.0.0.1:8503 .*LISTENING" >nul
 if not errorlevel 1 (
+  curl -s -m 2 http://127.0.0.1:8503/api/ui/alive | findstr /X /C:"1" >nul
+  if not errorlevel 1 (
+    echo 网页服务已在运行且旧网页仍开着，不重复打开浏览器
+    exit /b 0
+  )
   start "" "http://127.0.0.1:8503"
   exit /b 0
 )

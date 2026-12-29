@@ -1,26 +1,39 @@
 """本地小说朗读 Web 服务（单音色情感版）：python -m app.server → http://127.0.0.1:8503"""
+import asyncio
+import json
 import logging
 import os
+import re
+import secrets
 import shutil
+import urllib.parse
 import sys
 import threading
 import time
 from pathlib import Path
 
 from fastapi import FastAPI, File, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
 from . import annotate, config, library, modelctl, pipeline, synth
+from .parsers import chm as chm_parser
 from .jsonrepair import normalize_entries
-from .logging_setup import setup as setup_logging, tail_logs
+from .logging_setup import rotate_if_big, setup as setup_logging, tail_logs
+from .logzh import translate_line
 from .tts import get_adapter
+from .audio import normalize_wav, wav_duration
+from .textutil import clean_tts_segment, has_speakable, strip_for_tts
+from . import voiceguard
 
 # pythonw（无控制台）启动时 sys.stdout / sys.stderr 是 None：重定向到日志文件，行为与有控制台一致
 if sys.stdout is None or sys.stderr is None:
     config.LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    _maxb = int(config.LOG_MAX_MB * 1024 * 1024)
     if sys.stdout is None:
+        rotate_if_big(config.LOGS_DIR / "web.out.log", _maxb)   # 打开前轮转：文件被占住后 Windows 改不了名
         sys.stdout = open(config.LOGS_DIR / "web.out.log", "a", encoding="utf-8", buffering=1, errors="replace")
     if sys.stderr is None:
+        rotate_if_big(config.LOGS_DIR / "web.err.log", _maxb)
         sys.stderr = open(config.LOGS_DIR / "web.err.log", "a", encoding="utf-8", buffering=1, errors="replace")
 
 setup_logging()
@@ -49,12 +62,39 @@ PAGE_LEFT_GRACE = float(os.environ.get("PAGE_LEFT_GRACE", "4"))
 _tabs: dict[str, dict] = {}
 _tabs_lock = threading.Lock()
 _watchdog = {"done": True}
+_ui_alive = {"written": 0.0}
+
+
+def _mark_ui_alive() -> None:
+    """把“网页还开着”记到 .cache\\ui_alive.json（最多每秒写一次，别每次 1.2 秒心跳都动盘）。
+    重启服务时用它的时间戳判断旧网页是否仍在轮询：在就不再弹新浏览器窗口。"""
+    now = time.time()
+    if now - _ui_alive["written"] < 1.0:
+        return
+    _ui_alive["written"] = now
+    try:
+        config.UI_ALIVE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = config.UI_ALIVE_FILE.with_name(config.UI_ALIVE_FILE.name + ".tmp")
+        tmp.write_text(json.dumps({"ts": now}), encoding="utf-8")
+        os.replace(tmp, config.UI_ALIVE_FILE)
+    except OSError:
+        pass
+
+
+def ui_recently_alive() -> bool:
+    """最近 UI_ALIVE_FRESH 秒内有没有网页心跳（后台标签页轮询会被浏览器节流到约 1 分钟一次，所以阈值给得宽）。"""
+    try:
+        ts = float(json.loads(config.UI_ALIVE_FILE.read_text(encoding="utf-8")).get("ts") or 0)
+        return (time.time() - ts) < config.UI_ALIVE_FRESH
+    except Exception:
+        return False
 
 
 def _tab_ping(pid: str, visible: bool) -> None:
     with _tabs_lock:
         _tabs[pid] = {"at": time.time(), "visible": visible, "left_at": 0.0}
     _watchdog["done"] = False
+    _mark_ui_alive()
 
 
 def _tab_left(pid: str) -> None:
@@ -97,6 +137,13 @@ def api_pagehide():
     return {"ok": True}
 
 
+@app.get("/api/ui/alive")
+def api_ui_alive():
+    """给启动脚本用：最近还有没有开着的网页。纯文本 "1"/"0"（bat 里 findstr 好匹配）。
+    有 → 启动脚本不再新开浏览器标签；没有 → 正常打开网页。"""
+    return PlainTextResponse("1" if ui_recently_alive() else "0")
+
+
 def _stop_everything_by_page_gone():
     runner = pipeline.runner
     j = runner.job
@@ -113,6 +160,10 @@ def _stop_everything_by_page_gone():
                 logger.info(f"看门狗停止服务 | {name} | {msg}")
         except Exception:
             logger.exception(f"看门狗停止服务失败 | {name}")
+    try:
+        config.UI_ALIVE_FILE.unlink(missing_ok=True)   # 网页已关：下次启动网页要正常弹浏览器
+    except OSError:
+        pass
     logger.info("网页已关闭且无新请求：任务与模型服务已全部停止")
 
 
@@ -123,6 +174,9 @@ def _start_page_watchdog():
             if _watchdog["done"]:
                 continue
             try:
+                # 种子试听期间浏览器会暂停心跳，但试听是用户主动请求，不能因此把语音服务停掉
+                if _seed_audition_lock.locked():
+                    continue
                 if _tab_cleanup() == 0:
                     _watchdog["done"] = True
                     _stop_everything_by_page_gone()
@@ -191,7 +245,9 @@ def api_overview():
         "job": pipeline.runner.snapshot(), "library_total": library.library_count(),
         "min_free_vram_mb": config.TTS_MIN_FREE_VRAM_MB,
         "services": {"llm": modelctl.llm_service.status(), "tts": modelctl.tts_service.status()},
-        "disk": _disk(), "tts_model": modelctl.tts_service.cur_model, "llm_model_path": config.LLM_MODEL_PATH,
+        "disk": _disk(), "tts_model": modelctl.tts_service.cur_model,
+         "tts_model_label": config.SPEECHCPP_MODEL_LABELS.get(Path(str(modelctl.tts_service.cur_model or "")).name, modelctl.tts_service.cur_model),
+         "llm_model_path": modelctl.selected_llm_path(),
     }
 
 
@@ -202,6 +258,23 @@ def api_services():
             "gpu": pipeline.gpu_memory(), "disk": _disk()}
 
 
+@app.post("/api/service/llm/model")
+async def api_service_llm_model(request: Request):
+    """保存标注模型下拉框选择（无需改配置）；服务在跑别的模型时提示重启，任务开始前也会自动切换。"""
+    if pipeline.runner.job and pipeline.runner.job.status == "running":
+        return _err("有任务在运行，等它结束再切换标注模型")
+    body = await request.json() if await request.body() else {}
+    try:
+        path = modelctl.set_selected_llm_model(str(body.get("model") or ""))
+    except ValueError as e:
+        return _err(str(e))
+    st = modelctl.llm_service.status()
+    restart_required = bool(st.get("restart_required"))
+    logger.info(f"网页选择标注模型 | {path} | 需要重启={restart_required}")
+    return {"ok": True, "selected_model": path, "restart_required": restart_required,
+            "model": modelctl.llm_model_entry(path)}
+
+
 @app.post("/api/service/{name}/start")
 async def api_service_start(name: str, request: Request):
     if name not in modelctl.BOTH:
@@ -209,9 +282,18 @@ async def api_service_start(name: str, request: Request):
     if pipeline.runner.job and pipeline.runner.job.status == "running":
         return _err("有任务在运行，模型服务由任务自动切换，等它结束再手动操作")
     body = await request.json() if await request.body() else {}
+    model_arg = (body.get("model") or "").strip() or None
+    if name == "llm":
+        if model_arg:
+            try:
+                model_arg = modelctl.set_selected_llm_model(model_arg)   # 启动所选模型并记住选择
+            except ValueError as e:
+                return _err(str(e))
+        else:
+            model_arg = modelctl.selected_llm_path()
     svc = modelctl.BOTH[name]
     modelctl.stop_other(name)  # 8G 显存互斥：先停另一个，再起这个
-    ok, msg = svc.start((body.get("model") or "").strip() or None)
+    ok, msg = svc.start(model_arg)
     if not ok:
         return _err(msg)
     logger.info(f"网页启动服务 | {name} | {msg}")
@@ -233,10 +315,18 @@ def api_service_stop(name: str):
 
 # ---------------- 书库 ----------------
 @app.get("/api/books")
-def api_books(q: str = "", offset: int = 0, limit: int = 60, refresh: bool = False):
+def api_books(q: str = "", offset: int = 0, limit: int = 60, refresh: bool = False,
+              category: str = "", sort: str = "name"):
     if refresh:
         library.scan_library(force=True)
-    return library.search(q.strip(), max(0, offset), max(1, min(limit, 200)))
+    return library.search(q.strip(), max(0, offset), max(1, min(limit, 200)),
+                          category=category.strip(), sort=sort.strip() or "name")
+
+
+@app.get("/api/library/synth")
+def api_synth_library():
+    """已合成语音目录：每本有完整合成章节/封装成品的书一个独立目录。"""
+    return library.synth_library()
 
 
 @app.post("/api/books/open")
@@ -244,7 +334,7 @@ async def api_books_open(request: Request):
     body = await request.json()
     path = (body.get("path") or "").strip().strip('"')
     if not path:
-        return _err("请填写书的完整路径（TXT 或 EPUB）")
+        return _err("请填写书的完整路径（TXT、EPUB 或 CHM）")
     try:
         meta = library.prepare_book(path)
     except Exception as e:
@@ -257,7 +347,7 @@ async def api_books_upload(file: UploadFile = File(...)):
     name = Path(file.filename or "book.txt").name
     ext = Path(name).suffix.lower()
     if ext not in library.SUPPORTED:
-        return _err("只支持 TXT / EPUB 文件")
+        return _err("只支持 TXT / EPUB / CHM 文件")
     config.BOOKS_DIR.mkdir(parents=True, exist_ok=True)
     dest = config.BOOKS_DIR / name
     with dest.open("wb") as f:
@@ -297,6 +387,7 @@ def api_book_delete(bid: str, outputs: bool = False):
     if _job_running_on(bid):
         return _err("这本书正在跑任务，先停止再删除")
     wd = library.work_dir(bid)
+    library.cleanup_synth_folder(bid, remove_outputs=outputs)
     if wd.exists():
         shutil.rmtree(wd, ignore_errors=True)
     if outputs:
@@ -330,16 +421,198 @@ async def api_book_voice(bid: str, request: Request):
     return {"ok": True, "voice": new}
 
 
+_seed_audition_lock = threading.Lock()
+
+
+def _seed_info(bid: str) -> dict:
+    wd = library.work_dir(bid)
+    adapter = get_adapter()
+    voice = library.book_voice(bid)
+    default = synth.voice_seed(adapter.name, voice)
+    saved = synth.saved_seed(wd)
+    return {
+        "seed": saved if saved is not None else default,
+        "default_seed": default,
+        "custom": saved is not None,
+        "voice": voice,
+        "engine": adapter.name,
+    }
+
+
+@app.get("/api/book/{bid}/seed")
+def api_book_seed_get(bid: str):
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    return {"ok": True, **_seed_info(bid)}
+
+
+@app.post("/api/book/{bid}/seed")
+async def api_book_seed_set(bid: str, request: Request):
+    """选定这本书固定使用的采样种子；传 null 恢复音色默认种子。"""
+    if _job_running_on(bid):
+        return _err("这本书正在跑任务，先停止再改种子")
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    body = await request.json()
+    raw = body.get("seed")
+    seed = None
+    if raw is not None and raw != "":
+        if isinstance(raw, bool):
+            return _err("种子必须是整数")
+        try:
+            seed = int(raw)
+        except (TypeError, ValueError):
+            return _err("种子必须是 0 ~ 2147483647 的整数")
+        if seed < 0 or seed > 0x7FFFFFFF:
+            return _err("种子必须是 0 ~ 2147483647 的整数")
+    wd = library.work_dir(bid)
+    adapter = get_adapter()
+    voice = library.book_voice(bid)
+    old = synth.book_seed(wd, adapter.name, voice)
+    try:
+        synth.save_book_seed(wd, seed)
+    except ValueError as e:
+        return _err(str(e))
+    info = _seed_info(bid)
+    if info["seed"] != old:
+        n = synth.invalidate_all_chapters(wd)
+        logger.info(f"换种子 | {bid} | {old} -> {info['seed']} | 作废章节 {n}")
+    return {"ok": True, **info, "invalidated": info["seed"] != old}
+
+
+@app.post("/api/book/{bid}/seed/audition")
+async def api_book_seed_audition(bid: str, request: Request):
+    """粘贴一句话，用多个种子各合成一条同一音色的试听 WAV。"""
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    j = pipeline.runner.job
+    if j and j.status == "running":
+        return _err("有任务正在运行，等它结束或先停止任务再试听", 409)
+    body = await request.json()
+    text = clean_tts_segment(strip_for_tts(str(body.get("text") or "")))
+    if not text or not has_speakable(text):
+        return _err("请输入要试听的文字")
+    if len(text) > 160:
+        return _err("试听文字请控制在 160 字以内")
+    voice = str(body.get("voice") or library.book_voice(bid)).strip() or library.book_voice(bid)
+    if voice not in config.QWEN3_SPEAKERS:
+        return _err(f"音色不在可用列表里: {voice}")
+    raw_seeds = body.get("seeds")
+    seeds: list[int] = []
+    if isinstance(raw_seeds, list) and raw_seeds:
+        if len(raw_seeds) > 6:
+            return _err("一次最多试听 6 个种子")
+        for x in raw_seeds:
+            if isinstance(x, bool):
+                return _err("种子必须是整数")
+            try:
+                s = int(x)
+            except (TypeError, ValueError):
+                return _err("种子必须是 0 ~ 2147483647 的整数")
+            if s < 0 or s > 0x7FFFFFFF:
+                return _err("种子必须是 0 ~ 2147483647 的整数")
+            if s not in seeds:
+                seeds.append(s)
+    else:
+        try:
+            count = int(body.get("count") or 4)
+        except (TypeError, ValueError):
+            count = 4
+        count = max(1, min(6, count))
+        rng = secrets.SystemRandom()
+        while len(seeds) < count:
+            s = rng.randint(1, 0x7FFFFFFF)
+            if s not in seeds:
+                seeds.append(s)
+    adapter = get_adapter()
+    # 合成是阻塞调用（每个种子几秒到十几秒），丢到线程池跑，避免卡住整个 Web 事件循环：
+    # 卡住时浏览器 /api/overview 心跳进不来，看门狗会误判网页已关并把语音服务停掉
+    try:
+        items, start_error = await asyncio.to_thread(
+            _run_seed_audition, bid, text, voice, seeds, adapter
+        )
+    except Exception as e:
+        logger.exception(f"种子试听异常 | {bid}")
+        return _err(f"种子试听失败：{type(e).__name__}: {e}", 500)
+    if start_error:
+        return _err(f"语音服务启动失败：{start_error}", 500)
+    info = _seed_info(bid)
+    logger.info(f"种子试听 | {bid} | voice={voice} | seeds={seeds} | text={text[:24]!r}")
+    return {"ok": True, "voice": voice, "engine": adapter.name, "text": text, **info, "items": items}
+
+
+def _run_seed_audition(bid: str, text: str, voice: str, seeds: list[int], adapter):
+    """在线程中执行：锁住看门狗，逐颗种子合成；每条前确认语音服务还在，停了就重新拉起再合成。"""
+    wd = library.work_dir(bid)
+    with _seed_audition_lock:
+        ok, _ = adapter.health()
+        if not ok:
+            ok2, msg, _ = modelctl.ensure_tts(None)
+            if not ok2:
+                return [], msg
+        token = secrets.token_hex(6)
+        adir = wd / "audition"
+        adir.mkdir(parents=True, exist_ok=True)
+        items = []
+        for seed in seeds:
+            ok, _ = adapter.health()
+            if not ok:
+                ok2, msg, _ = modelctl.ensure_tts(None)
+                if not ok2:
+                    items.append({"seed": seed, "error": f"语音服务启动失败：{msg}"})
+                    continue
+            try:
+                raw = synth._synth_retry(adapter, text, voice, config.DEFAULT_EMOTION, seed)
+            except Exception as e:
+                items.append({"seed": seed, "error": f"{type(e).__name__}: {e}"})
+                continue
+            fname = f"aud_{token}_{seed}.wav"
+            p = adir / fname
+            normalize_wav(raw, p)
+            okp, f0 = synth._pitch_ok(p, voice)
+            items.append({
+                "seed": seed,
+                "url": f"/api/book/{urllib.parse.quote(bid, safe='')}/audition/{token}/{fname}",
+                "duration_s": round(wav_duration(p), 2),
+                "f0": f0,
+                "pitch_ok": bool(okp),
+            })
+        return items, None
+
+
+@app.get("/api/book/{bid}/audition/{token}/{fname}")
+def api_book_seed_audition_audio(bid: str, token: str, fname: str):
+    if not re.fullmatch(r"[0-9a-f]{8,32}", token) or not re.fullmatch(r"aud_[0-9a-f]+_\d+\.wav", fname):
+        return _err("试听音频不存在", 404)
+    p = library.work_dir(bid) / "audition" / fname
+    if not p.exists():
+        return _err("试听音频不存在", 404)
+    return FileResponse(p, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/book/{bid}/chapter/{idx}")
 def api_chapter(bid: str, idx: int):
     wd = library.work_dir(bid)
+    # CHM：章节自带解包后的 txt 页路径 → 只读这一页（毫秒级）；不再为了看一章去反序列化整本 421MB chapters.json
+    src = library.chapter_source(bid, idx)
+    if src:
+        try:
+            _, text = chm_parser.read_page(src)
+        except Exception:
+            text = ""
+        if text.strip():
+            meta = library.chapter_lite(bid, idx)
+            doc = annotate.load_script(wd, idx)
+            return {"index": idx, "title": meta["title"] if meta else "", "chars": len(text),
+                    "text": text, "text_head": text[:600], "script": doc}
     chapters = library.load_chapters(bid)
     ch = next((c for c in chapters if int(c["index"]) == idx), None)
     if not ch:
         return _err("章节不存在", 404)
     doc = annotate.load_script(wd, idx)
-    return {"index": idx, "title": ch["title"], "chars": len(ch["text"]), "text_head": ch["text"][:600],
-            "script": doc}
+    # text 给阅读区展示未标注章节的完整原文；text_head 保留给旧调用方
+    return {"index": idx, "title": ch["title"], "chars": len(ch["text"]),
+            "text": ch["text"], "text_head": ch["text"][:600], "script": doc}
 
 
 @app.post("/api/book/{bid}/chapter/{idx}")
@@ -371,8 +644,8 @@ def api_line_audio(bid: str, idx: int, li: int):
     if not library.get_meta(bid):
         return _err("找不到这本书（先打开书）", 404)
     j = pipeline.runner.job
-    if j and j.status == "running":
-        return _err("有任务正在运行，等它结束或先停止任务再朗读", 409)
+    job_running = bool(j and j.status == "running")
+    job_blocks_play = job_running and getattr(j, "kind", "") != "tts"
     wd = library.work_dir(bid)
     doc = annotate.load_script(wd, idx)
     if not doc:
@@ -382,20 +655,126 @@ def api_line_audio(bid: str, idx: int, li: int):
         return _err(f"条目超出范围（0~{len(lines) - 1}）", 404)
     adapter = get_adapter()
     voice = library.book_voice(bid)
+    line = lines[li]
     with _live_lock:
-        ok, h = adapter.health()
-        if not ok:
-            ok2, msg, _ = modelctl.ensure_tts(None)
-            if not ok2:
-                logger.error(f"直接朗读：语音服务启动失败 | {msg}")
-                return _err(f"语音服务启动失败：{msg}", 500)
+        # 先看这条是不是已经有缓存音频（整条 wav 或每段 wav 都在）：在就直接拼/取，不体检也不拉起语音模型。
+        # 全部已合成好时纯听书 = 0 显存占用、服务重启后也不用重新加载模型。
+        ready = synth.line_ready(wd, idx, li, line, voice, adapter.name)
+        if job_blocks_play and not ready:
+            # 标注/封装/一键任务运行时，缺缓存的条目不抢 GPU；只合成语音(tts)任务允许边合成边直接朗读，由 synth 的段级锁串行化。
+            return _err("有任务正在运行，等它结束或先停止任务再朗读", 409)
+        if not ready:
+            ok, h = adapter.health()
+            if not ok:
+                logger.info(f"直接朗读：第{idx}章第{li}条没有缓存音频，启动语音服务合成")
+                ok2, msg, _ = modelctl.ensure_tts(None)
+                if not ok2:
+                    logger.error(f"直接朗读：语音服务启动失败 | {msg}")
+                    return _err(f"语音服务启动失败：{msg}", 500)
         try:
-            path = synth.synth_line(wd, idx, li, lines[li], voice, adapter)
+            path = synth.synth_line(wd, idx, li, line, voice, adapter)
         except Exception as e:
             logger.exception(f"直接朗读：逐条合成失败 | 第{idx}章 第{li}条")
             return _err(f"合成失败：{type(e).__name__}: {e}", 500)
     return FileResponse(path, media_type="audio/wav", filename=path.name,
                         headers={"Cache-Control": "no-store"})
+
+
+_ready_cache: dict[tuple, tuple[tuple[int, int], list[bool]]] = {}
+_ready_lock = threading.Lock()
+
+
+def _audio_dirs_sig(wd: Path) -> tuple[int, int]:
+    """live/、wav/ 两个缓存目录的 mtime：任何一条音频落盘都会让它变，用来判断章节就绪表要不要重算。"""
+    sig = []
+    for sub in ("live", "wav"):
+        try:
+            sig.append((wd / sub).stat().st_mtime_ns)
+        except OSError:
+            sig.append(0)
+    return (sig[0], sig[1])
+
+
+@app.get("/api/book/{bid}/chapter/{idx}/ready")
+def api_chapter_ready(bid: str, idx: int):
+    """本章每一条是否已有缓存音频（True = 直接取/拼就能播，不用起语音模型）。
+    前端预取一次拿整章的就绪表，直接跳过已缓存条目，不再逐条试探+下载；只有 False 的条目才去请求合成。"""
+    if not library.get_meta(bid):
+        return _err("找不到这本书（先打开书）", 404)
+    wd = library.work_dir(bid)
+    doc = annotate.load_script(wd, idx)
+    if not doc:
+        return _err("本章还没有情绪稿：先点【只标注情绪】或【批量生成有声书】", 409)
+    lines = doc.get("lines") or []
+    adapter = get_adapter()
+    voice = library.book_voice(bid)
+    sig = _audio_dirs_sig(wd)
+    seed = synth.book_seed(wd, adapter.name, voice)
+    key = (bid, idx, voice, adapter.name, seed, len(lines))
+    with _ready_lock:
+        hit = _ready_cache.get(key)
+        if hit and hit[0] == sig:
+            return {"idx": idx, "ready": hit[1]}
+    flags = [synth.line_ready(wd, idx, li, ln, voice, adapter.name) for li, ln in enumerate(lines)]
+    with _ready_lock:
+        _ready_cache[key] = (sig, flags)
+    return {"idx": idx, "ready": flags}
+
+
+_search_cache: dict = {}
+
+
+@app.get("/api/book/{bid}/search")
+def api_book_search(bid: str, q: str = "", limit: int = 200):
+    """本书内搜索：章节篇名 + 正文。返回匹配章节（index/title/chars/snippet）与命中总数。
+    CHM 书库 2 万多篇、1.5 亿字整本扫一遍要 1~3 秒，结果按 (书号, 关键词) 缓存 2 分钟。"""
+    if not library.get_meta(bid):
+        return _err("找不到这本书（先打开书）", 404)
+    q = q.strip()
+    if not q:
+        return {"q": q, "total": 0, "items": [], "truncated": False}
+    try:
+        limit = max(1, min(int(limit or 200), 500))
+    except (TypeError, ValueError):
+        limit = 200
+    ck = (bid, q, limit)
+    now = time.time()
+    hit = _search_cache.get(ck)
+    if hit and now - hit[0] < 120:
+        return hit[1]
+    chapters = library.load_chapters(bid)
+    ql = q.lower()
+    need_lower = any("a" <= ch <= "z" for ch in ql)   # 纯中文不必对每章正文做一次整段 lower 拷贝
+    items: list[dict] = []
+    total = 0
+    for c in chapters:
+        title = str(c.get("title") or "")
+        text = str(c.get("text") or "")
+        t_hit = (ql in title.lower()) if need_lower else (q in title)
+        hay = text.lower() if need_lower else text
+        pos = hay.find(ql)
+        if not t_hit and pos < 0:
+            continue
+        total += 1
+        if len(items) >= limit:
+            continue
+        if pos >= 0:
+            a = max(0, pos - 36)
+            b = min(len(text), pos + len(q) + 50)
+            sn = re.sub(r"\s+", " ", text[a:b]).strip()
+            if a > 0:
+                sn = "…" + sn
+            if b < len(text):
+                sn += "…"
+        else:
+            sn = re.sub(r"\s+", " ", text[:90]).strip()
+        items.append({"index": int(c["index"]), "title": title, "chars": len(text),
+                      "hit": "title" if t_hit else "text", "snippet": sn})
+    res = {"q": q, "total": total, "items": items, "truncated": total > len(items)}
+    _search_cache[ck] = (now, res)
+    if len(_search_cache) > 16:
+        _search_cache.pop(next(iter(_search_cache)))
+    return res
 
 
 @app.get("/api/book/{bid}/progress")
@@ -503,10 +882,12 @@ def api_logs_source(src: str = "app", lines: int = 200):
     if src in modelctl.BOTH:
         p = modelctl.BOTH[src].log_path()
         try:
-            t = "\n".join(p.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:])
+            all_lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            # 最新在最上面；模型/语音引擎的英文日志在展示层译成中文（日志文件本身保留原文）
+            t = "\n".join(translate_line(ln) for ln in reversed(all_lines[-lines:]))
         except Exception:
             t = "（还没有日志）"
-        return {"text": t or "（还没有日志）", "path": str(p)}
+        return {"text": t or "（还没有日志）", "path": str(p), "zh": True}
     return _err("未知日志源（app / llm / tts）")
 
 
@@ -527,7 +908,11 @@ if __name__ == "__main__":
     import uvicorn
 
     if os.environ.get("NO_BROWSER") != "1":
-        threading.Timer(1.5, lambda: webbrowser.open(f"http://{config.WEB_HOST}:{config.WEB_PORT}")).start()
+        if ui_recently_alive():
+            # 旧网页还开着（重启服务加载新代码 / 重新执行启动脚本）：旧页面会自己重连，不再弹新浏览器标签
+            logger.info("检测到旧网页仍在运行：本次启动不新开浏览器，旧页面自动重连")
+        else:
+            threading.Timer(1.5, lambda: webbrowser.open(f"http://{config.WEB_HOST}:{config.WEB_PORT}")).start()
     _start_page_watchdog()
     logger.info(f"Web 服务启动 | http://{config.WEB_HOST}:{config.WEB_PORT} | 日志 {config.LOGS_DIR}")
     uvicorn.run(app, host=config.WEB_HOST, port=config.WEB_PORT, log_level="info")

@@ -4,6 +4,7 @@ import json
 import re
 
 from . import config
+from .textutil import _rough_split, has_speakable, partition_clauses, split_clauses
 
 _THINK_RE = re.compile(r"<(think|thinking|reasoning|reflection)>[\s\S]*?</\1>|<(think|thinking|reasoning|reflection)>[\s\S]*$")
 
@@ -172,11 +173,94 @@ def _plain_key(text: str) -> str:
     return re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", text or "")
 
 
+def _split_text_to_limit(text: str, max_len: int) -> list[str]:
+    """把单条文本按句末标点切成 <= max_len 的朗读块。
+    只有单个句子本身超限时才退到逗号/顿号/分号分句；单个分句仍超限则整句保留，绝不从句中硬切。"""
+    text = (text or "").strip()
+    if not text:
+        return []
+    if len(text) <= max_len:
+        return [text]
+    out: list[str] = []
+    cur = ""
+    for sent in _rough_split(text):
+        sent = sent.strip()
+        if not sent:
+            continue
+        if len(sent) > max_len:
+            if cur:
+                out.append(cur)
+                cur = ""
+            clauses = split_clauses(sent)
+            if len(clauses) > 1:
+                out.extend(partition_clauses(clauses, max_len))
+            else:
+                out.append(sent)  # 单个分句无法再拆：整句保留，宁可不硬切
+            continue
+        if cur and len(cur) + len(sent) > max_len:
+            out.append(cur)
+            cur = sent
+        else:
+            cur += sent
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _join_read_text(prev: str, nxt: str) -> str:
+    """拼接两个完整句条：前一条已有句读/停顿标点就不再插入，否则补句号。"""
+    sep = "" if prev[-1:] in "。！？!?…，、；：”」』）)" else "。"
+    return prev + sep + nxt
+
+
+def _dominant_emotion(parts: list[tuple[str, str]]) -> str:
+    """按各段实词字数投票取主情绪；同票取先出现的，避免整块情绪被一个短叹词带跑。"""
+    scores: dict[str, int] = {}
+    for txt, emo in parts:
+        key = emo or config.DEFAULT_EMOTION
+        scores[key] = scores.get(key, 0) + max(1, len(_plain_key(txt)))
+    return max(scores.items(), key=lambda kv: kv[1])[0] if scores else config.DEFAULT_EMOTION
+
+
+def _coalesce_lines(lines: list[dict], max_len: int) -> list[dict]:
+    """把相邻朗读条合并成目标粒度（默认上限 800 字），不跨过 max_len。
+    模型仍吐碎条时，这一步确定性兜底；情绪取合并块里字数占主导的那一个。"""
+    out: list[dict] = []
+    cur_text = ""
+    cur_parts: list[tuple[str, str]] = []
+
+    def flush():
+        nonlocal cur_text, cur_parts
+        if cur_text:
+            out.append({"text": cur_text, "emotion": _dominant_emotion(cur_parts)})
+        cur_text = ""
+        cur_parts = []
+
+    for ln in lines:
+        emo = ln.get("emotion") or config.DEFAULT_EMOTION
+        for part in _split_text_to_limit(str(ln.get("text") or ""), max_len):
+            if not cur_text:
+                cur_text = part
+                cur_parts = [(part, emo)]
+                continue
+            cand = _join_read_text(cur_text, part)
+            if len(cand) <= max_len:
+                cur_text = cand
+                cur_parts.append((part, emo))
+            else:
+                flush()
+                cur_text = part
+                cur_parts = [(part, emo)]
+    flush()
+    return out
+
+
 def normalize_entries(entries: list[dict]) -> list[dict]:
-    """统一成 [{"text", "emotion"}]，丢掉空条目。
+    """统一成 [{"text", "emotion"}]，清理碎条并按 800 字级合并。
     - 文本去掉外层成对引号（对白朗读时不读引号），其余逐字保留；
     - 相邻的重复条目（模型把已包含在前一条里的短句又单独列了一遍）只保留前一条；
-    - 相邻两条 emotion 相同且都不长时合并成一条，避免碎成单字。"""
+    - 先修冒号悬空/纯标点碎片，再把相邻条目合并到 NORMALIZE_MERGE_MAX（默认 800）；
+    - 超过上限的条只在句末标点处拆，绝不从句中硬切。"""
     lines: list[dict] = []
     for e in entries:
         text = str(e.get("text") or e.get("content") or e.get("sentence") or "").strip()
@@ -195,13 +279,42 @@ def normalize_entries(entries: list[dict]) -> list[dict]:
             continue  # 相邻重复：前一条已经读过这句，保留前一条
         deduped.append(ln)
 
+    polished = _polish_annotation_lines(deduped)
+    max_len = max(1, int(config.NORMALIZE_MERGE_MAX))
+    merged = _coalesce_lines(polished, max_len)
+    return _polish_annotation_lines(merged)
+
+
+def _polish_annotation_lines(lines: list[dict]) -> list[dict]:
+    """模型标注后的确定性兜底，保证交给 TTS 的条目是完整句子：
+    - “小阿姨：”这种冒号结尾片段必须和下一句对白合并，情绪取说出来的那句话；
+    - 纯标点/纯省略号条目不单独标情绪、不单独成条；
+    - 去掉最后仍悬空的冒号。"""
+    # 先丢掉纯标点/纯省略号条目：否则“小阿姨：”后面紧跟一条“.....”时，
+    # 冒号会错误并到标点上，真正的对白反而接不上；纯标点也不该单独占一条朗读。
+    lines = [ln for ln in lines if has_speakable(str(ln.get("text") or "").strip())]
     merged: list[dict] = []
-    for ln in deduped:
-        if (merged and merged[-1]["emotion"] == ln["emotion"]
-                and len(merged[-1]["text"]) + len(ln["text"]) <= 240):
-            prev = merged[-1]["text"]
-            sep = "" if prev[-1:] in "。！？!?…，、；：”」』）)" else "。"
-            merged[-1]["text"] = prev + sep + ln["text"]
-        else:
-            merged.append(ln)
-    return merged
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        txt = str(ln.get("text") or "").strip()
+        if re.search(r"[：:]+[”’\"'」』）)]*$", txt):
+            prefix = re.sub(r"[：:]+[”’\"'」』）)]*$", "", txt).strip()
+            if i + 1 < len(lines):
+                nxt = lines[i + 1]
+                nt = str(nxt.get("text") or "").strip()
+                combined = f"{prefix}：{nt}" if prefix and nt else (prefix or nt)
+                lines[i + 1] = {"text": combined,
+                                "emotion": nxt.get("emotion") or ln.get("emotion") or config.DEFAULT_EMOTION}
+                i += 1
+                continue
+            txt = prefix
+            ln = {"text": txt, "emotion": ln.get("emotion") or config.DEFAULT_EMOTION}
+        merged.append(ln)
+        i += 1
+    out: list[dict] = []
+    for ln in merged:
+        txt = re.sub(r"[：:]+[”’\"'」』）)]*$", "", str(ln.get("text") or "")).strip()
+        if txt and has_speakable(txt):
+            out.append({"text": txt, "emotion": ln.get("emotion") or config.DEFAULT_EMOTION})
+    return out

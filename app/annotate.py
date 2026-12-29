@@ -62,7 +62,7 @@ def chat(system: str, user: str, temperature: float | None = None, max_tokens: i
         with requests.post(config.LLM_BASE_URL.rstrip("/") + "/chat/completions", json=payload,
                            timeout=config.LLM_TIMEOUT, stream=True) as r:
             r.raise_for_status()
-            for raw in r.iter_lines(chunk_size=256, decode_unicode=False):
+            for raw in r.iter_lines(chunk_size=64, decode_unicode=False):
                 if stop_event is not None and stop_event.is_set():
                     raise Aborted()
                 if not raw:
@@ -159,6 +159,8 @@ def annotate_block(chunk: str, user_prompt: str, stop_event=None) -> dict:
             reason = f"请求失败：{type(e).__name__}: {e}"
             log.warning(f"标注块请求失败（第{attempts}次）: {reason}")
             time.sleep(2)
+            if stop_event is not None and stop_event.is_set():
+                raise Aborted()
             continue
         entries = parse_entries(raw)
         lines = normalize_entries(entries) if entries else None
@@ -173,7 +175,7 @@ def annotate_block(chunk: str, user_prompt: str, stop_event=None) -> dict:
         reason = (f"输出只有原文的 {ratio:.0%}，漏了句子" if ratio < config.MIN_COVERAGE
                   else f"输出达到原文的 {ratio:.0%}，疑似改写或重复")
         log.warning(f"标注块覆盖率异常（第{attempts}次）: {reason}")
-    lines = fallback_parse(chunk)
+    lines = normalize_entries(fallback_parse(chunk))
     log.warning(f"标注块走规则兜底：{len(lines)} 条")
     return {"lines": lines, "fallback": True, "ratio": 1.0, "attempts": attempts, "seconds": round(time.time() - t0, 1)}
 
@@ -257,6 +259,8 @@ def gen_chapter(work: Path, chapter: dict, ctl=None, on_progress=None, force: bo
             continue
         lines.extend(r["lines"])
         fallback_blocks += int(bool(r.get("fallback")))
+    lines = normalize_entries(lines)
+
     doc = {
         "index": idx,
         "title": chapter["title"],

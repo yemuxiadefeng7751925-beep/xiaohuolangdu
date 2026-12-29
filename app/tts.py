@@ -3,6 +3,8 @@
 全书只用一个音色，逐条发送情绪指令（instructions）——1.7B 支持 instructions，0.6B 不接受（服务端会 400）。"""
 import requests
 
+from pathlib import Path
+
 from . import config
 
 
@@ -10,34 +12,56 @@ class TTSError(RuntimeError):
     pass
 
 
-# 少数情绪词直接靠字面会读出怪腔，换成更明确的口语化指令
-_EMOTION_HINT = {
-    "气声": "用轻柔的气声、压低声音朗读。",
-    "沙哑": "用沙哑低沉的嗓音朗读。",
-    "笑声": "带着笑意朗读。",
-    "哭泣": "带着哭腔、哽咽地朗读。",
-    "哽咽": "带着哽咽的语气朗读。",
-    "耳语": "像耳语一样轻声朗读。",
-    "叹息": "带着叹息的语气朗读。",
-    "喘息": "带着喘息、气息不稳的语气朗读。",
-    "冷笑": "带着冷笑、轻蔑的语气朗读。",
-    "嘲弄": "带着嘲弄的语气朗读。",
-}
+# 一致音色方案：TTS 默认不发送 instructions（config.SPEECHCPP_INSTRUCTIONS=0），
+# 只用 speech.cpp 预置音色 + 固定 seed 朗读。instructions 会让音高、语速和性别感漂移，
+# 下面仅保留作显式开启 SPECHCPP_INSTRUCTIONS=1 时的实验映射，不参与默认合成。
+_STYLE_RULES = [
+    (("气声", "沙哑", "耳语", "喘息", "难耐", "酥软", "迷离", "忘情", "痴迷", "动情",
+      "高潮", "娇喘", "娇啼", "渴望", "心猿", "荡漾", "缠绵", "痴缠", "投入", "呻吟"),
+     "语气轻柔、语速放稳地朗读"),
+    (("魅惑", "娇媚", "妩媚", "撩拨", "挑逗", "暧昧", "娇羞", "羞涩", "娇嗔", "撒娇",
+      "顺从", "迎合", "宠溺", "怜爱"),
+     "语气柔和、带一点笑意地朗读"),
+    (("愤怒", "嗔怒", "羞恼", "命令", "霸道", "占有欲", "强硬", "斥责", "冷笑", "嘲讽",
+      "嘲弄", "轻蔑", "抗拒", "挣扎", "不甘", "决绝", "屈辱", "羞辱"),
+     "语气加重、态度坚定或冷淡地朗读"),
+    (("悲伤", "低沉", "压抑", "抑郁", "难过", "失落", "委屈", "无奈", "哽咽", "哭泣",
+      "叹息", "绝望", "麻木", "木然", "呆滞", "失神", "愧疚", "心疼"),
+     "语气沉静、克制地朗读"),
+    (("急切", "急促", "激动", "兴奋", "惊讶", "惊呼", "慌乱", "忐忑", "紧张", "焦躁",
+      "惊恐", "恐惧", "不安", "焦急", "亢奋", "失控", "爆发"),
+     "语气略紧、吐字利落地朗读"),
+    (("赞叹", "惊艳", "高兴", "欢快", "轻松", "俏皮", "爽朗", "调侃", "得意", "自信",
+      "温馨", "欢悦", "愉悦", "明快", "闲适", "陶醉", "沉醉", "迷恋", "自然", "随意", "大方", "笑声"),
+     "语气明快、自然带一点笑意地朗读"),
+    (("温柔", "深情", "关切", "体贴", "平静", "平淡", "叙述", "沉稳", "冷静", "克制",
+      "隐忍", "慵懒", "沉吟", "低落"),
+     "语气柔和自然、平稳地朗读"),
+]
+_VOICE_LOCK = "始终用同一个说话人的原音色、原音高，语速均匀稳定、吐字清楚；只通过语气强弱表达情绪，不变声、不加速、不拖腔；"
 
 
 def build_instruct(emotion: str) -> str:
-    """情绪词 → 给 Qwen3-TTS 1.7B 的自然语言朗读指令。"""
+    """情绪词 → 给 Qwen3-TTS 1.7B 的自然语言朗读指令（受控分桶，保证音色不漂）。"""
     e = (emotion or config.DEFAULT_EMOTION).strip()
-    if e in _EMOTION_HINT:
-        return _EMOTION_HINT[e]
-    if e == config.DEFAULT_EMOTION:
-        return "用平静自然的语气朗读，吐字清晰。"
-    return f"用{e}的语气和情绪朗读这段话。"
+    style = "语气柔和自然、平稳地朗读"
+    if e:
+        for kws, s in _STYLE_RULES:
+            if e in kws or any(k in e for k in kws):
+                style = s
+                break
+    return f"{_VOICE_LOCK}{style}。"
 
 
 class SpeechCppAdapter:
-    name = "qwen3_tts"
     label = "Qwen3-TTS 1.7B（speech.cpp）"
+
+    @property
+    def name(self) -> str:
+        """引擎标识进缓存键（synth.voice_seed / seg_key / line_key）：带上当前模型文件名，
+        换模型（Q8_0 ↔ Q4_K）后自动走新缓存重新合成，不会把旧模型生成的 wav 混进来。"""
+        tag = Path(config.SPEECHCPP_MODEL).stem.lower().replace("qwen3-tts-12hz-", "")
+        return f"qwen3_tts:{tag}"
 
     def __init__(self, base_url: str | None = None):
         self.base = (base_url or config.SPEECHCPP_BASE_URL).rstrip("/")
@@ -108,8 +132,10 @@ class SpeechCppAdapter:
     @staticmethod
     def max_seconds_for(text: str) -> float:
         """单段音频时长上限（秒）：只兜底模型跑飞，不限制正常长句。
-        实测正常语速约 0.2~0.35 秒/字；正常 55 字句最长约 18s，这里给 1.0 + 0.55×字数。"""
-        return round(max(2.5, 1.0 + 0.55 * len(text or "")), 1)
+        实测正常语速约 0.2~0.35 秒/字；按最长 0.55 秒/字留余量。
+        800 字 → 441 秒；speech.cpp 的 max_seconds 选项硬上限为 655.36 秒，应用侧 clamp 到 650 秒。"""
+        est = max(2.5, 1.0 + 0.55 * len(text or ""))
+        return round(min(config.TTS_MAX_SECONDS_LIMIT, est), 1)
 
     def synth(self, text: str, voice: str, emotion: str, seed: int | None = None) -> bytes:
         payload = {

@@ -5,6 +5,7 @@ import logging
 import threading
 import time
 from collections import deque
+from pathlib import Path
 
 from . import annotate, config, library, modelctl, mux, synth
 from .modelctl import gpu_memory  # noqa: F401  (server.py 通过 pipeline.gpu_memory 调用)
@@ -140,6 +141,7 @@ class Runner:
         if self.job and self.job.status == "running":
             self.job.ctl.stop.set()
             self.job.ctl.pause.clear()
+            self.job.say("收到停止指令，正在停止…")
             return True
         return False
 
@@ -210,22 +212,31 @@ class Runner:
 
         total_chars = sum(len(c["text"]) for c in todo)
         job.say(f"情绪标注：{len(todo)} 章 / {total_chars} 字（约 {round(total_chars / 11)} 秒）")
-        ok, _ = annotate.llm_status()
+        desired = modelctl.selected_llm_path()
+        ent = modelctl.llm_model_entry(desired)
+        job.say(f"情绪标注模型选择：{ent['label']}（{ent['mode_label']}）")
+        ok, active = annotate.llm_status()
+        if ok and not modelctl.llm_model_matches(str(active or ""), desired):
+            job.say(f"在线模型 {Path(str(active)).name or active} 与已选模型 {ent['name']} 不一致，自动切换…")
+            modelctl.llm_service.stop()
+            ok = False
         if not ok:
-            job.message = "启动情绪标注模型 35B（llama-server :8686）…"
-            job.say("情绪标注模型不在线，正在启动 35B（约 30~80 秒加载）")
+            job.message = f"启动情绪标注模型 {ent['name']}（llama-server :8686）…"
+            job.say(f"情绪标注模型不在线，正在启动 {ent['label']}（约 30~80 秒加载）")
             t_s = time.time()
 
             def tick(el):
-                job.message = f"正在加载情绪标注模型 35B … 已等 {int(el)} 秒"
+                job.message = f"正在加载情绪标注模型 {ent['name']} … 已等 {int(el)} 秒"
 
-            ok, msg, _ = modelctl.ensure_llm(ctl=job.ctl, tick=tick)
+            ok, msg, _ = modelctl.ensure_llm(model=desired, ctl=job.ctl, tick=tick)
             if not ok:
                 raise RuntimeError(msg)
             ok2, _ = annotate.llm_status()
             if not ok2:
                 raise RuntimeError("情绪标注模型进程已启动但接口未就绪，请查看 llm-server.log")
-            job.say(f"情绪标注模型就绪（{round(time.time() - t_s)} 秒）")
+            job.say(f"情绪标注模型就绪：{ent['name']}｜{ent['mode_label']}（{round(time.time() - t_s)} 秒）")
+        else:
+            job.say(f"情绪标注模型就绪：{ent['name']}｜{ent['mode_label']}（使用中）")
 
         t_stage = time.time()
         job.unit_name = "块"
@@ -312,7 +323,11 @@ class Runner:
                 raise RuntimeError("语音服务进程已启动但接口未就绪，请查看 speechcpp-serve.log")
             job.say("语音服务就绪")
         # 注意：speech.cpp 允许 1.7B 发情绪指令；0.6B 不支持情绪，提醒一下
-        job.say(f"全书单音色：{library.book_voice(bid)}" + ("（当前 0.6B 模型不支持情绪指令）" if "0.6b" in str(modelctl.tts_service.cur_model).lower() else ""))
+        tts_model_file = str(modelctl.tts_service.cur_model or config.SPEECHCPP_MODEL)
+        tts_model_label = config.SPEECHCPP_MODEL_LABELS.get(Path(tts_model_file).name, tts_model_file)
+        job.say(f"语音模型：{tts_model_file}（{tts_model_label}）")
+        job.say(f"全书单音色：{library.book_voice(bid)}" + ("（当前 0.6B 模型不支持情绪指令）" if "0.6b" in tts_model_file.lower() else ""))
+        log.info(f"TTS 模型={tts_model_file} | 标签={tts_model_label} | 健康检查={info}")
         log.info(f"TTS 健康信息={info}")
 
         voice = library.book_voice(bid)
@@ -342,11 +357,20 @@ class Runner:
                     job.eta_s = (job.unit_n - job.unit_i) * el / job.unit_i
                     job.speed = f"{job.unit_i / el * 60:.1f} 条/分钟"
 
-            marker = synth.synth_chapter(wd, c, doc, voice, adapter, ctl=job.ctl, on_progress=on_prog)
+            if force:
+                # 真·重合成：先删该章旧逐条缓存/章节 WAV/标记，再逐段强制重算，不能拿旧段缓存拼回旧音频
+                synth.remove_chapter_outputs(wd, idx)
+                job.say(f"第 {idx} 章强制重做：清掉旧章节输出与逐条缓存，所有分段重新合成")
+            marker = synth.synth_chapter(wd, c, doc, voice, adapter, ctl=job.ctl, on_progress=on_prog, force=force)
             done_lines += lines_n
             job.unit_i = done_lines
             job.ch_unit_i = lines_n
             job.say(f"第 {idx} 章语音完成：音频 {marker['duration_s']} 秒，新合成 {marker.get('new_segs', 0)} 段，用时 {round(time.time() - tc)} 秒")
+            # 已合成语音目录随每章完成同步更新（只写播放列表，不复制大 WAV）
+            try:
+                library.sync_synth_folder(bid)
+            except Exception:
+                log.exception(f"更新已合成语音目录失败 | {bid}")
         return {"chapters_done": len(pairs), "lines": done_lines, "voice": voice, "seconds": round(time.time() - t_stage)}
 
     # ---------------- 阶段：封装 ----------------
