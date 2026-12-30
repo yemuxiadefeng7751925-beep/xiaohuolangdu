@@ -94,6 +94,7 @@ a{color:inherit;text-decoration:none}
 .nr-gpu{order:11}
 .nr-disk{order:12}
 .nr-svcbtn{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 8px;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--bg-inset);font-size:11px;white-space:nowrap;flex:none}
+.nr-svcbtn[hidden]{display:none}
 .nr-svcbtn:hover{border-color:var(--line-strong);background:var(--bg-raised)}
 .nr-svcbtn.is-llm{order:13}
 .nr-svcbtn.is-tts{order:14}
@@ -607,7 +608,8 @@ table.nr-grid--edit .nr-cell-del{width:32px;text-align:center;padding-top:7px}
 .nr-seedres__seed{color:var(--seed);font-size:12px;font-weight:600;font-variant-numeric:tabular-nums}
 .nr-seedres__meta{color:var(--text-dim);font-size:11px;font-variant-numeric:tabular-nums}
 .nr-seedres__acts{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.nr-seedres audio{height:28px;flex:1;min-width:180px;max-width:100%}
+/* 卡片是纵向 flex：audio 不能再写 flex:1（flex-basis:0% 在高度自适应的列容器里会把高度压成 0，播放器不可见） */
+.nr-seedres audio{display:block;width:100%;height:28px;flex:none;min-width:0;max-width:100%}
 .nr-seedres__err{color:var(--err);font-size:11px}
 .nr-seedfootbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;color:var(--text-dim);font-size:11px;min-width:0}
 

@@ -14,7 +14,7 @@ import zlib
 from pathlib import Path
 
 from . import config, voiceguard
-from .annotate import atomic_write_json
+from .annotate import atomic_write_json, script_path as script_path_for
 from .audio import concat_wavs, fade_out_tail, normalize_wav, wav_duration
 from .textutil import has_speakable, tts_segments
 from .tts import TTSError
@@ -74,9 +74,56 @@ def save_book_seed(work: Path, seed: int | None) -> int | None:
     return seed
 
 
-def seg_key(engine: str, text: str, voice: str, emotion: str, seed: int) -> str:
-    raw = "\u241f".join([f"v{SYNTH_VER}", engine, str(voice), str(seed), emotion or "", text])
+def seg_key(engine: str, text: str, voice: str, emotion: str, seed: int, cond_sig: str = "") -> str:
+    raw = "\u241f".join([f"v{SYNTH_VER}", engine, str(voice), str(seed), emotion or "", cond_sig, text])
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
+
+
+def _is_sovits_engine(engine: str) -> bool:
+    return str(engine or "").startswith("sovits")
+
+
+def gpt_conditions(work: Path) -> dict | None:
+    """本书正式 GPT 合成条件（锁定 0.92/0.98/50 + 选种子时的参考音频/参考文本/语速）。"""
+    try:
+        from . import gptseed
+        return gptseed.production_conditions(work.name)
+    except Exception:
+        log.exception(f"读取正式 GPT 条件失败 | {work.name}")
+        return None
+
+
+def _cond_sig(work: Path, engine: str) -> str:
+    """GPT 生产条件签名：只给 sovits 链路加进缓存键，Qwen3 仍为空串保持旧缓存命中。"""
+    if not _is_sovits_engine(engine):
+        return ""
+    try:
+        from . import gptseed
+        return gptseed.conditions_signature(work.name)
+    except Exception:
+        log.exception(f"计算 GPT 生产条件签名失败 | {work.name}")
+        return ""
+
+
+def _prod_overrides(work: Path, adapter) -> dict | None:
+    """GPT 正式合成每次请求带上锁定条件与本书参考文本；Qwen3 路径仍走原无 overrides 逻辑。"""
+    if not _is_sovits_engine(getattr(adapter, "name", "")):
+        return None
+    c = gpt_conditions(work)
+    if not c:
+        return None
+    return {
+        "temperature": c["temperature"],
+        "top_p": c["top_p"],
+        "top_k": c["top_k"],
+        "speed": c["speed"],
+        "sample_steps": c["sample_steps"],
+        "cfg_rate": c["cfg_rate"],
+        "prompt_text": c.get("ref_text") or "",
+        "prompt_language": c.get("ref_language") or "zh",
+        "text_language": c.get("text_language") or "all_zh",
+        "cut_punc": c.get("cut_punc") or "",
+    }
 
 
 def wav_cache_dir(work: Path) -> Path:
@@ -106,6 +153,10 @@ def load_marker(work: Path, idx: int) -> dict | None:
     try:
         m = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(m, dict) and m.get("ver") == SYNTH_VER and chapter_wav_path(work, idx).exists():
+            # sovits 章节成品必须与当前锁定生成条件一致，旧参数/旧参考文本的章节不算已合成
+            if config.is_clone_voice(str(m.get("voice") or "")):
+                if m.get("cond_sig") != _cond_sig(work, "sovits"):
+                    return None
             return m
     except Exception:
         pass
@@ -130,6 +181,16 @@ def invalidate_all_chapters(work: Path) -> int:
         invalidate_chapter(work, idx)
         n += 1
     return n
+
+
+def line_tts_segments(text: str) -> list[str]:
+    """把朗读条目文本分成送 TTS 的分段。
+    Qwen3 下沿用 tts_segments（清洗标点 + 超过 TTS_MAX_CHARS 才拆）；
+    GPT 模式（sovits）下条目本身就是切段稿里的原文片段：原样整条送 GPT 合成，不再清洗、不再拆切。"""
+    if config.tts_engine() == "sovits":
+        s = (text or "").strip()
+        return [s] if s and has_speakable(s) else []
+    return tts_segments(text, config.TTS_MAX_CHARS)
 
 
 def _synth_retry(adapter, text: str, voice: str, emotion: str, seed: int,
@@ -191,10 +252,12 @@ def _synth_segment_cached(work: Path, seg: str, voice: str, emotion: str, base_s
     首次触顶可通过清洗文本重试；全部仍触顶才补淡出并保留，计入 stats['truncated']。
     force=True 时无视已有段缓存强制重合成（“重合成”按钮必须走这个分支，否则只会拿旧段重新拼接）。"""
     cache = wav_cache_dir(work)
-    key = seg_key(adapter.name, seg, voice, emotion, base_seed)
+    csig = _cond_sig(work, adapter.name)
+    key = seg_key(adapter.name, seg, voice, emotion, base_seed, csig)
     wpath = cache / f"{key}.wav"
     if wpath.exists() and not force:
         return wpath, False
+    overrides = _prod_overrides(work, adapter)
 
     with _SEGMENT_SYNTH_LOCK:
         # 等锁期间可能已有另一个线程（后台合成或直接朗读）把同一段写好；再查一次缓存。
@@ -208,7 +271,7 @@ def _synth_segment_cached(work: Path, seg: str, voice: str, emotion: str, base_s
         for attempt in range(attempts):
             attempt_text = _retry_text(seg, attempt)
             # 整本书固定 base_seed 保持音色；触顶重试只改写文本，绝不换 seed。
-            raw = _synth_retry(adapter, attempt_text, voice, emotion, base_seed)
+            raw = _synth_retry(adapter, attempt_text, voice, emotion, base_seed, overrides=overrides)
             normalize_wav(raw, wpath)
             last_dur = wav_duration(wpath)
             hit = cap is not None and last_dur >= cap - 0.06
@@ -259,7 +322,7 @@ def synth_chapter(work: Path, chapter: dict, doc: dict, voice: str, adapter,
         if ctl:
             ctl.checkpoint()
         emotion = (line.get("emotion") or config.DEFAULT_EMOTION).strip()
-        segs = tts_segments(line.get("text", ""), config.TTS_MAX_CHARS)
+        segs = line_tts_segments(line.get("text", ""))
         if not segs:
             if on_progress:
                 on_progress(li + 1, total, seg_total)
@@ -282,6 +345,7 @@ def synth_chapter(work: Path, chapter: dict, doc: dict, voice: str, adapter,
         "title": chapter.get("title", ""),
         "ver": SYNTH_VER,
         "voice": voice,
+        "cond_sig": _cond_sig(work, adapter.name),
         "frames": frames,
         "duration_s": round(frames / float(config.TTS_SAMPLE_RATE), 3),
         "lines": total,
@@ -304,32 +368,34 @@ def live_dir(work: Path) -> Path:
     return d
 
 
-def line_key(engine: str, voice: str, line: dict, seed: int | None = None) -> str:
+def line_key(work: Path, engine: str, voice: str, line: dict, seed: int | None = None) -> str:
     emo = (line.get("emotion") or "").strip()
     text = line.get("text", "")
-    if seed is None or seed == voice_seed(engine, voice):
+    csig = _cond_sig(work, engine)
+    if not csig and (seed is None or seed == voice_seed(engine, voice)):
         # 默认种子沿用旧 hash 方案，避免全库已有逐条缓存全部失效
         raw = "\u241f".join(["line", f"v{SYNTH_VER}", engine, str(voice), emo, text])
     else:
-        raw = "\u241f".join(["line", f"v{SYNTH_VER}", engine, str(voice), str(seed), emo, text])
+        raw = "\u241f".join(["line", f"v{SYNTH_VER}", engine, str(voice), str(seed), emo, csig, text])
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
 def line_audio_path(work: Path, idx: int, li: int, line: dict, voice: str, engine: str) -> Path:
     """单条朗读音频的缓存路径：章节+条目序号+文本/情绪/音色/种子 hash，改稿、换音色或换种子自动变新文件。"""
     seed = book_seed(work, engine, voice)
-    return live_dir(work) / f"ch{idx:04d}_{li:04d}_{line_key(engine, voice, line, seed)}.wav"
+    return live_dir(work) / f"ch{idx:04d}_{li:04d}_{line_key(work, engine, voice, line, seed)}.wav"
 
 
 def line_seg_paths(work: Path, line: dict, voice: str, engine: str) -> list[Path]:
     """一条朗读条目按 TTS_MAX_CHARS 切出的每一段，对应的段级缓存 wav 路径（分段 key 与 synth_line 完全一致）。"""
     emotion = (line.get("emotion") or config.DEFAULT_EMOTION).strip()
-    segs = tts_segments(line.get("text", ""), config.TTS_MAX_CHARS)
+    segs = line_tts_segments(line.get("text", ""))
     if not segs:
         return []
     seed = book_seed(work, engine, voice)
     cache = wav_cache_dir(work)
-    return [cache / f"{seg_key(engine, seg, voice, emotion, seed)}.wav"
+    csig = _cond_sig(work, engine)
+    return [cache / f"{seg_key(engine, seg, voice, emotion, seed, csig)}.wav"
             for seg in segs]
 
 
@@ -368,7 +434,7 @@ def chapter_lines_status(work: Path, idx: int, doc: dict | None, voice: str, eng
     total = len(lines)
     if not total:
         return 0, 0
-    sp = work / "script" / f"ch{idx:04d}.json"
+    sp = script_path_for(work, idx)
     try:
         st = sp.stat()
         script_sig = (st.st_mtime_ns, st.st_size)
@@ -431,6 +497,7 @@ def finalize_chapter_from_live(work: Path, chapter: dict, doc: dict, voice: str,
         "title": chapter.get("title", ""),
         "ver": SYNTH_VER,
         "voice": voice,
+        "cond_sig": _cond_sig(work, adapter.name),
         "frames": frames,
         "duration_s": round(frames / float(config.TTS_SAMPLE_RATE), 3),
         "lines": total,
@@ -487,7 +554,7 @@ def synth_line(work: Path, idx: int, li: int, line: dict, voice: str, adapter) -
     emotion = (line.get("emotion") or config.DEFAULT_EMOTION).strip()
     seed = book_seed(work, adapter.name, voice)
     cap_fn = getattr(adapter, "max_seconds_for", None)
-    segs = tts_segments(line.get("text", ""), config.TTS_MAX_CHARS)
+    segs = line_tts_segments(line.get("text", ""))
     if not segs:
         # 旧情绪稿里的纯标点/纯省略号条目：不报错、不启动模型，直接生成短静音占位缓存
         _write_silence_wav(out)

@@ -151,6 +151,153 @@ QWEN3_SPEAKERS = {
     "Sohee": ("温柔甜美的女声", "女"),
 }
 
+# ---------------- 可切换的样本克隆引擎：GPT-SoVITS（api.py 常驻服务）----------------
+# 保留 Qwen3-TTS 原链路；TTS_ENGINE_FILE 支持网页切换并持久化，环境变量 TTS_ENGINE 作初始默认值。
+TTS_ENGINE = _env("TTS_ENGINE", "qwen3")   # qwen3 | sovits
+TTS_ENGINE_FILE = Path(_env("TTS_ENGINE_FILE", str(ROOT / ".cache" / "tts_engine.json")))
+SOVITS_ROOT = Path(_env("SOVITS_ROOT", str(ROOT / "GPT-SoVITS")))
+SOVITS_PYTHON = Path(_env("SOVITS_PYTHON", str(SOVITS_ROOT / ".venv" / "Scripts" / "python.exe")))
+SOVITS_API_PY = Path(_env("SOVITS_API_PY", str(SOVITS_ROOT / "api.py")))
+SOVITS_FFMPEG = Path(_env("SOVITS_FFMPEG", str(SOVITS_ROOT / "ffmpeg.exe")))
+SOVITS_BASE_URL = _env("SOVITS_BASE_URL", "http://127.0.0.1:9968")
+SOVITS_GPT_MODEL = Path(_env("SOVITS_GPT_MODEL", str(SOVITS_ROOT / "GPT_SoVITS" / "pretrained_models" / "s1v3.ckpt")))
+SOVITS_VITS_MODEL = Path(_env("SOVITS_VITS_MODEL", str(SOVITS_ROOT / "GPT_SoVITS" / "pretrained_models" / "v2Pro" / "s2Gv2ProPlus.pth")))
+# 参考样本：支持 mp3/wav；mp3 会由适配器转成 24kHz 单声道 WAV 缓存后再送 api.py
+SAMPLE_DIR = Path(_env("SAMPLE_DIR", str(ROOT / "样本")))
+SAMPLE_AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".flac"}
+SOVITS_REF_AUDIO = Path(_env("SOVITS_REF_AUDIO", str(SAMPLE_DIR / "少妇白洁001_3到18秒.mp3")))
+SOVITS_REF_WAV = Path(_env("SOVITS_REF_WAV", str(ROOT / ".cache" / "sovits_ref.wav")))
+SOVITS_REF_TEXT = _env("SOVITS_REF_TEXT", "")          # 留空 → get_tts_wav 自动启用 ref_free
+SOVITS_REF_LANGUAGE = _env("SOVITS_REF_LANGUAGE", "zh")
+SOVITS_TEXT_LANGUAGE = _env("SOVITS_TEXT_LANGUAGE", "all_zh")
+SOVITS_CUT_PUNC = _env("SOVITS_CUT_PUNC", "")  # 不预切：整段交 LangSegmenter，避开 split_lang 切句越界
+# GPT-SoVITS 采样参数与 GPT 批量找种子统一锁定（temperature=0.92 / top_p=0.98 / top_k=50 / speed=1.0）：
+# 种子是在这组完整生成配置下筛出来的，正式生成不得再换回旧的 1.0/1.0/15，否则筛选条件对应关系失效。
+SOVITS_TOP_K = 50
+SOVITS_TOP_P = 0.98
+SOVITS_TEMPERATURE = 0.92
+SOVITS_SPEED = 1.0
+SOVITS_SAMPLE_STEPS = int(_env("SOVITS_SAMPLE_STEPS", "8"))
+SOVITS_IF_SR = _env("SOVITS_IF_SR", "0") == "1"
+SOVITS_CFG_RATE = float(_env("SOVITS_CFG_RATE", "0.0"))
+SOVITS_START_TIMEOUT = int(_env("SOVITS_START_TIMEOUT", "300"))
+SOVITS_TIMEOUT = int(_env("SOVITS_TIMEOUT", "1800"))
+# 实测：164 字峰值 7787MiB（余 405MiB）为已验证上限附近，200 字峰值 8013MiB（余 179MiB）不安全；
+# 适配器切块上限收紧到 170 字，与 GPT_SEG_MAX=150 的安全区间一致，超限按标点切块、保留原文。
+SOVITS_MAX_CHARS = int(_env("SOVITS_MAX_CHARS", "170"))
+# 首请求后非 PyTorch 工作区/驱动缓存（cuFFT 计划等）只有进程退出才归还；空闲超过该秒数自动停 TTS 释放整块显存（0=关闭）。
+TTS_IDLE_STOP_SEC = int(_env("TTS_IDLE_STOP_SEC", "300"))
+# GPT 专用模式：大模型只负责按安全字符区间切段（不改写原文、不标情绪），逐段交 GPT-SoVITS 合成
+GPT_SEG_MIN = int(_env("GPT_SEG_MIN", "100"))
+GPT_SEG_MAX = int(_env("GPT_SEG_MAX", "150"))
+
+# GPT 批量找种子链路内部沿用的固定音色 id（CLONE_VOICES 只给 GPT 找种子与旧书迁移用；生产可选音色全部来自样本目录动态扫描）
+SOVITS_VOICE_DEFAULT = _env("SOVITS_VOICE", "Clone_Doujie")
+CLONE_VOICES = {
+    SOVITS_VOICE_DEFAULT: ("白洁", "女"),
+}
+# 生产可选音色：Qwen3 预置音色 + 样本目录动态扫描（clone_voice_map），不再包含写死的 Clone_Doujie
+ALL_VOICES = dict(QWEN3_SPEAKERS)
+
+
+def clone_voice_id(rel: str) -> str:
+    return "CloneSample:" + rel.replace("\\", "/")
+
+
+def is_clone_voice(voice: str) -> bool:
+    return isinstance(voice, str) and voice.startswith("CloneSample:")
+
+
+def clone_voice_rel(voice: str) -> str:
+    return voice[len("CloneSample:"):] if is_clone_voice(voice) else ""
+
+
+def clone_voice_label(rel: str) -> str:
+    return Path(rel).stem
+
+
+def _clone_voice_files() -> list[tuple[str, Path]]:
+    """递归扫描样本目录（含子目录）里的受支持音频，按相对路径排序，结果稳定便于下拉框与缓存复现。"""
+    files: list[tuple[str, Path]] = []
+    if SAMPLE_DIR.exists():
+        for path in sorted(SAMPLE_DIR.rglob("*")):
+            if path.is_file() and path.suffix.lower() in SAMPLE_AUDIO_EXTS:
+                files.append((path.relative_to(SAMPLE_DIR).as_posix(), path))
+    return files
+
+
+def clone_voice_map() -> dict[str, tuple[str, str]]:
+    """生产音色直接扫描样本目录，不维护固定音频文件名。新增音频后下次请求即出现，无需改代码。"""
+    files = _clone_voice_files()
+    stems = [Path(rel).stem for rel, _ in files]
+    result: dict[str, tuple[str, str]] = {}
+    for (rel, _), stem in zip(files, stems):
+        # 不同子目录同名文件（样本/白洁.mp3 与 样本/豆包音色/白洁.mp3）用「子目录/文件名」消歧，避免下拉框出现两个无法区分的同名项
+        label = stem if stems.count(stem) == 1 else rel
+        result[clone_voice_id(rel)] = (label, "")
+    return result
+
+
+def clone_voice_options() -> list[dict]:
+    """网页下拉与适配器 voices() 统一使用的选项列表：[{id, label, gender}]。"""
+    return [{"id": k, "label": v[0], "gender": v[1]} for k, v in clone_voice_map().items()]
+
+
+def clone_voice_aliases() -> dict[str, str]:
+    """旧固定音色 id（Clone_Doujie）→ 样本目录中对应文件的动态 id，兼容历史 voice.json 不失效。"""
+    out: dict[str, str] = {}
+    try:
+        rel = SOVITS_REF_AUDIO.resolve().relative_to(SAMPLE_DIR.resolve()).as_posix()
+        if (SAMPLE_DIR / rel).is_file():
+            out[SOVITS_VOICE_DEFAULT] = clone_voice_id(rel)
+    except Exception:
+        pass
+    return out
+
+
+def valid_book_voice(voice: str) -> str:
+    """校验并归一化书级音色：预置音色 / 样本目录现存音频 / 旧固定 id 别名；无效返回空串。"""
+    if not isinstance(voice, str) or not voice:
+        return ""
+    if voice in QWEN3_SPEAKERS:
+        return voice
+    if is_clone_voice(voice):
+        return voice if voice in clone_voice_map() else ""
+    return clone_voice_aliases().get(voice, "")
+
+
+def default_clone_voice() -> str:
+    """样本目录下的默认克隆音色：优先 SOVITS_REF_AUDIO 对应文件，否则按路径排序取第一个。"""
+    alias = clone_voice_aliases().get(SOVITS_VOICE_DEFAULT, "")
+    if alias:
+        return alias
+    opts = clone_voice_options()
+    return opts[0]["id"] if opts else ""
+
+
+def tts_engine() -> str:
+    """当前生效的 TTS 引擎：网页切换文件 > 环境变量 > 默认 qwen3。"""
+    try:
+        import json
+        v = json.loads(TTS_ENGINE_FILE.read_text(encoding="utf-8")).get("engine")
+        if v in ("qwen3", "sovits"):
+            return v
+    except Exception:
+        pass
+    return TTS_ENGINE if TTS_ENGINE in ("qwen3", "sovits") else "qwen3"
+
+
+def set_tts_engine(engine: str) -> str:
+    """持久化网页切换的引擎选择，供后续进程沿用。"""
+    import json
+    if engine not in ("qwen3", "sovits"):
+        raise ValueError(f"未知 TTS 引擎: {engine}")
+    TTS_ENGINE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = TTS_ENGINE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"engine": engine}, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, TTS_ENGINE_FILE)
+    return engine
+
 # 句间停顿（毫秒）
 EMOTION_GAP_MS = 180      # 同一行切成多段时的段间停顿
 LINE_GAP_MS = {"平静": 220, "叹息": 320, "哽咽": 340, "哭泣": 320, "笑声": 120, "激动": 180, "愤怒": 180,

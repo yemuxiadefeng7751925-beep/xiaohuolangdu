@@ -1,11 +1,19 @@
 """Qwen3-TTS GGUF 适配器：走 speech.cpp 的 `speech serve`（OpenAI 兼容 POST /v1/audio/speech，默认 :9967）。
 权重是 Q8_0/Q4_K 的 GGUF（见 config.SPEECHCPP_MODEL_DIR），Vulkan 后端。
 全书只用一个音色，逐条发送情绪指令（instructions）——1.7B 支持 instructions，0.6B 不接受（服务端会 400）。"""
+import hashlib
+import io
+import os
+import subprocess
+import threading
+import wave
+
 import requests
 
 from pathlib import Path
 
 from . import config
+from .textutil import split_gpt_natural
 
 
 class TTSError(RuntimeError):
@@ -204,5 +212,198 @@ class SpeechCppAdapter:
         return data
 
 
-def get_adapter() -> SpeechCppAdapter:
+# ---------------------------------------------------------------- GPT-SoVITS 音色克隆适配器
+
+
+def _wav_concat(chunks: list[bytes]) -> bytes:
+    """把多段 WAV 拼成一段：统一到第一段的声道/位深/采样率，按 PCM 帧拼接。"""
+    if len(chunks) == 1:
+        return chunks[0]
+    parsed = []
+    for data in chunks:
+        with wave.open(io.BytesIO(data), "rb") as w:
+            parsed.append((w.getnchannels(), w.getsampwidth(), w.getframerate(), w.readframes(w.getnframes())))
+    ch, sw, sr, _ = parsed[0]
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(ch)
+        w.setsampwidth(sw)
+        w.setframerate(sr)
+        for c, s, r, frames in parsed:
+            if (c, s, r) != (ch, sw, sr):
+                import audioop  # Python 3.11 可用；不同采样率时才需要重采样
+                if c != ch:
+                    frames = audioop.tomono(frames, s, 0.5, 0.5) if ch == 1 else audioop.tostereo(frames, s, 1, 1)
+                if s != sw:
+                    frames = audioop.lin2lin(frames, s, sw)
+                if r != sr:
+                    frames, _ = audioop.ratecv(frames, sw, ch, r, sr, None)
+            w.writeframes(frames)
+    return out.getvalue()
+
+
+class GPTSoVITSAdapter:
+    """样本克隆引擎：通过 I:\\novel_reader_lite\\GPT-SoVITS\\api.py 常驻服务合成，输出 WAV。
+
+    生产路径（无 overrides）：参数读 config.SOVITS_*；调用方传入 seed（全书固定种子）时也原样送 api.py→torch.manual_seed，
+    与种子试听同口径，保证同一条/同章节重合成不换嗓。
+    请求级覆盖（种子试听 / GPT 专用批量找种子用，不改生产默认配置）：
+      - 采样参数：top_k / top_p / temperature / speed / sample_steps / cfg_rate
+      - 参考音频/文本/语言：refer_wav_path / prompt_text / prompt_language / text_language / cut_punc
+      - 随机种子：overrides["seed"]（或 send_seed=True 时取 seed 入参）→ api.py 请求级 seed 字段
+    """
+
+    label = "GPT-SoVITS 音色克隆（v2ProPlus）"
+
+    @property
+    def name(self) -> str:
+        tag = Path(config.SOVITS_VITS_MODEL).stem.lower()
+        return f"sovits:{tag}"
+
+    def __init__(self, base_url: str | None = None):
+        self.base = (base_url or config.SOVITS_BASE_URL).rstrip("/")
+        self._ref_wav: Path | None = None
+
+    def health(self) -> tuple[bool, dict]:
+        try:
+            r = requests.get(self.base + "/health", timeout=2.5)
+            if r.status_code == 200:
+                info = r.json() if r.text.strip().startswith("{") else {"status": r.text.strip()}
+                return True, info
+        except Exception:
+            pass
+        return False, {}
+
+    def voices(self) -> list[dict]:
+        return config.clone_voice_options()
+
+    def model_caps(self) -> dict:
+        return {
+            "ok": True,
+            "model_id": Path(config.SOVITS_VITS_MODEL).stem,
+            "finetune": "样本克隆",
+            "voice_files": True,
+            "voice_recordings": True,
+            "sample_driven": True,
+            "supports_instructions": False,
+            "options": ["refer_wav_path", "prompt_text", "prompt_language", "text_language",
+                        "top_k", "top_p", "temperature", "speed", "sample_steps", "cfg_rate", "seed"],
+        }
+
+    @staticmethod
+    def max_seconds_for(text: str) -> float:
+        return SpeechCppAdapter.max_seconds_for(text)
+
+    def _ensure_ref_wav(self, voice: str) -> Path:
+        """生产音色直接对应样本目录中的音频，按源文件哈希缓存转码结果。"""
+        rel = config.clone_voice_rel(voice)
+        if not rel:
+            raise TTSError(f"不支持的样本音色：{voice}")
+        src = config.SAMPLE_DIR / rel
+        if not src.is_file():
+            raise TTSError(f"找不到克隆参考音频：{src}")
+        # 缓存名取源文件内容 sha1 前 16 位：同名文件被替换内容后自动改用新缓存，不会误用旧转码结果
+        digest = hashlib.sha1(src.read_bytes()).hexdigest()[:16]
+        dst = config.ROOT / ".cache" / "sovits_refs" / f"ref_{digest}.wav"
+        if dst.is_file() and dst.stat().st_size > 44:
+            self._ref_wav = dst
+            return dst
+        ffmpeg = str(config.SOVITS_FFMPEG) if config.SOVITS_FFMPEG.is_file() else config.ffmpeg_path()
+        if not ffmpeg:
+            raise TTSError("找不到 ffmpeg，无法把克隆参考音频转换为 WAV")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        # 先写线程独占临时文件再原子替换：并发首次合成同一新样本时不会两个 ffmpeg 写同一个目标文件
+        tmp = dst.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp.wav")
+        try:
+            subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-i", str(src),
+                            "-ar", "24000", "-ac", "1", str(tmp)], check=True, capture_output=True)
+            os.replace(tmp, dst)
+        except subprocess.CalledProcessError as e:
+            tmp.unlink(missing_ok=True)
+            raise TTSError(f"参考音频转码失败: {e.stderr.decode('utf-8', 'replace')[:200]}") from e
+        except OSError as e:
+            tmp.unlink(missing_ok=True)
+            raise TTSError(f"参考音频缓存写入失败: {e}") from e
+        self._ref_wav = dst
+        return dst
+
+    @staticmethod
+    def _split_text(text: str) -> list[str]:
+        """GPT 模式 170 字硬上限兜底：与生成侧共用 GPT 自然停顿标点集切块，超限才硬切。
+        正常条目由大模型直接切成 120~150 字，远低于 170，不会在适配器发生二次切割。"""
+        return split_gpt_natural(text, max(60, config.SOVITS_MAX_CHARS))
+
+    def synth(self, text: str, voice: str, emotion: str, seed: int | None = None,
+              overrides: dict | None = None) -> bytes:
+        # GPT 批量找种子传 refer_wav_path 覆盖参考音频（WAV 与本书当前音色同源，走 GPT 独立缓存），此处直接用覆盖路径
+        if overrides and overrides.get("refer_wav_path"):
+            ref_wav = Path(str(overrides["refer_wav_path"]))
+        else:
+            ref_wav = self._ensure_ref_wav(voice)
+        params = {
+            "top_k": config.SOVITS_TOP_K,
+            "top_p": config.SOVITS_TOP_P,
+            "temperature": config.SOVITS_TEMPERATURE,
+            "speed": config.SOVITS_SPEED,
+            "sample_steps": config.SOVITS_SAMPLE_STEPS,
+            "if_sr": config.SOVITS_IF_SR,
+            "cfg_rate": config.SOVITS_CFG_RATE,
+        }
+        if overrides:
+            for key in ("top_k", "top_p", "temperature", "speed", "sample_steps", "cfg_rate"):
+                if key in overrides and overrides[key] is not None:
+                    params[key] = overrides[key]
+        # 请求级参考音频/文本/语言覆盖：GPT 找种子传所选样本与输入文本；正式合成传本书锁定条件（0.92/0.98/50 + 参考文本）
+        ref_path = str(ref_wav)
+        prompt_text = config.SOVITS_REF_TEXT
+        prompt_language = config.SOVITS_REF_LANGUAGE
+        text_language = config.SOVITS_TEXT_LANGUAGE
+        cut_punc = config.SOVITS_CUT_PUNC
+        send_seed: int | None = int(seed) if seed is not None else None
+        if overrides:
+            if overrides.get("refer_wav_path"):
+                ref_path = str(overrides["refer_wav_path"])
+            if overrides.get("prompt_text") is not None:
+                prompt_text = str(overrides["prompt_text"])
+            if overrides.get("prompt_language"):
+                prompt_language = str(overrides["prompt_language"])
+            if overrides.get("text_language"):
+                text_language = str(overrides["text_language"])
+            if overrides.get("cut_punc") is not None:
+                cut_punc = str(overrides["cut_punc"])
+            if overrides.get("send_seed") and seed is not None:
+                send_seed = int(seed)
+            elif overrides.get("seed") is not None:
+                send_seed = int(overrides["seed"])
+        chunks: list[bytes] = []
+        for seg in self._split_text(text):
+            payload = {
+                "refer_wav_path": ref_path,
+                "prompt_text": prompt_text,
+                "prompt_language": prompt_language,
+                "text": seg,
+                "text_language": text_language,
+                "cut_punc": cut_punc,
+                **params,
+            }
+            if send_seed is not None:
+                payload["seed"] = send_seed   # 生产与试听统一把全书 seed 送 api.py→torch.manual_seed；只有未传 seed 时才不带
+            try:
+                r = requests.post(self.base + "/", json=payload, timeout=config.SOVITS_TIMEOUT)
+            except Exception as e:
+                raise TTSError(f"GPT-SoVITS 服务请求失败: {type(e).__name__}: {e}") from e
+            if r.status_code != 200:
+                raise TTSError(f"GPT-SoVITS 返回 {r.status_code}: {r.text[:300]}")
+            if r.content[:4] != b"RIFF":
+                raise TTSError(f"GPT-SoVITS 返回的不是 WAV（前 40 字节: {r.content[:40]!r}）")
+            chunks.append(r.content)
+        if not chunks:
+            raise TTSError("GPT-SoVITS 输入文本为空")
+        return _wav_concat(chunks)
+
+
+def get_adapter():
+    """按当前引擎配置返回 TTS 适配器；两个引擎接口一致，缓存键由 adapter.name 隔离。"""
+    if config.tts_engine() == "sovits":
+        return GPTSoVITSAdapter()
     return SpeechCppAdapter()

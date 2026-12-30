@@ -13,7 +13,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 from . import config
-from .annotate import load_script
+from .annotate import load_script, script_dir as script_dir_for
 from .parsers import SUPPORTED, PARSER_VER, CHM_NAV_VER, parse_book
 from .segmenter import build_blocks
 from .synth import chapter_lines_status, chapter_wav_path, load_marker
@@ -490,7 +490,7 @@ def _quick_info(it: dict) -> dict:
             info["has_work"] = True
             info["chapter_count"] = int(meta.get("chapter_count") or 0)
             info["chars"] = int(meta.get("chars") or 0)
-        sd = wd / "script"
+        sd = script_dir_for(wd)
         if sd.is_dir():
             try:
                 info["script_done"] = sum(1 for n in os.listdir(sd)
@@ -584,28 +584,35 @@ def book_voice(bid: str) -> str:
     p = work_dir(bid) / "voice.json"
     if p.exists():
         try:
-            v = json.loads(p.read_text(encoding="utf-8")).get("voice")
-            if v in config.QWEN3_SPEAKERS:
+            # 校验并归一化：预置音色 / 样本目录现存音频 / 旧固定 id Clone_Doujie 迁移到样本目录对应文件
+            v = config.valid_book_voice(json.loads(p.read_text(encoding="utf-8")).get("voice"))
+            if v:
                 return v
         except Exception:
             pass
+    # GPT-SoVITS 样本克隆模式下没有 voice.json 的新书默认用样本目录的默认样本；Qwen3 模式仍用预置默认音色
+    if config.tts_engine() == "sovits":
+        cv = config.default_clone_voice()
+        if cv:
+            return cv
     return config.VOICE_DEFAULT if config.VOICE_DEFAULT in config.QWEN3_SPEAKERS else "Serena"
 
 
 def save_book_voice(bid: str, voice: str) -> str:
-    if voice not in config.QWEN3_SPEAKERS:
+    v = config.valid_book_voice(voice)
+    if not v:
         raise ValueError(f"音色不在可用列表里: {voice}")
     wd = work_dir(bid)
     wd.mkdir(parents=True, exist_ok=True)
     tmp = wd / "voice.json.tmp"
-    tmp.write_text(json.dumps({"voice": voice}, ensure_ascii=False), encoding="utf-8")
+    tmp.write_text(json.dumps({"voice": v}, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, wd / "voice.json")
-    return voice
+    return v
 
 
 def _has_scripts(wd: Path) -> bool:
     """工作目录里是否已有情绪稿：有就不动 chapters.json，避免旧脚本的条号对不上。"""
-    sd = wd / "script"
+    sd = script_dir_for(wd)
     if not sd.is_dir():
         return False
     try:
@@ -1010,7 +1017,7 @@ def book_detail_full(bid: str) -> dict:
     lite = chapters_lite(bid)
     # 小书照旧逐章算分块数；大书（CHM 2 万多篇、1.5 亿字）打开时不算分块，否则光算块就要十几秒
     bmap = _blocks_map(bid, load_chapters(bid)) if len(lite) <= 3000 else None
-    script_files = _indexed_files(wd / "script")
+    script_files = _indexed_files(script_dir_for(wd))
     synth_files = _indexed_files(wd / "synth")
     ch_list = []
     script_done = synth_done = pending_join = 0
@@ -1178,11 +1185,12 @@ def _status_sets(bid: str, wd: Path | None = None):
         except OSError:
             return (0, 0)
 
-    key = (bid, dsig("script"), dsig("synth"))
+    sdir = script_dir_for(wd).name
+    key = (bid, sdir, dsig(sdir), dsig("synth"))
     hit = _status_sets_cache.get(bid)
     if hit and hit[0] == key:
         return hit[1], hit[2]
-    script_files = _indexed_files(wd / "script")
+    script_files = _indexed_files(wd / sdir)
     synth_files = _indexed_files(wd / "synth")
     synth_ok = {idx for idx in synth_files if load_marker(wd, idx)}
     _status_sets_cache[bid] = (key, script_files, synth_ok)
@@ -1244,7 +1252,8 @@ def _summary_and_playable(bid: str, entry: dict, voice: str, engine: str):
             return 0
 
     script_files, synth_ok = _status_sets(bid, wd)
-    sig_obj = [entry.get("key"), len(script_files), len(synth_ok), dsig("script"), dsig("synth"),
+    sdir = script_dir_for(wd).name
+    sig_obj = [entry.get("key"), len(script_files), len(synth_ok), dsig(sdir), dsig("synth"),
                dsig("wav"), dsig("live"), voice, engine]
     key = hashlib.sha1(json.dumps(sig_obj, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
     hit = _summary_cache.get(bid)

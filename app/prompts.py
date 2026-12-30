@@ -48,3 +48,28 @@ def build_user_prompt(chunk: str, block_i: int, block_total: int, prev_tail: lis
             f"（{e.get('emotion', '')}）{e.get('text', '')[:30]}" for e in prev_tail[-3:]
         ))
     return USER_TEMPLATE.format(context="\n".join(parts), chunk=chunk)
+
+
+# ---------------- GPT 专用模式：只按安全字符区间切段，不改写原文、不标情绪 ----------------
+GPT_SEG_SYSTEM_PROMPT = """你是中文有声书的切段员。把输入原文切成若干段，只决定在哪里切开；每段必须逐字照抄原文（包括原文的错别字、异体字、标点），不得润色、删减、增补或改写。
+输出格式：直接输出切好的各段文字，段与段之间用单独一行 <<<SEG>>> 分隔；不要 JSON、不要编号、不要解释、不要 markdown 代码块。
+规则：
+0. 原文里的错别字、异体字、错标点也必须原样照抄，一个字都不能改；不要调整顺序。
+1. 每段 120~150 字（按去掉空白后的字符数计，含标点），段数尽量少；最后一段可以短于 120 字。
+2. 优先切在句末标点（。！？!?……）或完整对白引号之后；不要把一句话从中间切开。单句超过 150 字时，可在自然停顿标点后切：逗号（，,）、顿号（、）、分号（；;）、全角冒号（：）、半角冒号（:）、半角句点（.）、省略号（…）、破折号（——），保证每段不超过 150 字；半角句点若夹在数字之间（如 2.73）不是停顿点，不要在数字中间切。
+3. 不标情绪、不标说话人、不加标题、不解释、不输出思考过程。"""
+
+GPT_SEG_USER_TEMPLATE = """（全书第 {block_i}/{block_total} 块；本块共 {n} 字。请按每段 {lo}~{hi} 字切段，段间用单独一行 <<<SEG>>> 分隔，只输出切好的各段文字）
+{chunk}"""
+
+GPT_SEG_RETRY_NOTE = """你上一轮的输出不能用：{reason}
+请重新输出：直接输出切好的各段文字，段与段之间用单独一行 <<<SEG>>> 分隔（不要 JSON、不要编号、不要解释）；每段 {lo}~{hi} 字；逐字照抄原文（包括错别字、异体字、标点），不改写、不删减、不增补、不加情绪；仅在自然停顿处切，半角句点、半角冒号、全角冒号、省略号均可作为自然停顿点（数字中的半角小数点除外）。"""
+
+
+def gpt_seg_user_prompt(chunk: str, block_i: int, block_total: int) -> str:
+    """GPT 专用切段的用户提示：只给原文与安全字符区间，不提供情绪/说话人语境。"""
+    from . import config
+    return GPT_SEG_USER_TEMPLATE.format(
+        block_i=block_i + 1, block_total=block_total, n=len(chunk),
+        lo=config.GPT_SEG_MIN, hi=config.GPT_SEG_MAX, chunk=chunk,
+    )

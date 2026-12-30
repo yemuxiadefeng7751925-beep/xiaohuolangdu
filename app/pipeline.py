@@ -18,6 +18,16 @@ KIND_LABEL = {"script": "标注情绪", "tts": "合成语音", "mux": "封装音
 AUTO_STEPS = [("script", "标注情绪"), ("switch", "切换模型"), ("tts", "语音合成"), ("mux", "封装")]
 
 
+def kind_label(kind: str) -> str:
+    """任务/阶段中文名；GPT 模式（sovits 引擎）下脚本阶段叫「GPT 切段」，不再叫情绪标注。"""
+    if config.tts_engine() == "sovits":
+        if kind == "script":
+            return "GPT 切段"
+        if kind == "auto":
+            return "一键朗读（GPT 模式）"
+    return KIND_LABEL.get(kind, kind)
+
+
 def _dur_zh(sec) -> str:
     """日志里的秒数统一写成中文时长，避免 470.0s 这类英文单位。"""
     try:
@@ -86,7 +96,8 @@ def _stage_result_zh(kind: str, r) -> str:
     if r.get("skipped"):
         return "已跳过"
     if kind == "script":
-        return (f"情绪标注：{r.get('chapters_done', 0)} 章 / {r.get('blocks', 0)} 块 / "
+        mode = "GPT 切段" if config.tts_engine() == "sovits" else "情绪标注"
+        return (f"{mode}：{r.get('chapters_done', 0)} 章 / {r.get('blocks', 0)} 块 / "
                 f"{r.get('chars', 0)} 字 / 用时 {_dur_zh(r.get('seconds', 0))}")
     if kind == "tts":
         return (f"语音合成：{r.get('chapters_done', 0)} 章 / {r.get('lines', 0)} 条 / "
@@ -143,7 +154,7 @@ class Job:
         self.status = "running"          # running | done | error | stopped
         self.error = ""
         self.message = ""
-        self.phase = KIND_LABEL.get(kind, kind)
+        self.phase = kind_label(kind)
         self.chapter_i = 0
         self.chapter_n = 0
         self.chapter_title = ""
@@ -161,7 +172,8 @@ class Job:
         self.logs: deque[str] = deque(maxlen=160)
         self.steps: list[dict] = []
         if kind == "auto":
-            self.steps = [{"id": sid, "label": lab, "state": "pending", "detail": ""} for sid, lab in AUTO_STEPS]
+            self.steps = [{"id": sid, "label": ("GPT 切段" if (sid == "script" and config.tts_engine() == "sovits") else lab),
+                           "state": "pending", "detail": ""} for sid, lab in AUTO_STEPS]
 
     def say(self, msg: str) -> None:
         self.logs.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
@@ -178,7 +190,7 @@ class Job:
 
     def snapshot(self) -> dict:
         return {
-            "kind": self.kind, "kind_label": KIND_LABEL.get(self.kind, self.kind), "book_id": self.book_id,
+            "kind": self.kind, "kind_label": kind_label(self.kind), "book_id": self.book_id,
             "status": self.status, "error": self.error, "message": self.message, "phase": self.phase,
             "chapter_i": self.chapter_i, "chapter_n": self.chapter_n, "chapter_title": self.chapter_title,
             "chapter_index": self.chapter_index,
@@ -204,7 +216,7 @@ class Runner:
     def start(self, kind: str, book_id: str, params: dict | None = None) -> tuple[bool, str]:
         with self._lock:
             if self.job and self.job.status == "running":
-                return False, f"已有任务在运行：{KIND_LABEL.get(self.job.kind)}（{self.job.book_id}），请等它结束或先停止"
+                return False, f"已有任务在运行：{kind_label(self.job.kind)}（{self.job.book_id}），请等它结束或先停止"
             if not library.get_meta(book_id):
                 return False, "这本书还没解析，请先点开它"
             ch = (params or {}).get("chapters")
@@ -243,7 +255,7 @@ class Runner:
 
     # ---------------- worker ----------------
     def _worker(self, job: Job):
-        log.info(f"任务开始 | {KIND_LABEL.get(job.kind)} | {job.book_id} | {_params_zh(job.params)}")
+        log.info(f"任务开始 | {kind_label(job.kind)} | {job.book_id} | {_params_zh(job.params)}")
         try:
             if job.kind == "script":
                 job.result = self._stage_script(job)
@@ -258,14 +270,14 @@ class Runner:
             job.status = "done"
             job.message = job.message or "完成"
             job.eta_s = 0
-            log.info(f"任务完成 | {KIND_LABEL.get(job.kind)} | {job.book_id} | 耗时 {_dur_zh(time.time() - job.started)} | {_task_result_zh(job)}")
+            log.info(f"任务完成 | {kind_label(job.kind)} | {job.book_id} | 耗时 {_dur_zh(time.time() - job.started)} | {_task_result_zh(job)}")
         except (StopRequested, annotate.Aborted):
             job.status = "stopped"
             job.message = job.message or "已停止，进度已保存，下次会从断点继续"
             for s in job.steps:
                 if s["state"] == "running":
                     s["state"] = "stopped"
-            log.info(f"任务被停止 | {KIND_LABEL.get(job.kind)} | {job.book_id}")
+            log.info(f"任务被停止 | {kind_label(job.kind)} | {job.book_id}")
         except Exception as e:
             if job.ctl.stop.is_set():
                 job.status = "stopped"
@@ -273,7 +285,7 @@ class Runner:
                 for s in job.steps:
                     if s["state"] == "running":
                         s["state"] = "stopped"
-                log.info(f"任务被停止（收尾时忽略异常 {type(e).__name__}） | {KIND_LABEL.get(job.kind)} | {job.book_id}")
+                log.info(f"任务被停止（收尾时忽略异常 {type(e).__name__}） | {kind_label(job.kind)} | {job.book_id}")
                 return
             job.status = "error"
             job.error = f"{type(e).__name__}: {e}" if not isinstance(e, (RuntimeError, TTSError)) else str(e)
@@ -281,7 +293,7 @@ class Runner:
             for s in job.steps:
                 if s["state"] == "running":
                     s["state"] = "error"
-            log.exception(f"任务失败 | {KIND_LABEL.get(job.kind)} | {job.book_id}")
+            log.exception(f"任务失败 | {kind_label(job.kind)} | {job.book_id}")
         finally:
             job.ended = time.time()
 
@@ -301,38 +313,41 @@ class Runner:
             job.say("没有选中任何章节，跳过")
             return {"chapters_done": 0, "blocks": 0, "skipped": True, "seconds": 0.0}
         force = bool(job.params.get("force")) if force is None else force
+        gpt = config.tts_engine() == "sovits"
+        mode_name = "GPT 切段" if gpt else "情绪标注"
+        model_name = "切段模型" if gpt else "情绪标注模型"
         todo = [c for c in chapters if force or not annotate.load_script(wd, int(c["index"]))]
         if not todo:
-            job.say("所选章节都已标好情绪，跳过情绪标注")
+            job.say(f"所选章节都已{'切好段' if gpt else '标好情绪'}，跳过{mode_name}")
             return {"chapters_done": 0, "blocks": 0, "skipped": True, "seconds": 0.0}
 
         total_chars = sum(len(c["text"]) for c in todo)
-        job.say(f"情绪标注：{len(todo)} 章 / {total_chars} 字（约 {round(total_chars / 11)} 秒）")
+        job.say(f"{mode_name}：{len(todo)} 章 / {total_chars} 字（约 {round(total_chars / 11)} 秒）")
         desired = modelctl.selected_llm_path()
         ent = modelctl.llm_model_entry(desired)
-        job.say(f"情绪标注模型选择：{ent['label']}（{ent['mode_label']}）")
+        job.say(f"{model_name}选择：{ent['label']}（{ent['mode_label']}）")
         ok, active = annotate.llm_status()
         if ok and not modelctl.llm_model_matches(str(active or ""), desired):
             job.say(f"在线模型 {Path(str(active)).name or active} 与已选模型 {ent['name']} 不一致，自动切换…")
             modelctl.llm_service.stop()
             ok = False
         if not ok:
-            job.message = f"启动情绪标注模型 {ent['name']}（llama-server :8686）…"
-            job.say(f"情绪标注模型不在线，正在启动 {ent['label']}（约 30~80 秒加载）")
+            job.message = f"启动{model_name} {ent['name']}（llama-server :8686）…"
+            job.say(f"{model_name}不在线，正在启动 {ent['label']}（约 30~80 秒加载）")
             t_s = time.time()
 
             def tick(el):
-                job.message = f"正在加载情绪标注模型 {ent['name']} … 已等 {int(el)} 秒"
+                job.message = f"正在加载{model_name} {ent['name']} … 已等 {int(el)} 秒"
 
             ok, msg, _ = modelctl.ensure_llm(model=desired, ctl=job.ctl, tick=tick)
             if not ok:
                 raise RuntimeError(msg)
             ok2, _ = annotate.llm_status()
             if not ok2:
-                raise RuntimeError("情绪标注模型进程已启动但接口未就绪，请查看 llm-server.log")
-            job.say(f"情绪标注模型就绪：{ent['name']}｜{ent['mode_label']}（{round(time.time() - t_s)} 秒）")
+                raise RuntimeError(f"{model_name}进程已启动但接口未就绪，请查看 llm-server.log")
+            job.say(f"{model_name}就绪：{ent['name']}｜{ent['mode_label']}（{round(time.time() - t_s)} 秒）")
         else:
-            job.say(f"情绪标注模型就绪：{ent['name']}｜{ent['mode_label']}（使用中）")
+            job.say(f"{model_name}就绪：{ent['name']}｜{ent['mode_label']}（使用中）")
 
         t_stage = time.time()
         job.unit_name = "块"
@@ -346,7 +361,7 @@ class Runner:
             blocks_n = len(build_blocks(c["text"]))
             job.chapter_i, job.chapter_title, job.chapter_index = ci, c["title"], idx
             job.ch_unit_n, job.ch_unit_i = blocks_n, 0
-            job.phase = job.phase if job.kind == "auto" else "标注情绪"
+            job.phase = job.phase if job.kind == "auto" else mode_name
             job.say(f"第 {idx} 章《{c['title']}》开始：{len(c['text'])} 字 / {blocks_n} 块 / 预计 {round(len(c['text']) / 11)} 秒")
             tc = time.time()
 
@@ -363,7 +378,7 @@ class Runner:
             job.unit_i = done_blocks
             job.ch_unit_i = blocks_n
             fb = doc.get("fallback_blocks", 0) if isinstance(doc, dict) else 0
-            job.say(f"第 {idx} 章情绪标注完成：{len(doc.get('lines', []))} 条{('（规则兜底 %d 块）' % fb) if fb else ''}，用时 {round(time.time() - tc)} 秒")
+            job.say(f"第 {idx} 章{mode_name}完成：{len(doc.get('lines', []))} 条{('（规则兜底 %d 块）' % fb) if fb else ''}，用时 {round(time.time() - tc)} 秒")
 
         secs = round(time.time() - t_stage)
         return {"chapters_done": len(todo), "blocks": done_blocks, "chars": total_chars, "seconds": secs}
@@ -453,8 +468,12 @@ class Runner:
                             f"显卡空闲显存只有 {gm['free_mb']} MB（已用 {gm['used_mb']}/{gm['total_mb']} MB），需要至少 {config.TTS_MIN_FREE_VRAM_MB} MB。"
                             f"请关闭占显存的其他程序（或点顶栏【停止标注模型】）再试")
                 tts_model = job.params.get("tts_model") or None
-                job.message = "启动语音服务 Qwen3-TTS（speech.cpp）…"
-                job.say(f"语音服务不在线，正在启动 speech.cpp（模型 {tts_model or config.SPEECHCPP_MODEL}）")
+                if config.tts_engine() == "sovits":
+                    job.message = "启动语音服务 GPT-SoVITS 克隆（api.py :9968）…"
+                    job.say(f"语音服务不在线，正在启动 GPT-SoVITS（{adapter.label}）…")
+                else:
+                    job.message = "启动语音服务 Qwen3-TTS（speech.cpp）…"
+                    job.say(f"语音服务不在线，正在启动 speech.cpp（模型 {tts_model or config.SPEECHCPP_MODEL}）")
 
                 def tick(el):
                     job.message = f"正在加载语音模型 … 已等 {int(el)} 秒"
@@ -464,14 +483,20 @@ class Runner:
                     raise RuntimeError(msg)
                 ok, info = adapter.health()
                 if not ok:
-                    raise RuntimeError("语音服务进程已启动但接口未就绪，请查看 speechcpp-serve.log")
+                    log_name = "sovits-api.log" if config.tts_engine() == "sovits" else "speechcpp-serve.log"
+                    raise RuntimeError(f"语音服务进程已启动但接口未就绪，请查看 {log_name}")
                 job.say("语音服务就绪")
-            # 注意：speech.cpp 允许 1.7B 发情绪指令；0.6B 不支持情绪，提醒一下
-            tts_model_file = str(modelctl.tts_service.cur_model or config.SPEECHCPP_MODEL)
-            tts_model_label = config.SPEECHCPP_MODEL_LABELS.get(Path(tts_model_file).name, tts_model_file)
-            job.say(f"语音模型：{tts_model_file}（{tts_model_label}）")
-            job.say(f"全书单音色：{voice}" + ("（当前 0.6B 模型不支持情绪指令）" if "0.6b" in tts_model_file.lower() else ""))
-            log.info(f"语音服务校验通过 | 模型 {tts_model_file}（{tts_model_label}）| {_health_zh(info)}")
+            if config.tts_engine() == "sovits":
+                job.say(f"语音引擎：{adapter.label}｜权重 {Path(str(config.SOVITS_VITS_MODEL)).name}")
+                job.say(f"全书单音色：{voice}")
+                log.info(f"语音服务校验通过 | 引擎 {adapter.label} | {_health_zh(info)}")
+            else:
+                # 注意：speech.cpp 允许 1.7B 发情绪指令；0.6B 不支持情绪，提醒一下
+                tts_model_file = str(modelctl.tts_service.cur_model or config.SPEECHCPP_MODEL)
+                tts_model_label = config.SPEECHCPP_MODEL_LABELS.get(Path(tts_model_file).name, tts_model_file)
+                job.say(f"语音模型：{tts_model_file}（{tts_model_label}）")
+                job.say(f"全书单音色：{voice}" + ("（当前 0.6B 模型不支持情绪指令）" if "0.6b" in tts_model_file.lower() else ""))
+                log.info(f"语音服务校验通过 | 模型 {tts_model_file}（{tts_model_label}）| {_health_zh(info)}")
 
             work_lines = sum(len(doc.get("lines", [])) for _, doc in work_pairs)
             est_audio_total = sum(len(ln.get("text", "")) for _, doc in work_pairs for ln in doc.get("lines", []))
@@ -582,23 +607,26 @@ class Runner:
             return
         force_script = bool(job.params.get("force"))
         force_tts = bool(job.params.get("force_tts", job.params.get("force")))
+        gpt = config.tts_engine() == "sovits"
+        gpt_seg_label = "GPT 切段" if gpt else "情绪标注"
+        gpt_model_label = "切段模型" if gpt else "情绪标注模型"
         need_script = [c for c in sel if force_script or not annotate.load_script(wd, int(c["index"]))]
         job.set_step("script", "pending", f"{len(need_script)} 章" if need_script else "无需处理")
         job.set_step("switch", "pending", "")
         job.set_step("tts", "pending", "待标注完成后统计")
         job.set_step("mux", "pending", "")
-        job.say(f"全流程开始：选中 {len(sel)} 章，待标注 {len(need_script)} 章；语音将在标注完成后按缺口统计")
+        job.say(f"全流程开始：选中 {len(sel)} 章，待{'切段' if gpt else '标注'} {len(need_script)} 章；语音将在完成后按缺口统计")
 
         res: dict = {}
-        # ① 情绪标注
+        # ① 标注情绪 / GPT 切段
         if need_script:
-            job.phase = "① 标注情绪"
+            job.phase = f"① {gpt_seg_label}"
             job.set_step("script", "running")
             r = self._stage_script(job, force=force_script)
             res["script"] = r
             job.set_step("script", "done", f"{r['chapters_done']} 章 / {r['blocks']} 块 / {r['seconds']} 秒")
         else:
-            job.set_step("script", "skipped", "已有情绪稿")
+            job.set_step("script", "skipped", "已有切段稿" if gpt else "已有情绪稿")
 
         # 标注完成后重新统计语音缺口
         voice = library.book_voice(bid)
@@ -619,15 +647,15 @@ class Runner:
         # ② 切换模型：35B → TTS
         if need_tts:
             job.phase = "② 切换模型"
-            job.set_step("switch", "running", "停止 35B，释放显存")
+            job.set_step("switch", "running", f"停止 {gpt_model_label}，释放显存")
             if modelctl.llm_service.status()["state"] != "stopped":
-                job.say("停止情绪标注模型 35B，释放显存 …")
+                job.say(f"停止{gpt_model_label} 35B，释放显存 …")
                 ok, msg = modelctl.llm_service.stop()
                 if not ok:
-                    raise RuntimeError(f"停止情绪标注模型失败：{msg}")
+                    raise RuntimeError(f"停止{gpt_model_label}失败：{msg}")
                 job.say("35B 已停止")
             else:
-                job.say("情绪标注模型已是停止状态")
+                job.say(f"{gpt_model_label}已是停止状态")
             job.set_step("switch", "done", "35B 已停止")
 
             job.phase = "③ 语音合成"
@@ -637,7 +665,7 @@ class Runner:
             job.set_step("tts", "done", f"{r['chapters_done']} 章 / {r['lines']} 条 / {r['seconds']} 秒" if r.get("chapters_done") else "无需处理")
         else:
             job.set_step("switch", "skipped", "不需要语音")
-            job.set_step("tts", "skipped", f"逐条已合成 {pending_live} 章，封装时自动拼接" if pending_live else "已全部合成或无情绪稿")
+            job.set_step("tts", "skipped", f"逐条已合成 {pending_live} 章，封装时自动拼接" if pending_live else "已全部合成或无朗读稿")
 
         # ④ 封装
         job.phase = "④ 封装音频"
@@ -651,7 +679,7 @@ class Runner:
         # 收尾：别把 35B 留在显存里
         if modelctl.llm_service.status()["state"] != "stopped":
             modelctl.llm_service.stop()
-            job.say("全流程结束，已停止情绪标注模型 35B 释放显存")
+            job.say(f"全流程结束，已停止{gpt_model_label} 35B 释放显存")
 
 
 runner = Runner()

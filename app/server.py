@@ -17,7 +17,7 @@ from fastapi import FastAPI, File, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import annotate, config, library, modelctl, pipeline, quickseed, sampleprofile, synth
+from . import annotate, config, gptseed, library, modelctl, pipeline, quickseed, sampleprofile, synth
 from .parsers import chm as chm_parser
 from .jsonrepair import normalize_entries
 from .logging_setup import rotate_if_big, setup as setup_logging, tail_logs
@@ -59,13 +59,20 @@ async def _unhandled(request: Request, exc: Exception):
 #   · 关标签/跳去别的网站：pagehide 信标，PAGE_LEFT_GRACE 秒内没有新心跳就停全部
 #   · 刷新：pagehide 之后新页面 1 秒内重新心跳，落在 4 秒窗口内，不会误停
 #   · 浏览器崩溃/强杀：前台 PAGE_GONE_GRACE 秒没心跳即停
-PAGE_GONE_GRACE = float(os.environ.get("PAGE_GONE_GRACE", "12"))
+PAGE_GONE_GRACE = float(os.environ.get("PAGE_GONE_GRACE", "45"))
 PAGE_HIDDEN_GRACE = float(os.environ.get("PAGE_HIDDEN_GRACE", "600"))
 PAGE_LEFT_GRACE = float(os.environ.get("PAGE_LEFT_GRACE", "4"))
 _tabs: dict[str, dict] = {}
 _tabs_lock = threading.Lock()
 _watchdog = {"done": True}
 _ui_alive = {"written": 0.0}
+# TTS 空闲显存回收：首请求后非 PyTorch 工作区/驱动缓存约 1.1GB 只有进程退出才归还，
+# 因此按“有合成/试听/播放音频请求或任务运行”刷新活跃时间，空闲超过 TTS_IDLE_STOP_SEC 停掉 TTS 进程。
+_tts_idle = {"touch": time.time()}
+
+
+def _touch_tts_activity() -> None:
+    _tts_idle["touch"] = time.time()
 
 
 def _mark_ui_alive() -> None:
@@ -132,6 +139,19 @@ async def _page_alive_mw(request: Request, call_next):
         seg = p[len("/api/book/"):].split("/", 1)[0]
         if not library.is_safe_bid(seg):
             return JSONResponse({"error": f"非法书号: {seg}"}, status_code=400)
+        # 书相关轮询也是页面存活信号；只有明确离开的标签才允许进入关闭收尾。
+        with _tabs_lock:
+            for t in _tabs.values():
+                if t["left_at"] == 0.0:
+                    t["at"] = time.time()
+        _watchdog["done"] = False
+        _mark_ui_alive()
+        # 合成任务、种子试听、逐条音频播放都算 TTS 活跃，重置空闲停服计时
+        if (p.endswith("/tts") or p.endswith("/auto") or "/seed/audition" in p
+                or "/quickseed/start" in p or "/gptseed/start" in p or p.endswith("/audio")):
+            _touch_tts_activity()
+    elif p.startswith("/api/job/") or p == "/api/recording":
+        _touch_tts_activity()
     return await call_next(request)
 
 
@@ -155,6 +175,12 @@ def _stop_everything_by_page_gone():
         deadline = time.time() + 8
         while time.time() < deadline and j.status == "running":
             time.sleep(0.3)
+    try:
+        n = gptseed.cancel_all()   # 网页关闭：取消运行中的 GPT 专用批量找种子任务
+        if n:
+            logger.info(f"看门狗停止服务 | gptseed | 已请求停止 {n} 个 GPT 批量任务")
+    except Exception:
+        logger.exception("看门狗停止 GPT 批量找种子失败")
     for name in ("llm", "tts"):
         svc = modelctl.BOTH[name]
         try:
@@ -170,10 +196,36 @@ def _stop_everything_by_page_gone():
     logger.info("网页已关闭且无新请求：任务与模型服务已全部停止")
 
 
+def _maybe_idle_stop_tts():
+    """TTS 空闲显存回收：任务运行/种子试听期间保持活跃；空闲超过阈值就停 TTS 进程，归还热态残留显存。"""
+    j = pipeline.runner.job
+    if (j and j.status == "running") or _seed_audition_lock.locked() or gptseed.active_job_for():
+        _touch_tts_activity()
+        return
+    limit = config.TTS_IDLE_STOP_SEC
+    if limit <= 0:
+        return
+    now = time.time()
+    idle = now - _tts_idle["touch"]
+    if idle < limit:
+        return
+    try:
+        st = modelctl.tts_service.status()
+        if st.get("state") in ("ready", "loading"):
+            ok, msg = modelctl.tts_service.stop()
+            logger.info(f"空闲显存回收 | tts | 空闲{int(idle)}秒>=阈值{limit}秒 | 停止={ok} {msg}")
+    finally:
+        _tts_idle["touch"] = time.time()
+
+
 def _start_page_watchdog():
     def loop():
         while True:
             time.sleep(1.0)
+            try:
+                _maybe_idle_stop_tts()
+            except Exception:
+                logger.exception("空闲显存回收检查异常")
             if _watchdog["done"]:
                 continue
             try:
@@ -216,7 +268,7 @@ def _health(ttl: float = 3.0):
                 _hc["llm"] = annotate.llm_status()
             else:
                 _hc["llm"] = (False, None)
-            if modelctl._port_pid(modelctl.TTS_PORT):
+            if modelctl._port_pid(modelctl.tts_service.port):
                 _hc["tts"] = adapter.health()
             else:
                 _hc["tts"] = (False, {})
@@ -261,6 +313,24 @@ def api_overview():
              "speed": False,
          },
          "llm_model_path": modelctl.selected_llm_path(),
+        "tts_engine": config.tts_engine(),
+        "tts_engine_choices": [
+            {"id": "qwen3", "label": "Qwen3-TTS 1.7B 预置音色"},
+            {"id": "sovits", "label": "GPT 模式 · GPT-SoVITS 样本克隆"},
+        ],
+        "clone_voices": config.clone_voice_options(),
+        "clone_config": {
+            "ref_audio": "",
+            "ref_text": config.SOVITS_REF_TEXT,
+            "gpt_model": config.SOVITS_GPT_MODEL.name,
+            "sovits_model": config.SOVITS_VITS_MODEL.name,
+            "text_language": config.SOVITS_TEXT_LANGUAGE,
+            "top_k": config.SOVITS_TOP_K, "top_p": config.SOVITS_TOP_P,
+            "temperature": config.SOVITS_TEMPERATURE, "speed": config.SOVITS_SPEED,
+            "sample_steps": config.SOVITS_SAMPLE_STEPS, "cfg_rate": config.SOVITS_CFG_RATE,
+            "max_chars": config.SOVITS_MAX_CHARS,
+            "gpt_seg_min": config.GPT_SEG_MIN, "gpt_seg_max": config.GPT_SEG_MAX,
+        },
     }
 
 
@@ -269,6 +339,30 @@ def api_overview():
 def api_services():
     return {"llm": modelctl.llm_service.status(), "tts": modelctl.tts_service.status(),
             "gpu": pipeline.gpu_memory(), "disk": _disk()}
+
+
+@app.post("/api/service/tts/engine")
+async def api_service_tts_engine(request: Request):
+    """切换语音引擎（qwen3 预置音色 / sovits 样本克隆）。停旧服务、作废旧章节标记，段缓存按引擎隔离不动。"""
+    if pipeline.runner.job and pipeline.runner.job.status == "running":
+        return _err("有任务在运行，等它结束再切换语音引擎")
+    body = await request.json() if await request.body() else {}
+    engine = str(body.get("engine") or "").strip()
+    try:
+        engine = config.set_tts_engine(engine)
+    except ValueError as e:
+        return _err(str(e))
+    ok, msg = modelctl.tts_service.stop()
+    modelctl.tts_service.cur_model = (config.SOVITS_VITS_MODEL.name
+                                      if engine == "sovits" else config.SPEECHCPP_MODEL)
+    with _hc_lock:
+        _hc["at"] = 0.0
+    n_markers = 0
+    for p in config.WORK_DIR.glob("*/synth/ch*.json"):
+        p.unlink(missing_ok=True)
+        n_markers += 1
+    logger.info(f"切换语音引擎 | {engine} | 停止旧服务={ok} {msg} | 作废章节标记={n_markers}")
+    return {"ok": True, "engine": engine, "stop_msg": msg, "invalidated_markers": n_markers}
 
 
 @app.post("/api/service/llm/model")
@@ -305,6 +399,8 @@ async def api_service_start(name: str, request: Request):
         else:
             model_arg = modelctl.selected_llm_path()
     svc = modelctl.BOTH[name]
+    if name == "tts":
+        _touch_tts_activity()   # 手动启动/重启 TTS 重置空闲计时，避免刚启动就被空闲回收
     modelctl.stop_other(name)  # 8G 显存互斥：先停另一个，再起这个
     ok, msg = svc.start(model_arg)
     if not ok:
@@ -411,6 +507,17 @@ def api_book_delete(bid: str, outputs: bool = False):
     return {"ok": True}
 
 
+def _invalidate_after_voice_change(bid: str, old: str, new: str) -> None:
+    """本书音色变化后作废已合成章节标记；GPT 批量找种子的参考样本与本书音色同源，随主页面选择自动跟随。"""
+    if new == old:
+        return
+    wd = library.work_dir(bid)
+    for idx in library._indexed_files(wd / "synth"):
+        if synth.load_marker(wd, int(idx)):
+            synth.invalidate_chapter(wd, int(idx))
+    logger.info(f"换音色 | {bid} | {old} -> {new}（GPT 批量找种子参考样本自动跟随）")
+
+
 @app.post("/api/book/{bid}/voice")
 async def api_book_voice(bid: str, request: Request):
     """换这本书的朗读音色（全书单音色）。已合成的章节会被作废，需要重新合成。"""
@@ -425,16 +532,19 @@ async def api_book_voice(bid: str, request: Request):
         new = library.save_book_voice(bid, voice)
     except ValueError as e:
         return _err(str(e))
-    if new != old:
-        wd = library.work_dir(bid)
-        for idx in library._indexed_files(wd / "synth"):
-            if synth.load_marker(wd, int(idx)):
-                synth.invalidate_chapter(wd, int(idx))
-        logger.info(f"换音色 | {bid} | {old} -> {new}")
+    _invalidate_after_voice_change(bid, old, new)
     return {"ok": True, "voice": new}
 
 
 _seed_audition_lock = threading.Lock()
+
+
+def _seed_audition_voice_ok(adapter, voice: str) -> bool:
+    """种子试听可用音色校验：GPT-SoVITS 用 样本 目录动态克隆音色，Qwen3-TTS 用预置音色白名单。"""
+    if adapter.name.startswith("sovits:"):
+        # 与主页面「朗读设置 → 音色」同一事实源（CloneSample:<样本相对路径>），不能再拿 Qwen3 白名单拦截
+        return bool(config.is_clone_voice(voice) and voice in config.clone_voice_map())
+    return voice in config.QWEN3_SPEAKERS
 
 
 def _seed_info(bid: str) -> dict:
@@ -486,6 +596,13 @@ async def api_book_seed_set(bid: str, request: Request):
         synth.save_book_seed(wd, seed)
     except ValueError as e:
         return _err(str(e))
+    # 选定种子时把该种子试听时的 GPT 条件快照落盘，正式生成沿用同一套条件
+    if seed is not None:
+        job_id = str(body.get("job_id") or "").strip()
+        job = gptseed.latest_seed_job(bid, job_id or None)
+        if job is None and job_id:
+            job = gptseed.latest_seed_job(bid)
+        gptseed.save_seed_conditions(bid, job, seed)
     info = _seed_info(bid)
     if info["seed"] != old:
         n = synth.invalidate_all_chapters(wd)
@@ -495,7 +612,7 @@ async def api_book_seed_set(bid: str, request: Request):
 
 @app.post("/api/book/{bid}/seed/audition")
 async def api_book_seed_audition(bid: str, request: Request):
-    """粘贴一句话，用多个种子各合成一条同一音色的试听 WAV。"""
+    """用指定的一个（或多个）种子合成同一音色的试听 WAV。固定种子微调：不再随机抽种子。"""
     if not library.get_meta(bid):
         return _err("找不到这本书", 404)
     j = pipeline.runner.job
@@ -507,10 +624,14 @@ async def api_book_seed_audition(bid: str, request: Request):
         return _err("请输入要试听的文字")
     if len(text) > 160:
         return _err("试听文字请控制在 160 字以内")
+    adapter = get_adapter()
     voice = str(body.get("voice") or library.book_voice(bid)).strip() or library.book_voice(bid)
-    if voice not in config.QWEN3_SPEAKERS:
+    if not _seed_audition_voice_ok(adapter, voice):
         return _err(f"音色不在可用列表里: {voice}")
     raw_seeds = body.get("seeds")
+    if isinstance(raw_seeds, str):
+        txt = raw_seeds.replace("，", ",").replace("、", ",").replace(";", ",").replace("；", ",").replace(" ", ",")
+        raw_seeds = [x.strip() for x in txt.split(",") if x.strip()]
     seeds: list[int] = []
     if isinstance(raw_seeds, list) and raw_seeds:
         if len(raw_seeds) > 6:
@@ -526,18 +647,8 @@ async def api_book_seed_audition(bid: str, request: Request):
                 return _err("种子必须是 0 ~ 2147483647 的整数")
             if s not in seeds:
                 seeds.append(s)
-    else:
-        try:
-            count = int(body.get("count") or 4)
-        except (TypeError, ValueError):
-            count = 4
-        count = max(1, min(6, count))
-        rng = secrets.SystemRandom()
-        while len(seeds) < count:
-            s = rng.randint(1, 0x7FFFFFFF)
-            if s not in seeds:
-                seeds.append(s)
-    adapter = get_adapter()
+    if not seeds:
+        return _err("请填写要试听的种子（0 ~ 2147483647）；用 −1 / +1 微调或手动输入后试听")
     # 合成是阻塞调用（每个种子几秒到十几秒），丢到线程池跑，避免卡住整个 Web 事件循环：
     # 卡住时浏览器 /api/overview 心跳进不来，看门狗会误判网页已关并把语音服务停掉
     try:
@@ -550,13 +661,23 @@ async def api_book_seed_audition(bid: str, request: Request):
     if start_error:
         return _err(f"语音服务启动失败：{start_error}", 500)
     info = _seed_info(bid)
-    logger.info(f"种子试听 | {bid} | voice={voice} | seeds={seeds} | text={text[:24]!r}")
+    if adapter.name.startswith("sovits:"):
+        cond = gptseed.production_conditions(bid)
+        ref_txt_state = f"非空{len(cond['ref_text'])}字" if cond.get("ref_text") else "空（ref_free）"
+        logger.info(f"种子试听 | {bid} | 引擎={adapter.name} | voice={voice} | seeds={seeds} | text={text[:24]!r}"
+                    f" | 锁定参数 T={cond['temperature']} top_p={cond['top_p']} top_k={cond['top_k']}"
+                    f" speed={cond['speed']} steps={cond['sample_steps']} cfg_rate={cond['cfg_rate']}"
+                    f" ref_sample=样本/{cond.get('ref_sample_rel') or '—'} prompt_text={ref_txt_state}"
+                    f" text_language={cond['text_language']} 条件来源={cond.get('source')}")
+    else:
+        logger.info(f"种子试听 | {bid} | 引擎={adapter.name} | voice={voice} | seeds={seeds} | text={text[:24]!r}")
     return {"ok": True, "voice": voice, "engine": adapter.name, "text": text, **info, "items": items}
 
 
 def _run_seed_audition(bid: str, text: str, voice: str, seeds: list[int], adapter):
     """在线程中执行：锁住看门狗，逐颗种子合成；每条前确认语音服务还在，停了就重新拉起再合成。"""
     wd = library.work_dir(bid)
+    is_sovits = adapter.name.startswith("sovits:")
     with _seed_audition_lock:
         ok, _ = adapter.health()
         if not ok:
@@ -575,16 +696,35 @@ def _run_seed_audition(bid: str, text: str, voice: str, seeds: list[int], adapte
                     items.append({"seed": seed, "error": f"语音服务启动失败：{msg}"})
                     continue
             try:
-                # 手动种子试听固定参数口径；不传 ref_audio/speed，code_predictor 使用引擎默认
-                raw = synth._synth_retry(
-                    adapter, text, voice, config.DEFAULT_EMOTION, seed,
-                    overrides={
+                if is_sovits:
+                    # 种子试听与 GPT 找种子/正式生成/长章完全同口径：锁定 0.92/0.98/50/1.0，
+                    # 参考文本取本书正式生成条件快照（选种子时同款），只显式传 seed 触发 torch.manual_seed。
+                    cond = gptseed.production_conditions(bid)
+                    overrides = {
+                        "temperature": cond["temperature"],
+                        "top_p": cond["top_p"],
+                        "top_k": cond["top_k"],
+                        "speed": cond["speed"],
+                        "sample_steps": cond["sample_steps"],
+                        "cfg_rate": cond["cfg_rate"],
+                        "prompt_text": cond.get("ref_text") or "",
+                        "prompt_language": cond.get("ref_language") or config.SOVITS_REF_LANGUAGE,
+                        "text_language": cond.get("text_language") or config.SOVITS_TEXT_LANGUAGE,
+                        "cut_punc": cond.get("cut_punc") or config.SOVITS_CUT_PUNC,
+                        "seed": int(seed),
+                    }
+                else:
+                    # 手动种子试听固定参数口径；不传 ref_audio/speed，code_predictor 使用引擎默认
+                    overrides = {
                         "temperature": config.TTS_FIXED_TEMPERATURE,
                         "top_p": config.TTS_FIXED_TOP_P,
                         "top_k": config.TTS_FIXED_TOP_K,
                         "repetition_penalty": config.TTS_FIXED_REPETITION_PENALTY,
                         "max_seconds": config.TTS_FIXED_MAX_SECONDS,
-                    },
+                    }
+                raw = synth._synth_retry(
+                    adapter, text, voice, config.DEFAULT_EMOTION, seed,
+                    overrides=overrides,
                 )
             except Exception as e:
                 items.append({"seed": seed, "error": f"{type(e).__name__}: {e}"})
@@ -724,6 +864,8 @@ async def api_qs_start(bid: str, request: Request):
     """开始一批快速找种子：固定样板/样板文本/测试文本/音色/其他参数，只变化种子（默认 12 个，范围 10~20）。"""
     if not library.get_meta(bid):
         return _err("找不到这本书", 404)
+    if config.tts_engine() == "sovits":
+        return _err("当前是 GPT-SoVITS 模式：请使用 GPT 专用批量找种子入口（与 Qwen3-TTS 链路完全分开）", 409)
     j = pipeline.runner.job
     if j and j.status == "running":
         return _err("有任务正在运行，等它结束或先停止任务再试听", 409)
@@ -794,6 +936,8 @@ async def api_qs_screen_start(bid: str, request: Request):
     """开始十批筛选：每批 10~20 个种子 → 每批前三 → 多级精筛 → 终选复核 → 最终 N 个候选。"""
     if not library.get_meta(bid):
         return _err("找不到这本书", 404)
+    if config.tts_engine() == "sovits":
+        return _err("当前是 GPT-SoVITS 模式：请使用 GPT 专用批量找种子入口（与 Qwen3-TTS 链路完全分开）", 409)
     j = pipeline.runner.job
     if j and j.status == "running":
         return _err("有任务正在运行，等它结束或先停止任务再试听", 409)
@@ -901,6 +1045,153 @@ async def api_qs_sampleprofile_confirm(bid: str, request: Request):
     return {"ok": True, "sample": sample, **st}
 
 
+# ---------------- GPT-SoVITS 专用批量快速找种子（与 quickseed 完全隔离） ----------------
+def _gp_meta(bid: str) -> dict:
+    """GPT 专用元信息：只用 GPT-SoVITS 独立配置 + 本书生产音色（与主页面音色同源），不读 Qwen3 的 voice/model_caps。"""
+    cfg = gptseed.load_config()
+    from .tts import get_adapter as _ga
+    adapter = _ga()
+    voice = library.book_voice(bid)
+    vinfo = config.clone_voice_map().get(voice)
+    label = vinfo[0] if vinfo else (config.clone_voice_label(config.clone_voice_rel(voice))
+                                    if config.is_clone_voice(voice) else voice)
+    vits = Path(config.SOVITS_VITS_MODEL).name
+    gpt = Path(config.SOVITS_GPT_MODEL).name
+    return {
+        "engine": "sovits",
+        "adapter": adapter.name,
+        "voice": voice,
+        "voice_label": label,
+        "gender": "",
+        "model": vits,
+        "gpt_model": gpt,
+        "model_label": f"GPT-SoVITS v2ProPlus（{gpt} + {vits}）",
+        "sample_rate": 32000,
+        "tts_engine": config.tts_engine(),
+        "defaults": {
+            "seed_min": gptseed.SEED_MIN,
+            "seed_max": gptseed.SEED_MAX,
+            "seed_default": gptseed.SEED_DEFAULT,
+            "test_max_chars": gptseed.TEST_MAX_CHARS,
+            "ref_text_max_chars": gptseed.REF_TEXT_MAX_CHARS,
+            "sample_steps": gptseed.SAMPLE_STEPS,
+            "cfg_rate": gptseed.CFG_RATE,
+            "ref_language": gptseed.REF_LANGUAGE,
+            "text_language": gptseed.TEXT_LANGUAGE,
+            "bounds": cfg["bounds"],
+            "param_defaults": cfg["defaults"],
+        },
+    }
+
+
+@app.get("/api/book/{bid}/gptseed")
+def api_gp_state(bid: str, job: str = ""):
+    """GPT 批量找种子状态：所选参考音频、GPT 独立参数、当前书 latest 任务（独立目录）。参考文本取输入框，不再返回固定文本。"""
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    try:
+        ref = gptseed.ref_info(bid)
+    except (FileNotFoundError, gptseed.GptSeedError) as e:
+        ref = {"error": str(e)}
+    return {
+        "ok": True,
+        "config": gptseed.load_config(),
+        "ref": ref,
+        "job": gptseed.job_state(bid, job or None),
+        **_gp_meta(bid),
+    }
+
+
+@app.post("/api/book/{bid}/gptseed/config")
+async def api_gp_config(bid: str, request: Request):
+    """保存 GPT-SoVITS 独立参数（.cache/gptseed/config.json）：只作用于 GPT 链路，不动生产默认配置。"""
+    body = await request.json()
+    raw = body.get("params") if isinstance(body.get("params"), dict) else body
+    try:
+        cfg = gptseed.save_config(raw)
+    except ValueError as e:
+        return _err(str(e))
+    logger.info(f"GPT 独立参数保存 | {bid} | {cfg['params']}")
+    return {"ok": True, "config": cfg, **_gp_meta(bid)}
+
+
+@app.post("/api/book/{bid}/gptseed/ref")
+async def api_gp_ref(bid: str, request: Request):
+    """选择 GPT 参考样本 = 设置本书生产音色（与主页面「朗读设置 → 音色」同一事实源，双向同步）。
+    只接受项目 样本 文件夹内受支持音频（相对路径），本地维护、不上传文件。"""
+    if _job_running_on(bid):
+        return _err("这本书正在跑任务，先停止再换音色")
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    body = await request.json()
+    rel = str(body.get("path") or body.get("rel") or "").strip()
+    if not rel:
+        return _err("请选择 样本 文件夹内的音频文件")
+    old = library.book_voice(bid)
+    try:
+        ref = await asyncio.to_thread(gptseed.save_ref_selection, bid, rel)
+    except (ValueError, FileNotFoundError, gptseed.GptSeedError) as e:
+        return _err(str(e))
+    except Exception as e:
+        logger.exception(f"GPT 参考样本切换异常 | {bid}")
+        return _err(f"切换参考样本失败：{type(e).__name__}: {e}", 500)
+    new = library.book_voice(bid)
+    _invalidate_after_voice_change(bid, old, new)
+    logger.info(f"GPT 参考样本切换 | {bid} | 样本/{ref.get('ref_audio_rel')} | {ref.get('ref_audio_name')} | 本书音色={new} | WAV={ref.get('ref_wav')}")
+    return {"ok": True, "ref": ref, **_gp_meta(bid)}
+
+
+@app.post("/api/book/{bid}/gptseed/start")
+async def api_gp_start(bid: str, request: Request):
+    """开始 GPT 专用批量找种子：网页输入文本（同时作为当前参考音频的参考文本与试听朗读文本）+ 所选参考样本 + GPT 独立参数 + 批量 seeds。"""
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    if config.tts_engine() != "sovits":
+        return _err("当前不是 GPT-SoVITS 模式：请先在“朗读设置”里切换到 GPT-SoVITS 引擎", 409)
+    j = pipeline.runner.job
+    if j and j.status == "running":
+        return _err("有任务正在运行，等它结束或先停止任务再试听", 409)
+    body = await request.json()
+    seeds = body.get("seeds")
+    if isinstance(seeds, str):
+        txt = seeds.replace("，", ",").replace("、", ",").replace(";", ",").replace("；", ",").replace(" ", ",")
+        seeds = [x.strip() for x in txt.split(",") if x.strip()]
+    params = body.get("params") if isinstance(body.get("params"), dict) else {
+        k: body.get(k) for k in ("temperature", "top_p", "top_k", "speed") if body.get(k) is not None
+    }
+    try:
+        job = await asyncio.to_thread(
+            gptseed.start_job, bid,
+            str(body.get("test_text") or ""), seeds, body.get("count"), params or None,
+        )
+    except gptseed.GptSeedBusy as e:
+        return _err(str(e), 409)
+    except (ValueError, FileNotFoundError) as e:
+        return _err(str(e))
+    except Exception as e:
+        logger.exception(f"GPT 批量找种子启动异常 | {bid}")
+        return _err(f"GPT 批量找种子启动失败：{type(e).__name__}: {e}", 500)
+    _touch_tts_activity()
+    return {"ok": True, "job": gptseed.public_job(job), **_gp_meta(bid)}
+
+
+@app.post("/api/book/{bid}/gptseed/stop")
+def api_gp_stop(bid: str):
+    if not gptseed.stop_job(bid):
+        return _err("当前没有正在运行的 GPT 批量找种子任务", 409)
+    return {"ok": True}
+
+
+@app.get("/api/book/{bid}/gptseed/audio/{job_id}/{fname}")
+def api_gp_audio(bid: str, job_id: str, fname: str):
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    p = gptseed.job_audio_path(bid, job_id, fname)
+    if p is None:
+        return _err("试听音频不存在", 404)
+    return FileResponse(p, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/book/{bid}/chapter/{idx}")
 def api_chapter(bid: str, idx: int):
     wd = library.work_dir(bid)
@@ -925,7 +1216,14 @@ async def api_chapter_save(bid: str, idx: int, request: Request):
         return _err("lines 必须是数组")
     wd = library.work_dir(bid)
     old = annotate.load_script(wd, idx) or {"index": idx, "title": "", "chars": 0}
-    new_lines = normalize_entries(lines)
+    if config.tts_engine() == "sovits":
+        # GPT 模式只保留大模型切好的独立条目：不合并成 800~1000 字长条，
+        # 不套用 9B 情绪标注清洗，不添加默认情绪。
+        new_lines = [{"text": str(it.get("text") or "").strip(), "emotion": ""}
+                     for it in lines
+                     if isinstance(it, dict) and str(it.get("text") or "").strip()]
+    else:
+        new_lines = normalize_entries(lines)
     old["lines"] = new_lines
     old["edited"] = True
     annotate.atomic_write_json(annotate.script_path(wd, idx), old)

@@ -2,7 +2,7 @@
 # 项目经验台账（自动生成）
 
 - 项目：小说实时朗读（novel_reader_lite / 小说朗读）
-- 更新日期：2026-12-30
+- 更新日期：2026-12-31
 - 唯一事实源：`docs/ledger/ledger.json`；维护与更新规则：`docs/ledger/README.md`
 - 本文件由 `python tools/ledger.py render` 生成，请勿手改；改完 JSON 后重新生成并运行 `check`。
 
@@ -218,6 +218,22 @@
 | [`LEDGER-001`](#ledger-001) | verified | decision | 经验台账体系上线记录（docs/ledger + tools/ledger.py） | 台账、方法论、跨平台、维护规则、tools/ledger.py | 2026-12-30 |
 | [`CHM-006`](#chm-006) | verified | migration | 269 第6204~6213章标题恢复修正（跳过 >>>/HTMLBUILERPART0，撤销“三个无标题续页”误判） | 269、6204-6213、标题恢复、HTMLBUILERPART0、>>>、误判撤销、CHM_NAV_VER=2、重解析、验证 | 2026-12-30 |
 | [`CHM-007`](#chm-007) | verified | migration | 269 第417/418章尖括号排版标题恢复（< 二. 筠梦> / < 三. 羚羚> 不再被剥空） | 269、417-418、尖括号标题、_clean_heading_line、CHM_NAV_VER=3、原子替换、验证 | 2026-12-30 |
+| [`TTS-001`](#tts-001) | partial | migration | 可切换 GPT-SoVITS 音色克隆引擎落地（Qwen3-TTS 保留），克隆基座移入项目 | TTS、音色克隆、GPT-SoVITS、Qwen3-TTS、GPU、cu118、onnxruntime | 2026-12-30 |
+| [`TTS-002`](#tts-002) | verified | experience | GPT-SoVITS 合成首请求 CUDA FFT 访问冲突：重启后必崩、重启前同环境成功过；STFT 与 SV fbank 改 CPU 计算（根因已更正见 TTS-004） | TTS、GPT-SoVITS、CUDA、cuFFT、access-violation、api.py、sv.py、服务退出 | 2026-12-30 |
+| [`TTS-003`](#tts-003) | verified | experience | GPT-SoVITS 接口路径空参考文本合成残片：api.py get_tts_wav 未走 ref_free（prompt 未置 None），修复后 37 字 7.30s / 61 字 14.02s | TTS、GPT-SoVITS、ref_free、api.py、短音频、静音、音色克隆、infer_panel | 2026-12-30 |
+| [`TTS-004`](#tts-004) | verified | experience | GPT-SoVITS CUDA FFT 根因定位：豆包 AIEP SBox 注入 aiep_sbox.dll 使 cuFFT 的 nvcuda 驱动函数指针表未初始化，首次 FFT 调用空指针 RIP=0 触发 0xC0000005 | TTS、GPT-SoVITS、CUDA、cuFFT、aiep_sbox、sandbox、rootcause、2026-12-30 | 2026-12-30 |
+| [`TTS-005`](#tts-005) | verified | experience | GPT 模式显存治理：字数—显存实测表、cudaMallocAsync、动态预检、请求后释放与空闲停服回收 | TTS、GPT-SoVITS、显存、cudaMallocAsync、动态预检、空闲回收、网页实测 | 2026-12-30 |
+| [`TTS-006`](#tts-006) | verified | experiment | GPT-SoVITS v2ProPlus 的 sample_steps 是空转参数：五档 8/10/12/14/16 同种子输出等同（1 LSB 抖动），请求级 seed 可固定随机性 | TTS、GPT-SoVITS、sample_steps、v2ProPlus、种子、seed、音色对照、逐档测试 | 2026-12-31 |
+| [`TTS-007`](#tts-007) | verified | experiment | GPT-SoVITS 独立参数矩阵（0.92/0.98/50 候选组 + 温度/top_p/top_k/语速/种子扫描）：退出 ref_free 后声纹余弦 0.7117→0.7513，首选 T0.92 top_p0.98 top_k50 speed1.0 | TTS、GPT-SoVITS、参数矩阵、temperature、top_p、top_k、speed、seed、ref_free、声纹余弦 | 2026-12-31 |
+| [`TTS-008`](#tts-008) | verified | experiment | GPT-SoVITS 专用批量快速找种子网页链路（app/gptseed.py，与 Qwen3 quickseed 隔离）：网页后端拉起 api.py 真实推理 3/3 成功；aiep_sbox 注入导致 cuFFT 崩溃是本次失败根因 | TTS、GPT-SoVITS、gptseed、批量找种子、seed、隔离、aiep_sbox、cuFFT、网页 | 2026-12-31 |
+| [`ENV-002`](#env-002) | verified | experience | 豆包沙箱模块 aiep_sbox.dll 注入子进程会致 CUDA cuFFT（torch.fft/torch.stft）access violation 0xC0000005——重启服务不要从被注入的 agent shell 派生 | 环境、Windows、aiep_sbox、注入、cuFFT、torch、服务启动 | 2026-12-31 |
+| [`TTS-009`](#tts-009) | obsolete | experiment | GPT 批量找种子参考样本改为从项目 样本 文件夹动态选择：网页下拉+POST /gptseed/ref，按源文件哈希缓存 24kHz WAV，请求级 refer_wav_path 生效（隔离生产/Qwen3/9B） | TTS、GPT-SoVITS、gptseed、参考样本、样本目录、隔离、网页、ref_selection | 2026-12-31 |
+| [`TTS-010`](#tts-010) | verified | experiment | GPT 批量找种子随机模式误停与高 CPU：样本扫描/选择互递归、前端轮询堆积、看门狗心跳误判 | TTS、GPT-SoVITS、gptseed、看门狗、递归、轮询、性能、网页 | 2026-12-31 |
+| [`TTS-011`](#tts-011) | verified | decision | GPT 批量找种子参考样本改为跟随本书生产音色：主页面换音色即同步，取消独立 ref_selection.json 与扫描首项回退 | TTS、GPT-SoVITS、gptseed、参考样本、音色同步、voice.json、旧样本回退、网页 | 2026-12-31 |
+| [`TTS-012`](#tts-012) | partial | decision | GPT 种子试听修复克隆音色校验，并把试听种子从随机批量改为当前种子 ±1 固定微调 | TTS、GPT-SoVITS、种子试听、种子微调、音色校验、CloneSample、seed/audition、网页 | 2026-12-31 |
+| [`TTS-013`](#tts-013) | partial | decision | 修复 GPT 种子试听结果不显示音频播放器（纵向 flex 内 audio 被 flex:1 压成 0 高度） | TTS、GPT-SoVITS、种子试听、网页、CSS、flex、audio | 2026-12-31 |
+| [`TTS-014`](#tts-014) | obsolete | decision | GPT-SoVITS 种子试听与生产长章统一到主页面固定参数（T1.0/p1.0/k15/ref_free）+ 生产长章真正送全书 seed；修复试听原用 0.92/0.98/50+prompt_text 与生产不送 seed 导致音色差异 | TTS、GPT-SoVITS、种子试听、固定参数、seed、ref_free、音色一致性、SOVITS_REF_TEXT | 2026-12-31 |
+| [`TTS-015`](#tts-015) | verified | decision | GPT 种子试听与正式生成统一锁定 0.92/0.98/50/1.0，每书保存选种子时的参考样本/参考文本条件快照 | TTS、GPT-SoVITS、采样参数锁定、参考文本、条件快照、缓存签名、长章、不换seed | 2026-12-31 |
 
 ## 条目详情
 
@@ -866,6 +882,1291 @@
 
 - [CHM-006 6204~6213 标题修正](docs/ledger/LEDGER.md#chm-006)
 - [README 417/418 标题修正记录](README.md)
+
+---
+
+<a id="tts-001"></a>
+### TTS-001 · 可切换 GPT-SoVITS 音色克隆引擎落地（Qwen3-TTS 保留），克隆基座移入项目
+
+- 状态：**partial** ｜ 类型：`migration` ｜ 范围：TTS、音色克隆、GPT-SoVITS、Qwen3-TTS、引擎切换、GPU
+- 首次记录：2026-12-30 ｜ 最后验证：2026-12-30
+- 标签：TTS、音色克隆、GPT-SoVITS、Qwen3-TTS、GPU、cu118、onnxruntime
+- 摘要：在保留 Qwen3-TTS 1.7B 原链路的前提下新增可切换的 GPT-SoVITS 样本克隆引擎：把 I:\GPT-SoVITS（8.5 GB，含 .venv 与 v2ProPlus 权重）整体移入 I:\novel_reader_lite\GPT-SoVITS，新增 GPTSoVITSAdapter（与 SpeechCppAdapter 同接口）、config.tts_engine()/set_tts_engine() 持久化切换、TTSService 按引擎构建常驻服务命令、/api/service/tts/engine 切换接口、音色与引擎下拉 UI。缓存键 adapter.name 天然隔离两引擎，段缓存不混用；切换引擎时作废旧章节 marker。
+
+**已验证事实**
+
+- 目录迁移：os.rename 把 I:\GPT-SoVITS 移到 I:\novel_reader_lite\GPT-SoVITS，8.5 GB 同卷迁移耗时 10.92 秒；.gitignore 新增 GPT-SoVITS/ 防止权重与 venv 进仓库。
+- 克隆基座运行环境：.venv 为 Python 3.11，torch 2.5.1+cu118 + transformers 4.51.0 + onnxruntime-gpu 1.16.3 + gradio 3.36.1 + gradio_client 0.8.1 + setuptools 68.2.2；GTX 1080 8GB（驱动 581.42）CUDA 可用。
+- 权重：s1v3.ckpt（149 MB）+ v2Pro/s2Gv2ProPlus.pth（约 312 MB 含 s2D），chinese-hubert-base / chinese-roberta-wwm-ext-large / sv / fast_langdetect 齐全，合计约 1.5 GB。
+- 参考样本：I:\novel_reader_lite\样本\少妇白洁001_3到18秒.mp3（15 秒），适配器自动转 24kHz 单声道 WAV 缓存到 .cache/sovits_ref.wav；SOVITS_REF_TEXT 留空启用 ref_free。
+- 克隆音色 Clone_Doujie（样本克隆音色·豆姐）加入 config.CLONE_VOICES / ALL_VOICES；library.save_book_voice 校验改 ALL_VOICES；_pitch_range 对克隆音色返回 None，跳过预置音色基频守卫。
+- 常驻服务 GET /health 返回 200（gpt/sovits 绝对路径）；通过项目 app.tts.GPTSoVITSAdapter.synth() 用指定样本与文本（每个人都有每个人的不幸……）实测 GPU 合成，产出 out/doubao_voices/克隆合成测试.wav（47404 字节，engine=sovits:s2gv2proplus）。
+- 双引擎切换实测：qwen3→sovits→qwen3→sovits 四轮，适配器类型/name、端口(9967/9968)、health URL、cwd、音色列表(9 预置 / 1 克隆)全部正确。
+- 静态检查：python -m py_compile app/{config,tts,modelctl,library,server}.py 通过；node --check app/static/ui.js 通过。
+
+**踩坑与避免**
+
+- 现象：G2PW ONNX 初始化失败：CUBLAS failure 8 architectural feature absent from the device / cublasLt64_13.dll 缺失
+  - 原因：onnxruntime-gpu 1.32.0 需要 CUDA 13，与 torch cu118（CUDA 11.8）及 GTX 1080 sm_61 不匹配。
+  - 避免：用 onnxruntime-gpu==1.16.3（CUDA 11.8），G2PW ONNX 走 CUDAExecutionProvider，全链路 GPU；不要为了绕开它改 CPU 合成。
+- 现象：transformers 4.57.6 加载 chinese-roberta-wwm-ext-large 报 ValueError: require torch>=2.6
+  - 原因：CVE-2025-32434 后 transformers 新版本对 torch.load 做版本门禁。
+  - 避免：用阿里云镜像装 transformers==4.51.0（11 MB），无需重下 2.5 GB torch 2.6。
+- 现象：jieba_fast / pyopenjtalk 无 cp311-win wheel，源码编译报 fatal error C1083: 无法打开 io.h
+  - 原因：本机 VS BuildTools 有 MSVC 但缺 Windows SDK 头文件。
+  - 避免：在 .venv/Lib/site-packages/jieba_fast/ 建纯 Python 垫片转发 jieba（API 一致：setLogLevel/cut/posseg）；pyopenjtalk 仅日语 G2P，中文不用可跳过。
+- 现象：import gradio 报 No module named 'gradio_client.serializing'；随后报 No module named 'pkg_resources'
+  - 原因：gradio 3.36.1 配了过新的 gradio_client 2.7.1；setuptools 84 移除了 pkg_resources。
+  - 避免：固定 gradio_client==0.8.1 与 setuptools==68.2.2。
+- 现象：api.py 启动报 ModuleNotFoundError: No module named 'text' / 'ERes2NetV2'
+  - 原因：api.py 与 sv.py 均用 os.getcwd() 构造 sys.path，必须在 SOVITS_ROOT 启动，不能在 GPT_SoVITS 子目录启动。
+  - 避免：modelctl._build 返回 cwd=config.SOVITS_ROOT。
+- 现象：POST / 流式响应中断（ChunkedEncodingError: Response ended prematurely），服务端连续报三处异常
+  - 原因：api.py 自带旧版 get_tts_wav 对空参考文本（ref_free）未做保护：① get_tts_wav 中 prompt_text[-1] IndexError；② get_phones_and_bert 对空串调用 split_lang 越界；③ 空 prompt 的 bert1 为 [] 导致 torch.cat 报 list/tensor 错、phones1 为 str 导致 str+list 错。此外 api.py 调 get_tts_wav 用位置参数把 top_k 传给了 how_to_cut。
+  - 避免：在 GPT-SoVITS/api.py 修四处：空 prompt_text 允许、get_phones_and_bert 空文本返回 ([], [], '')、bert 条件拼接、get_tts_wav 改关键字参数调用；原样备份在 GPT-SoVITS/api.py.bak-20261230。
+- 现象：从 sovits 切回 qwen3 时 _build(None) 报 模型文件不存在：I:\novel_reader\models\speechcpp\s2Gv2ProPlus.pth
+  - 原因：TTSService.cur_model 残留 sovits 的 .pth 名，qwen3 分支未校验后缀。
+  - 避免：qwen3 分支遇非 .gguf 或不存在的 cur_model 回退 config.SPEECHCPP_MODEL。
+
+**不要重复做（do_not_redo）**
+
+- 不要为了绕开 onnxruntime-gpu 版本冲突改成 CPU 合成；必须 GPU。
+- 不要在 GPT_SoVITS 子目录启动 api.py；cwd 必须是 SOVITS_ROOT。
+- 不要把 GPT-SoVITS 8.5 GB 权重/venv 提交进 git。
+- 不要使用 api.py 的位置参数调用 get_tts_wav（how_to_cut 与 top_k 会错位）。
+
+**尝试与方案/实际改动**
+
+- 2026-12-30 [kept] 意图：按 modelctl 启动 GPT-SoVITS 常驻服务；实际：首次 cwd 设为 GPT_SoVITS/GPT_SoVITS，报 ModuleNotFoundError text / ERes2NetV2；核对 api.py 与 sv.py 均按 os.getcwd() 构造 sys.path 后改 cwd=SOVITS_ROOT；结果：服务启动成功，/health 返回 200
+- 2026-12-30 [kept] 意图：通过项目 GPTSoVITSAdapter 调 api.py 合成指定文本；实际：POST / 流式中断，逐条定位并修 api.py 四处 ref_free 兼容：空 prompt_text 允许、空文本 get_phones_and_bert 返回 ([],[],"")、bert 条件拼接、get_tts_wav 改关键字参数调用；结果：合成成功，产物 out/doubao_voices/克隆合成测试.wav 47404 B
+
+**涉及文件（仓库相对路径）**
+
+- `app/config.py`
+- `app/tts.py`
+- `app/modelctl.py`
+- `app/library.py`
+- `app/server.py`
+- `app/static/ui.js`
+- `.gitignore`
+- `GPT-SoVITS/api.py`
+- `GPT-SoVITS/api.py.bak-20261230`
+- `GPT-SoVITS/.venv/Lib/site-packages/jieba_fast/__init__.py`
+- `GPT-SoVITS/.venv/Lib/site-packages/jieba_fast/posseg.py`
+- `docs/ledger/ledger.json`
+- `docs/ledger/LEDGER.md`
+
+**备份位置**
+
+- `BAK-20261230-API`：`GPT-SoVITS/api.py.bak-20261230`（repo）— 修改 /health、get_phones_and_bert 空文本保护、关键字参数调用、空 prompt_text 允许前的 api.py 原样；备注：与修改后的 api.py 同目录，回滚时直接覆盖；GPT-SoVITS/ 整体已在 .gitignore 中忽略。
+
+**验证记录**
+
+- 2026-12-30 [verified] 方法：常驻服务 GET /health + app.tts.GPTSoVITSAdapter.synth() GPU 合成指定文本；结果：health 200；产出 out/doubao_voices/克隆合成测试.wav（47404 B，engine=sovits:s2gv2proplus）
+- 2026-12-30 [verified] 方法：qwen3→sovits→qwen3→sovits 四轮切换，检查适配器/端口/health URL/cwd/音色表；结果：全部对应正确（9967/Qwen3 9 预置音色，9968/GPT-SoVITS Clone_Doujie）
+- 2026-12-30 [verified] 方法：python -m py_compile 六个模块 + node --check app/static/ui.js；结果：全部通过
+- 2026-12-30 [partial] 方法：8503 Web 服务浏览器交互与全书合成；结果：未执行：服务未重启，/api/overview、/api/service/tts/engine 与前端下拉未点选实测；Qwen3-TTS 原链路未重测
+
+**未解决项**
+
+- 网页端 8503 未启动实测引擎切换与音色下拉的实际交互
+  - 影响：前端按钮/下拉与 /api/service/tts/engine 的浏览器点选流程尚未验证
+  - 下一步：启动网页服务，浏览器切换 sovits/qwen3 并各合成一段确认
+- GPT-SoVITS 无 instructions 情绪指令通道
+  - 影响：情绪标注结果在该引擎下不参与合成；Qwen3-TTS 链路保持原样
+  - 下一步：如需克隆音色带情绪，评估参考音频多版本或后处理方案
+- 克隆音色跳过 voiceguard 基频守卫
+  - 影响：音色跑飞时无自动拦截
+  - 下一步：如需守卫，为 Clone_Doujie 实测基线 F0 区间后再启用
+- GTX 1080 8GB 显存下 llama-server 与 GPT-SoVITS api.py 不能同时驻留
+  - 影响：沿用 modelctl.stop_other 互斥，切换会停掉另一个服务
+  - 下一步：全书合成前确认启动顺序与显存余量
+
+**相关链接**
+
+- [音色克隆引擎适配方案（详参/跑通记录/方法）](docs/音色克隆引擎-适配方案.md)
+- [README 项目说明](README.md)
+- [GPT-SoVITS 常驻 API](GPT-SoVITS/api.py)
+- [TTS 适配器](app/tts.py)
+
+---
+
+<a id="tts-002"></a>
+### TTS-002 · GPT-SoVITS 合成首请求 CUDA FFT 访问冲突：重启后必崩、重启前同环境成功过；STFT 与 SV fbank 改 CPU 计算（根因已更正见 TTS-004）
+
+- 状态：**verified** ｜ 类型：`experience` ｜ 范围：TTS、GPT-SoVITS、CUDA、cuFFT、FFT、服务稳定性、api.py、sv.py
+- 首次记录：2026-12-30 ｜ 最后验证：2026-12-30
+- 标签：TTS、GPT-SoVITS、CUDA、cuFFT、access-violation、api.py、sv.py、服务退出
+- 摘要：2026-12-30 21:17:39 系统重启之后，本机任何新进程的 CUDA FFT（torch.stft / torch.fft.rfft / torch.fft.fft / Kaldi.fbank@cuda，最小 64 点同样崩）都会触发 Windows 访问冲突 0xC0000005（退出码 -1073741819），Python 层无法捕获；而 CUDA 非 FFT 算子（matmul / conv / Resample）正常。GPT-SoVITS api.py 首个合成请求在 get_spepc -> spectrogram_torch -> torch.stft 处退出，sv.py compute_embedding3 的 Kaldi.fbank 是第二处同类调用。修复：两处 FFT 计算改到 CPU 上做再搬回原设备，服务经 8503 网页 POST /api/service/tts/start 托管启动（KILL_ON_JOB_CLOSE 作业对象）。重要更正（2026-12-30 22:45 复核）：不能把根因写成“torch 2.5.1+cu118 / 驱动 581.42 / GTX 1080 组合必然不兼容”——CodeBuddy 在同一代码（未打 CPU 补丁的 api.py 21:12:42 版 + 原版 sv.py）、同一 .venv、同一驱动下，于 21:13:31（该次系统重启之前）经 GPTSoVITSAdapter 成功返回 47404 B WAV 且服务未退出；系统 21:17:14 被重启（21:17:39 启动）后，豆包侧从 21:27 起的所有尝试均崩溃。重启前后驱动文件、系统补丁、HAGS、环境变量注册表均未变，具体是重启后哪个驱动/内核态差异触发尚未查明。另：被当作“成功”的 WAV 经时长/能量核验只有 0.74~1.14 s 且几乎静音（详见 verified_facts），只能证明当时 CUDA STFT 未崩，不能证明完整朗读。 【2026-12-30 23:09 更正：根因非重启、非驱动/显卡不兼容，已在 TTS-004 定位：豆包沙箱注入的 aiep_sbox.dll 使 cuFFT 的 nvcuda 驱动函数指针表保持全 0，首次 cuFFT 调用直接 call 空指针 RIP=0（0xC0000005）；脱离豆包进程树（WMI 创建）的同一 venv/同一调用 CUDA FFT 全部正常。重启前后 CodeBuddy 上下文均成功，重启后豆包上下文均崩，分界是是否带 aiep_sbox 注入而非重启时间。】
+
+**已验证事实**
+
+- 复现：Start-Process 直启 api.py 后 /health 200，但 POST / 后 curl 收到 http=200 bytes=0 + Recv failure: Connection was reset，api.py 进程消失，日志只有 INFO 行、无 Traceback。
+- faulthandler 进程内复现：Windows fatal exception: access violation @ torch/functional.py:704 stft ← module/mel_processing.py:60 spectrogram_torch ← api.py:661 get_spepc ← api.py:949 get_tts_wav。
+- 隔离测试（torch 2.5.1+cu118，GTX 1080，驱动 581.42）：CPU stft OK (1,1025,750)；CUDA torch.stft（return_complex False/True 均崩）、CUDA torch.fft.rfft 崩、CUDA kaldi.fbank 崩；CUDA matmul、Conv1d、torchaudio Resample(32000→16000) 正常。
+- 崩溃退出码 -1073741819 (0xC0000005)，Python 层 try/except 接不到，uvicorn 来不及打印 shutdown 日志，因此日志里看不到异常。
+- 服务启动链路：modelctl 的 _KillOnCloseJob 作业对象会把子进程绑到启动方进程；临时任务脚本（modelctl.start）结束后子进程被内核连带结束（22:09:41 启动→22:10:52 退出即属此类，显存随之释放到 ~520MiB），要常驻需由常驻网页服务 8503 的 POST /api/service/tts/start 启动（当前 /api/services: tts state=ready, owned=True, pid=9528，子进程 13744 的父进程为网页 14524）。
+- 补丁后冒烟：调用 tts.get_adapter()（源码签名无参数）→ GPTSoVITSAdapter.synth()，37 字首请求 10.14s 出 1.14s 音频（含首次加载 SV 模型等冷启动开销），第二次热请求 0.9s 出 0.74s 音频，均 32kHz 单声道；两次后 /health 仍 200、端口 9968 在监听。
+- 时间分界（2026-12-30 22:45 复核）：CodeBuddy 会话 281793da 于 21:13:31 产出 out/doubao_voices/克隆合成测试.wav（47404 B，engine=sovits:s2gv2proplus，请求耗时约 31 s），当时 api.py 为 21:12:42 保存的版本（四处 ref_free 修复后、get_spepc 仍用 CUDA STFT，sv.py 为 2026-11-11 原版），启动命令 -d cuda，Bash 后台任务 e1gUOE 在 21:15 仍存活；随后系统事件 1074：21:17:14 RuntimeBroker 代表用户重启，Kernel-General 12：21:17:39 启动，LastBootUpTime=21:17:39。
+- 重启后隔离复测（PowerShell，GPT-SoVITS\.venv python，torch 2.5.1+cu118）：CUDA torch.stft(1,481408) 与 torch.fft.rfft(480000) exit -1073741819，matmul(1024x1024) OK；进一步 rfft(64/1024/4096)、fft(4096)、stft(8192) 全部 -1073741819，连 64 点 FFT 也崩，与尺寸无关；CPU stft OK (1,1025,750)。
+- 环境对照已排除：F:\Git\bin\bash.exe（Git Bash，CodeBuddy 同款 bash）下同样崩；清空豆包注入变量（PYTHONPATH/PYTHONNOUSERSITE/PYTHONUTF8/PYTHONIOENCODING/PYTHONUNBUFFERED/PYTHONPYCACHEPREFIX/KMP_BLOCKTIME/OMP_WAIT_POLICY/CUDA_VISIBLE_DEVICES）并只用系统 PATH 后同样崩；CUDA_CACHE_DISABLE=1、CUDA_MODULE_LOADING=EAGER、CUDA_LAUNCH_BLOCKING=1、CUDA_CACHE_MAXSIZE=0 均无效；进程模块枚举显示 cufft64_10/cudart64_110/cublas64_11 均加载自 torch\lib，无 PATH 混用。
+- 驱动与系统状态：cuDriverGetVersion=13000（cuInit rc=0），GPU 名 NVIDIA GeForce GTX 1080，计算能力 6.1；nvidia-smi 581.42（CUDA Version 显示 Not Found，但驱动 API 可用）。驱动文件 nvcuda.dll/nvapi64.dll 版本 32.0.15.8142 创建于 2025-10-12；nv_dispi.inf_amd64_901d8cfde13e2b8b 创建于 2025-10-12；最近补丁 KB5126256 安装于 2026-10-17；HwSchMode=2 所在键最后写入 2025-10-27；Session Manager\Environment 最后写入 2026-12-11、HKCU\Environment 2026-12-27，重启前后均未变。
+- 重启后开机即运行的 GPU 图形进程（nvidia-smi 列表，C+G）：Coodesker、CodeBuddy CN、GamePP、TextInputHost、explorer、StartMenu、Search；Doubao 21:18:22 起、QQ 21:19:36 起、Chrome 21:27:41 起、CodeBuddy CN 22:28 起（均为重启后新进程）。重启前是否运行过这些进程无快照，未做杀进程对照。
+- “成功”产物质量核验（GPT-SoVITS\.venv python + numpy）：out/doubao_voices/克隆合成测试.wav = 32000 Hz 单声道 16bit 0.74 s、RMS 0.0012、峰值 0.0068（近静音）；work/sovits_limit_test/smoke_37.wav = 1.14 s、RMS 0.0382、峰值 0.2617（仅首秒有正常音量，尾段静音）；smoke_37_warm.wav = 0.74 s、RMS 0.0006（近静音）；对照 GPT-SoVITS\_smoke\output.wav（inference_cli 同模型 48 字）= 12.10 s、RMS 0.0374、峰值 0.2595 正常。即 API 路径返回 200 并有 WAV 文件不等于完整朗读，ref_free/API 路径存在独立的合成极短+静音缺陷。
+- 短音频与上述崩溃独立：CLI 冒烟 12.10 s 正常说明权重与模型本身可输出正常长度；API 路径（ref_free 空 prompt_text 经修后 phones1=[]、bert1=[]、仅 phones2）合成极短，需另行定位（不在 TTS-002 根因内）。
+
+**踩坑与避免**
+
+- 现象：服务 /health 正常，POST / 合成时 ConnectionReset(10054)，进程无栈消失（退出码 -1073741819 / 0xC0000005）
+  - 原因：2026-12-30 21:17:39 系统重启后，本机任何进程的 CUDA cuFFT 路径（torch.stft/torch.fft.rfft/torch.fft.fft/Kaldi.fbank@cuda）都触发访问冲突；首个触发点是 api.py get_spepc 的 spectrogram_torch(audio 在 cuda)，第二处是 sv.py compute_embedding3 的 Kaldi.fbank。注：同一环境在重启前（21:13:31）曾成功，不能归因为驱动/显卡组合的永久不兼容，触发状态未明。
+  - 避免：get_spepc 与 sv.py compute_embedding3 的 FFT 类算子在 CPU 上算完再搬回设备；不要把 CUDA FFT 放回推理路径（崩溃前 Python 捕获不到、日志无痕）。
+- 现象：刚启动好的 GPT-SoVITS 服务过一会儿自己没了、显存归零
+  - 原因：通过一次性脚本/临时任务用 modelctl 启动时，子进程挂在启动方的 KILL_ON_JOB_CLOSE 作业对象上，启动方任务结束后子进程被连带结束
+  - 避免：常驻服务要走网页服务 8503 的 /api/service/tts/start（网页进程持有作业对象），不要在临时脚本里起完就退出还指望服务活着。
+- 现象：补丁后合成返回 HTTP 200、有合法 WAV，但只有 0.74~1.14 s 且几乎静音
+  - 原因：API 路径 ref_free（空 prompt_text）下的合成缺陷，与 CUDA FFT 无关（CLI 同模型 12.10 s 正常）；原 get_phones_and_bert 空返回 [] 后 phones1/bert1 为空，仅剩 phones2 进入 infer_panel。
+  - 避免：验收时必须核验音频时长与能量（RMS），不能只看 200/字节数/文件存在；该短音频缺陷需在字符上限测试前单独定位。
+
+**不要重复做（do_not_redo）**
+
+- 不要把 get_spepc 或 sv.py 的 fbank 改回在 cuda 上算 FFT/STFT（重启后必崩，已验证最小 64 点也崩）。
+- 不要在临时任务/一次性脚本里通过 modelctl 启动后当作常驻服务；要么走 8503 网页接口启动，要么保持启动方进程存活。
+- 不要再说“根因是 torch 2.5.1+cu118 / 驱动 581.42 / GTX 1080 组合的环境不兼容”——重启前 21:13:31 同为该组合且合成成功，这个结论已被证据推翻；重启后的触发状态尚未定位。
+- 不要把 47404 B / 73004 B 的 WAV 当成“完整合成成功”的证据（实测 0.74~1.14 s、RMS 0.0006~0.038，几乎静音/截断）。
+- 不要只凭 shell 差异去排查（PowerShell/Git Bash/清空豆包 env、CUDA cache 开关均无效），重启时间点才是当前最强的分界证据。
+
+**尝试与方案/实际改动**
+
+- 2026-12-30 [partial] 意图：用项目 tts.get_adapter('Clone_Doujie') 冒烟；实际：TypeError: get_adapter() takes 0 positional arguments but 1 was given（源码签名就是无参）；结果：改为 tts.get_adapter() 后正常调用
+- 2026-12-30 [partial] 意图：直接启动 api.py 并 POST / 合成 37 字；实际：HTTP 200 后读取响应被重置(10054)，服务进程消失；结果：定位为 CUDA FFT 访问冲突（诊断完成，非模型失败）
+- 2026-12-30 [kept] 意图：隔离测试 CUDA FFT 与其它算子；实际：stft/rfft/kaldi.fbank(cuda) 全部 exit -1073741819；matmul/conv1d/resample 正常；CPU stft/fbank 正常；结果：确认根因并确定 CPU 计算改法
+- 2026-12-30 [kept] 意图：改 api.py get_spepc 与 sv.py compute_embedding3 后经 8503 启动并冒烟 2 次；实际：37 字冷 10.14s→1.14s；热 0.9s→0.74s；/health 仍 200，服务存活；结果：服务恢复正常合成
+
+**涉及文件（仓库相对路径）**
+
+- `GPT-SoVITS/api.py`
+- `GPT-SoVITS/GPT_SoVITS/sv.py`
+- `GPT-SoVITS/api.py.bak-20261230-stft`
+- `GPT-SoVITS/GPT_SoVITS/sv.py.bak-20261230-stft`
+- `docs/ledger/ledger.json`
+- `docs/ledger/LEDGER.md`
+- `work/sovits_limit_test/diag_fft_now.py`
+- `work/sovits_limit_test/diag_cuda_driver.py`
+- `work/sovits_limit_test/diag_regtime.py`
+- `work/sovits_limit_test/diag_fft_size.py`
+- `work/sovits_limit_test/diag_mods.py`
+- `work/sovits_limit_test/_dump_cb.py`
+- `work/sovits_limit_test/_dump_prev.py`
+
+**备份位置**
+
+- `BAK-20261230-STFT`：`GPT-SoVITS/api.py.bak-20261230-stft`（repo）— get_spepc STFT 改 CPU 之前的 api.py 原样；备注：回滚直接覆盖回 api.py；GPT-SoVITS/ 已在 .gitignore 中忽略。
+- `BAK-20261230-SV`：`GPT-SoVITS/GPT_SoVITS/sv.py.bak-20261230-stft`（repo）— fbank 改 CPU 之前的 sv.py 原样；备注：回滚直接覆盖回 sv.py。
+
+**验证记录**
+
+- 2026-12-30 [verified] 方法：8503 /api/service/tts/start 启动后跑 37 字合成两次（GPTSoVITSAdapter.synth 全程）；结果：冷 10.14s → 1.14s wav；热 0.9s → 0.74s wav；32kHz 单声道；/health 200；进程存活
+- 2026-12-30 [verified] 方法：/api/services 查询 tts 托管状态；结果：state=ready, port=9968, owned=True, pid=9528
+- 2026-12-30 [verified] 方法：重启分界复核：历史 CodeBuddy jsonl + 系统事件 1074/12 + 当前隔离 CUDA FFT 与 CUDA 非 FFT 对照 + Git Bash/干净 env/CUDA cache 开关对照 + DLL 模块枚举 + 注册表/驱动/补丁时间；结果：21:13:31（重启前）成功返回 WAV 且服务存活；21:17:14 重启；重启后 rfft 64/1024/4096、fft 4096、stft 8192/481408 全 -1073741819，matmul OK；cufft64_10 来自 torch\lib；驱动/补丁/HAGS/环境变量未变；黑盒变量全部排除
+- 2026-12-30 [verified] 方法：WAV 时长与能量核验（wave + numpy）；结果：克隆合成测试 0.74s RMS0.0012；smoke_37 1.14s RMS0.0382；smoke_37_warm 0.74s RMS0.0006；CLI _smoke/output.wav 12.10s RMS0.0374 正常
+
+**未解决项**
+
+- 重启后 CUDA FFT 必崩、重启前同环境成功的具体触发状态未明
+  - 影响：当前无法把它归为驱动/显卡永久不兼容，也无法确定重启或重装驱动能否恢复 CUDA FFT；CPU FFT 补丁已在规避
+  - 下一步：找机会安排一次系统重启后只跑 diag_fft_now.py stft 对照（不动其他应用）；若恢复说明是驱动/内核会话状态，若仍崩则继续比对新启动的 GPU 图形进程（GamePP/Chrome 等）或改用 CPU 计算路径
+- API 路径 ref_free 合成极短（0.74~1.14 s）且几乎静音
+  - 影响：CodeBuddy 与补丁后的“冒烟成功”都只是返回了极短/静音 WAV，不能作为完整朗读或字符上限测试的基础
+  - 下一步：对比 api.py get_tts_wav 与 GPT_SoVITS/inference_webui.py get_tts_wav 在空 prompt_text 时的 phones1/bert1/prompt 处理，以 CLI 正常 12.10 s 为基线定位后再做字符上限实测
+- 字符上限实测已按要求暂停
+  - 影响：942 字原文不同长度合成、漏字/重复/截断评估尚未执行
+  - 下一步：先修短音频问题，再按 work/sovits_limit_test/source_942_raw.txt 与 source_924_flat.txt 继续
+
+**相关链接**
+
+- [GPT-SoVITS 常驻 API](GPT-SoVITS/api.py)
+- [SV 说话人嵌入](GPT-SoVITS/GPT_SoVITS/sv.py)
+- [TTS 适配器](app/tts.py)
+- [本次测试目录](work/sovits_limit_test)
+
+---
+
+<a id="tts-003"></a>
+### TTS-003 · GPT-SoVITS 接口路径空参考文本合成残片：api.py get_tts_wav 未走 ref_free（prompt 未置 None），修复后 37 字 7.30s / 61 字 14.02s
+
+- 状态：**verified** ｜ 类型：`experience` ｜ 范围：TTS、GPT-SoVITS、ref_free、api.py、短音频、静音、音色克隆
+- 首次记录：2026-12-30 ｜ 最后验证：2026-12-30
+- 标签：TTS、GPT-SoVITS、ref_free、api.py、短音频、静音、音色克隆、infer_panel
+- 摘要：现象：GPTSoVITSAdapter.synth（接口路径 prompt_text=""）返回 HTTP 200 与合法 WAV，但只有 0.74~1.14 s 且几乎静音（47404 B 的历史“成功”产物也是同一款残片）。根因：旧版 api.py 的 get_tts_wav 没有 ref_free 分支，空 prompt_text 时仍把参考音频语义 prompt_semantic 作为 prompts 传给 t2s_model.model.infer_panel；infer_panel_naive 见 prompts 非 None 即 ref_free=False，把参考语义当已生成音频前缀，而 phones1/bert1 为空、文本侧没有对应参考 phones，条件错位后模型很快 EOS。对照 TTS_infer_pack/TTS.py：no_prompt_text 时 prompt=None（ref_free=True），仅用文本 phones/bert 生成再以 refer/sv_emb 解码，CLI 同模型同文本输出 12.10 s 正常语音。修复：api.py get_tts_wav 增 no_prompt_text = not prompt_text，prompt = None if no_prompt_text else prompt_semantic.unsqueeze(0).to(device)；CPU FFT 补丁保留为规避。经 8503 stop/start 重启后复测：37 字冷 7.30 s/RMS 0.0365/峰值 0.2225，热 7.14 s/RMS 0.0392/峰值 0.3010；61 字 14.02 s/RMS 0.0373/峰值 0.2437，逐秒有声；服务 state=ready。
+
+**已验证事实**
+
+- 修前实测（CPU 补丁后的 api.py，经 8503 托管服务）：GPTSoVITSAdapter.synth 37 字返回 47404 B、0.74 s、RMS 0.0007、峰值 0.0049；与 CodeBuddy 21:13 历史“成功”产物 47404 B（0.74 s、RMS 0.0012）同长度同量级，均属近静音残片。
+- 根因代码路径：api.py get_tts_wav 始终写 prompt = prompt_semantic.unsqueeze(0).to(device) 并传入 t2s_model.model.infer_panel；GPT_SoVITS/AR/models/t2s_model.py infer_panel_naive 中 prompts 非 None 即 ref_free=False，y=prompts 作为前缀、prefix_len=prompt 长度；ref_free 仅在 prompts is None 时进入（y 为空序列）。
+- 对照路径：GPT_SoVITS/TTS_infer_pack/TTS.py run() 在 prompt_text 为空时 no_prompt_text=True，infer_panel 传 prompt=None，decode 仍用 refer_audio_spec 与 sv_emb；inference_cli 空 ref.txt 同模型同文本产出 GPT-SoVITS/_smoke/output.wav 12.10 s、RMS 0.0374、峰值 0.2595。
+- 修复：GPT-SoVITS/api.py get_tts_wav 在 prompt_text 规整后加 no_prompt_text = not prompt_text；prompt = None if no_prompt_text else prompt_semantic.unsqueeze(0).to(device)；原样备份 GPT-SoVITS/api.py.bak-20261230-pre-refree。CPU FFT 补丁（get_spepc STFT 与 sv.py fbank 改 CPU）保持不变。
+- 修复后验证（I:\novel_reader_lite\.venv 调用 GPTSoVITSAdapter.synth；服务经 8503 /api/service/tts/stop → /start 重启）：37 字冷 7.30 s/467244 B/RMS 0.0365/峰值 0.2225；37 字热 7.14 s/457004 B/RMS 0.0392/峰值 0.3010；61 字 14.02 s/897324 B/RMS 0.0373/峰值 0.2437；逐秒 RMS 除末尾 0.3 s zero_wav 填充外均有声；/health 200，/api/services tts state=ready, port=9968, pid=14852, owned=true。
+- 验收脚本与证据：work/tmp/_verify_clone.py（输出字节/采样率/时长/耗时/RMS/峰值/逐秒 RMS）；样本 work/tmp/{before_fix_37.wav, after_fix_37.wav, after_fix_37_warm.wav, after_fix_56.wav}；协作记录 docs/小说朗读项目协作交流.md。
+- CUDA FFT 补充观察（2026-12-30 22:48–22:52，系统重启后，CodeBuddy Bash 进程上下文）：diag_stft2.py 的 CUDA torch.stft exit 0；probe_op.py 的 stft_complex/rfft/fbank_cuda/fbank_cpu/resample_gpu/conv_gpu 全部 exit 0；tts 服务停止（显存 636 MiB）与运行两种状态、以及 env -i 最小环境（耗时 24 s）都通过；与豆包 PowerShell 侧“重启后必崩”不一致，触发状态仍未明，CPU 补丁继续作为规避。
+
+**踩坑与避免**
+
+- 现象：接口合成返回 HTTP 200 且有合法 WAV，但只有 0.74~1.14 s、RMS < 0.04（近静音或仅首秒有声）
+  - 原因：空 prompt_text 时 api.py get_tts_wav 未将 infer_panel 的 prompts 置 None，仍传参考音频 prompt_semantic，导致 infer_panel_naive 走 ref_free=False 前缀模式，与空 prompt phones/bert 错位
+  - 避免：无参考文本必须走 prompt=None（ref_free=True）；验收必须核验时长 + RMS + 峰值 + 逐秒 RMS，不能只看 HTTP 200 与字节数
+
+**不要重复做（do_not_redo）**
+
+- 不要用 HTTP 200 / 文件存在 / 字节数判断克隆合成成功；47404 B 的“成功”产物是 0.74 s 近静音残片。
+- 空参考文本（prompt_text 为空）时不要把参考音频 prompt_semantic 传入 infer_panel；必须传 None 走 ref_free。
+- 不要把本次修复与 TTS-002 的 CUDA FFT 问题混为一谈：本次短音频在 CUDA 崩溃前（21:13 历史产物）就已存在，根因在 api.py 的 ref_free 分支，与 FFT/权重无关。
+
+**尝试与方案/实际改动**
+
+- 2026-12-30 [kept] 意图：定位接口路径合成 0.74~1.14 s 残片根因；实际：复现修前 37 字合成（47404 B、0.74 s、RMS 0.0007）；对照 TTS_infer_pack/TTS.py 的 no_prompt_text 分支与 t2s_model.infer_panel_naive 的 prompts 判定；结果：确认 prompts 非 None → ref_free=False，参考语义前缀与空参考 phones 错位
+- 2026-12-30 [kept] 意图：修复 api.py 空参考文本路径并经 8503 重启验证；实际：加 no_prompt_text 与 prompt=None；8503 stop/start；37 字冷/热与 61 字各合成一次；结果：7.30 s / 7.14 s / 14.02 s，RMS 0.0365~0.0392，峰值 0.2225~0.3010，与 CLI 对照同量级，服务 ready
+
+**涉及文件（仓库相对路径）**
+
+- `GPT-SoVITS/api.py`
+- `GPT-SoVITS/api.py.bak-20261230-pre-refree`
+- `work/tmp/_verify_clone.py`
+- `work/tmp/before_fix_37.wav`
+- `work/tmp/after_fix_37.wav`
+- `work/tmp/after_fix_37_warm.wav`
+- `work/tmp/after_fix_56.wav`
+- `docs/ledger/ledger.json`
+- `docs/ledger/LEDGER.md`
+- `docs/小说朗读项目协作交流.md`
+
+**备份位置**
+
+- `BAK-20261230-REFREE`：`GPT-SoVITS/api.py.bak-20261230-pre-refree`（repo）— ref_free prompt=None 修复前的 api.py（含四处 ref_free 兼容修复与 CPU FFT 补丁）；备注：回滚直接覆盖回 api.py；GPT-SoVITS/ 已在 .gitignore 中忽略。
+
+**验证记录**
+
+- 2026-12-30 [verified] 方法：修复前复现 work/tmp/_verify_clone.py 37 字 → before_fix_37.wav（经 8503 托管服务，GPTSoVITSAdapter.synth）；结果：47404 B、32000 Hz 单声道、0.74 s、RMS 0.0007、峰值 0.0049（近静音残片）
+- 2026-12-30 [verified] 方法：改 api.py prompt=None 后 8503 /api/service/tts/stop → /start，再跑 _verify_clone.py：37 字冷/热、61 字各一次；结果：37 字节 467244/7.30 s/RMS 0.0365/峰值 0.2225；热 457004/7.14 s/RMS 0.0392/峰值 0.3010；61 字 897324/14.02 s/RMS 0.0373/峰值 0.2437；逐秒有声；/health 200；/api/services state=ready, port=9968, pid=14852, owned=true
+
+**未解决项**
+
+- 字符上限实测（942 字原文分级合成、漏字/重复/截断评估）未执行
+  - 影响：长文本在修复后的接口路径上的上限与稳定性尚未验证
+  - 下一步：按 work/sovits_limit_test/source_942_raw.txt 与 source_924_flat.txt 继续分级合成并统计漏字/重复/截断
+- CUDA FFT 崩溃触发状态仍未定位（TTS-002）
+  - 影响：本机 CodeBuddy Bash 上下文重启后 CUDA stft/rfft/fbank 已通过，豆包 PowerShell 上下文仍“必崩”，具体差异未明
+  - 下一步：保持 CPU FFT 补丁为规避；如需根治需对照两种进程上下文差异，不改写为已知根因
+
+**相关链接**
+
+- [TTS-002 CUDA FFT 与 CPU 补丁规避](docs/ledger/LEDGER.md#tts-002)
+- [协作交流（CodeBuddy 回复与验证）](docs/小说朗读项目协作交流.md)
+- [GPT-SoVITS 常驻 API](GPT-SoVITS/api.py)
+
+---
+
+<a id="tts-004"></a>
+### TTS-004 · GPT-SoVITS CUDA FFT 根因定位：豆包 AIEP SBox 注入 aiep_sbox.dll 使 cuFFT 的 nvcuda 驱动函数指针表未初始化，首次 FFT 调用空指针 RIP=0 触发 0xC0000005
+
+- 状态：**verified** ｜ 类型：`experience` ｜ 范围：TTS、GPT-SoVITS、CUDA、cuFFT、aiep_sbox、Doubao 沙箱、原生崩溃、根因
+- 首次记录：2026-12-30 ｜ 最后验证：2026-12-30
+- 标签：TTS、GPT-SoVITS、CUDA、cuFFT、aiep_sbox、sandbox、rootcause、2026-12-30
+- 摘要：现象：豆包上下文中 GPT-SoVITS 首请求/任意 CUDA cuFFT 调用（torch.stft / torch.fft.rfft / torch.fft.fft / torchaudio.compliance.kaldi.fbank CUDA 分支，最小 rfft(64) 也崩）触发 0xC0000005（退出码 -1073741819），CUDA 非 FFT 算子（matmul / conv / Resample）正常。根因（2026-12-30 23:09 实测）：豆包 AgentInfra 沙箱运行时（Doubao.exe --type=utility --utility-sub-type=agent_infra.mojom.AgentInfraProcess → sandbox_runtime 的 pwsh/powershell）向其所有子进程注入 D:\Doubao\app\sbox\x64\aiep_sbox.dll 与 aiep_ipc.dll（模块差集仅这 2 个 + dbghelp.dll）；aiep_sbox 是 Detours hook 核心（导出 DetourFinishHelperProcess，hook NTDLL/KERNELBASE/ADVAPI32/WS2_32/DNSAPI 的文件/进程/网络等 API）。注入后，cuFFT 内部的 nvcuda 驱动函数指针表（cufft64_10.dll + 0xECBE9C0 起，槽位对应 cuCtxGetCurrent / cuCtxSetCurrent / cuDevicePrimaryCtxRetain / cuEventCreate / cuFuncSetAttribute 等）在首次 FFT 调用期间没有被填充，保持全 0；cuFFT 在 cufft64_10.dll+0x282110（call qword ptr [rip+0xEA3C8AA]，槽位 0xECBE9C0）直接调用空指针 → RIP=0 执行访问冲突。对照：同一 .venv、同一脚本、同一工作目录，用 WMI Win32_Process.Create 创建脱离豆包进程树的进程（无 aiep_sbox/aiep_ipc，模块 116 个 vs 豆包 124 个）则 stft_complex/rfft/fbank_cuda 全部 exit 0；干净进程 rfft 前槽位=0、rfft 后= nvcuda.dll+0x37E778(cuCtxGetCurrent)，豆包进程 matmul 后槽位=0 且首次 rfft 未填即崩。与 GPU、驱动 581.42、重启时间、Shell、环境变量、CUDA 缓存、DLL 混用均无关；重启前后 CodeBuddy 上下文都通过，重启后豆包上下文始终崩，分界是进程是否属于豆包沙箱。CPU FFT 补丁只是规避；根因在豆包沙箱注入，正解是在不带 aiep_sbox 注入的进程（或让豆包放开沙箱）里跑 CUDA FFT。
+
+**已验证事实**
+
+- 豆包上下文（doubao PowerShell tool / pwsh.exe 位于 sandbox_runtime\bases\...\pwsh\pwsh.exe，父 Doubao.exe AgentInfraProcess）运行 CodeBuddy 同款 probe_op.py：stft_complex/rfft/fbank_cuda 均 exit -1073741819；fbank_cpu/resample_gpu/linear_gpu/conv_gpu 均 exit 0（CUDA 非 FFT 正常）。
+- WMI 脱离豆包进程树（Invoke-CimMethod Win32_Process Create → cmd /c run_wmi_probe.cmd，同一 .venv python、同一 work/sovits_limit_test 目录、同样脚本）执行同三项：stft_complex OK (1,1025,750)、rfft OK (240001,)、fbank_cuda OK (198,80)，全部 exit 0。
+- 模块差集（2026-12-30 23:05）：豆包 python 进程 124 模块 vs 干净进程 116 模块，豆包独有仅 D:\Doubao\app\sbox\x64\aiep_sbox.dll、D:\Doubao\app\sbox\x64\aiep_ipc.dll、C:\Windows\System32\dbghelp.dll；干净独有 0 个。aiep_sbox.dll 2.4.3.0（1,082,256 B，导出 DetourFinishHelperProcess，字符串含 SBoxCore::IAdvapi32ApiListener/IKernelBaseApiListener/INtdllApiListener/IWs2_32ApiListener 与 NtCreateFile/NtCreateUserProcess/CreateProcessW/GetProcAddress/LoadLibraryExW 等 Detours hook）；aiep_ipc.dll 2.4.3.0（导出 CreateIPCInterface 等 ALPC IPC）。
+- VEH 抓取豆包上下文 rfft(64) 崩溃：ExceptionCode=0xC0000005，ExceptionAddress=0x0，RIP=0x0，ExceptionInformation[0]=8（DEP 执行违规），Info1=0x0，栈顶返回地址 cufft64_10.dll+0x282116；该地址前一条指令是 cufft64_10.dll+0x282110 的 call qword ptr [rip+0xEA3C8AA] → 目标槽位 RVA 0xECBE9C0，内存值为 0。
+- 槽位对照：干净进程在 matmul 后读槽位=0x0（未初始化），rfft(64) 后=0x7FFD33F0E778 = nvcuda.dll+0x37E778（nvcuda 导出表确认 0x37E778 = cuCtxGetCurrent；相邻槽位 0x37E772=cuCtxSetCurrent、0x37E6E8=cuDevicePrimaryCtxRetain、0x37EDF0=cuEventCreate、0x37EA0C=cuFuncSetAttribute、0x37F1CE=cuOccupancyMaxActiveBlocksPerMultiprocessor）；豆包进程 matmul 后同槽位及相邻 8 槽全为 0x0，首次 rfft 前/中无法填入即崩。
+- 手动在干净 WMI 进程逐个 LoadLibrary 注入 DLL（load_dll_probe.py）：none/ipc/proxy 加载后 stft_complex 均 OK（exit 0）；aiep_sbox 单加载即被其自身自检以退出码 0x20000002 终止（无法在沙箱外独立生效）。
+- 两边 API 级检查一致，排除 pythons 侧解析差异：GetProcAddress(nvcuda.dll, cuCtxGetCurrent/cuCtxSetCurrent/cuDevicePrimaryCtxRetain/cuGetProcAddress/cuMemAlloc_v2) 均返回 nvcuda 导出地址；cudaGetDriverEntryPoint 与 nvcuda.cuGetProcAddress 在两边返回相同指针（rc=0）；两边 NVIDIA 驱动模块加载完全一致（nvapi64/nvcuda64/nvdxgdmal64/nvcuda.dll 等 20 个）。
+- 纠错（推翻 22:45 与 TTS-002 的“重启后驱动状态”判断）：重启前后 CodeBuddy 上下文都通过（21:13:31 合成成功；22:48–22:52 重启后 diag/probe 全 exit 0），重启后豆包上下文一直崩（21:27 起）；分界不是 21:17:14 的重启，而是进程是否由豆包 AgentInfra 沙箱启动并注入 aiep_sbox。驱动 581.42、GTX 1080、torch 2.5.1+cu118 本身正常。
+- 与 shell/env/缓存无关已被前面证据覆盖：PowerShell 与 F:\Git\bin\bash.exe 均崩；清空 Doubao 注入 env（PYTHONPATH 等）与只用系统 PATH 仍崩；CUDA_CACHE_DISABLE=1 / CUDA_MODULE_LOADING=EAGER / CUDA_LAUNCH_BLOCKING=1 / CUDA_CACHE_MAXSIZE=0 均无效；cufft64_10/cudart64_110/cublas64_11 均加载自 torch\lib。
+- 影响面：任何调用 cuFFT（torch.stft、torch.fft.*、torchaudio kaldi fbank CUDA）的进程只要在豆包沙箱子进程树内必崩；语音推理里 GPT-SoVITS 的 get_spepc→spectrogram_torch→torch.stft 与 sv.compute_embedding3→Kaldi.fbank 两处首发即可触发。CPU 补丁（把两处 FFT 移到 CPU）是规避，不是根因修复。
+- 验证边界：本次未在豆包沙箱内找到能使其停止注入 aiep_sbox 的开关（豆包内部运行时，不宜改动）；根因结论建立在进程树对照 + 注入 DLL 差集 + VEH 崩溃点 + cuFFT 指针表槽位对照上；具体 aiep_sbox 的哪个 hook 导致 cuFFT 表未填未再细分（不影响“注入导致”的因果与复现）。
+
+**踩坑与避免**
+
+- 现象：在豆包 agent 的 PowerShell/Bash 里跑 CUDA FFT（torch.stft/rfft/fbank_cuda）进程报 0xC0000005（-1073741819），其他 CUDA 算子正常
+  - 原因：进程在豆包 AgentInfra 沙箱子进程树内，被注入 aiep_sbox.dll（Detours hook）；cuFFT 的 nvcuda 驱动函数指针表（cufft+0xECBE9C0 起）首次初始化时保持全 0，cufft64_10.dll+0x282110 的 call [槽位] 触发 RIP=0 执行访问违规
+  - 避免：需要 CUDA FFT 的验证/运行要放到不注入 aiep_sbox 的进程里（例如 WMI Win32_Process.Create 或系统计划任务启动，或干脆让 CodeBuddy/其他不经豆包沙箱的宿主执行）；豆包沙箱内的 CPU FFT 补丁只算规避。
+- 现象：把豆包环境里的 CUDA FFT 崩溃误归为驱动/显卡/系统重启
+  - 原因：豆包重启后 21:27 开始测试，而 CodeBuddy 重启前 21:13 与重启后 22:48 都能通过；时间点与进程上下文混淆
+  - 避免：同机对照必须保持同一时刻分别走两种进程上下文（豆包子进程 vs WMI/计划任务干净进程），并比对注入模块差集与崩溃栈。
+- 现象：在豆包 shell 里调用 F:\Git\bin\bash.exe 仍崩，或清空 env 仍崩，就以为不是上下文问题
+  - 原因：Git Bash 或清空 env 的进程仍挂在豆包子进程树下，仍被注入 aiep_sbox；env/PATH/shell 不是触发条件
+  - 避免：要脱离上下文必须让父进程不是豆包进程（WMI Win32_Process.Create、计划任务服务、explorer 等），并验证模块列表里没有 aiep_sbox.dll/aiep_ipc.dll。
+
+**不要重复做（do_not_redo）**
+
+- 不要再把 CUDA FFT 崩溃归因为驱动 581.42 / torch 2.5.1+cu118 / GTX 1080 不兼容或系统重启——同机同驱动重启前后 CodeBuddy 均通过，WMI 干净进程同样通过。
+- 不要在豆包子进程树里（包括豆包打开的 Git Bash）挑战 CUDA cuFFT 复现；要复现或验证请用脱离豆包进程树的 WMI/计划任务进程，并核对模块差集。
+- 不要把 A1EP/aiep_sbox 注入条件下“表未填/空指针 RIP=0”误判为 cuFFT 自身缺陷或 CUDA 版本错配；cufft64_10.dll、nvcuda.dll 在干净进程完全正常。
+- 不要把 CPU FFT 补丁当成根因修复（它是豆包沙箱内的规避）；根因修复方向是避免在注入 aiep_sbox 的进程中执行 cuFFT。
+
+**尝试与方案/实际改动**
+
+- 2026-12-30 [kept] 意图：在豆包上下文用 CUDA 路径复测 CodeBuddy 同款探针；实际：probe_op.py stft_complex/rfft/fbank_cuda 全 -1073741819；fbank_cpu/resample_gpu/linear_gpu/conv_gpu exit 0；结果：仅 cuFFT 类算子必崩
+- 2026-12-30 [kept] 意图：脱离豆包进程树对照；实际：WMI Win32_Process.Create 运行 run_wmi_probe.cmd（同一 .venv/脚本/cwd）：stft_complex/rfft/fbank_cuda 全 exit 0；结果：立刻定位到进程上下文差异
+- 2026-12-30 [kept] 意图：定位上下文差异载体；实际：模块差集 = aiep_sbox.dll/aiep_ipc.dll/dbghelp.dll；逐个 LoadLibrary 注入：ipc/proxy 不影响，aiep_sbox 独立加载自检退出 0x20000002；结果：锁定豆包 AIEP SBox 注入 DLL
+- 2026-12-30 [kept] 意图：定位崩溃点；实际：VEH 捕获 rfft(64)：0xC0000005 addr=0/rip=0 info0=exec(8)，栈顶 cufft64_10.dll+0x282116，回溯到 +0x282110 call [0xECBE9C0]；结果：确认空函数指针调用
+- 2026-12-30 [kept] 意图：验证槽位含义与差异；实际：干净进程 rfft 后 0xECBE9C0=nvcuda.dll+0x37E778(cuCtxGetCurrent)，豆包进程该槽与相邻 8 槽全 0；nvcuda 导出表确认相邻槽为 cuCtxSetCurrent/cuDevicePrimaryCtxRetain/cuEventCreate 等；结果：确认 cuFFT 驱动函数表在沙箱进程内未初始化
+
+**涉及文件（仓库相对路径）**
+
+- `work/sovits_limit_test/diag_allmods.py`
+- `work/sovits_limit_test/load_dll_probe.py`
+- `work/sovits_limit_test/run_wmi_dllprobe.cmd`
+- `work/sovits_limit_test/run_wmi_probe.cmd`
+- `work/sovits_limit_test/veh_probe.py`
+- `work/sovits_limit_test/pe_analyze.py`
+- `work/sovits_limit_test/pe_imports.py`
+- `work/sovits_limit_test/pe_find_iat.py`
+- `work/sovits_limit_test/nvcuda_exports.py`
+- `work/sovits_limit_test/mods_nv.py`
+- `work/sovits_limit_test/run_wmi_mods_nv.cmd`
+- `work/sovits_limit_test/wmi_norm_slot.py`
+- `work/sovits_limit_test/run_wmi_norm_slot.cmd`
+- `work/sovits_limit_test/wmi_slot_before.py`
+- `work/sovits_limit_test/run_wmi_slot_before.cmd`
+- `work/sovits_limit_test/doubao_slot_check.py`
+- `work/sovits_limit_test/test_driver_entry.py`
+- `work/sovits_limit_test/run_wmi_driver_entry.cmd`
+- `work/sovits_limit_test/hook_scan.py`
+- `work/sovits_limit_test/list_mods.py`
+- `work/sovits_limit_test/doubao_mods_paths.txt`
+- `work/sovits_limit_test/wmi_mods_paths.txt`
+- `docs/ledger/ledger.json`
+- `docs/ledger/LEDGER.md`
+- `docs/小说朗读项目协作交流.md`
+
+**备份位置**
+
+- `BAK-20261230-TTS004`：`.cache/bak/ledger_20261230_tts004/`（local-cache）— 写入 TTS-004 前的 ledger.json / LEDGER.md / 小说朗读项目协作交流.md；备注：回滚覆盖回对应 docs 路径即可
+
+**验证记录**
+
+- 2026-12-30 [verified] 方法：豆包上下文 probe_op.py 7 项 + WMI 干净进程同脚本对照 + VEH 崩溃栈 + cuFFT 槽位读取 + 模块差集 + DLL 单独加载 + 两边 GetProcAddress/cudaGetDriverEntryPoint 对照；结果：豆包：stft_complex/rfft/fbank_cuda 崩(-1073741819)/其余 CUDA 算子 OK；WMI：三项全 exit 0；VEH：0xC0000005 rip=0 exec；槽位：干净 rfft 后 nvcuda+0x37E778，豆包全 0；模块差 aiep_sbox/aiep_ipc/dbghelp；GetProcAddress 与 driver entry API 两边一致
+
+**未解决项**
+
+- aiep_sbox 内部具体哪条 Detours hook 导致 cuFFT 的 nvcuda 函数表未填充
+  - 影响：不影响根因归属与复现；影响若要在豆包沙箱内豁免的可能做法
+  - 下一步：如必须让豆包内直接跑 CUDA FFT：与豆包方确认沙箱是否可对特定 exe/进程树关闭 aiep_sbox 注入，或把合成/验证托管到不经豆包沙箱的进程（WMI/计划任务/本地服务）
+- 当前 api.py/sv.py 仍带 CPU FFT 补丁
+  - 影响：非根因修复，仅规避；GPU 计算在豆包沙箱里仍不可用
+  - 下一步：先用 WMI/计划任务进程验证 CUDA 版 api.py（原始 STFT/fbank）能正常合成，再决定合成服务的正式启动方式
+
+**相关链接**
+
+- [TTS-002 CUDA FFT 规避记录](docs/ledger/LEDGER.md#tts-002)
+- [协作交流](docs/小说朗读项目协作交流.md)
+- [诊断脚本目录](work/sovits_limit_test)
+
+---
+
+<a id="tts-005"></a>
+### TTS-005 · GPT 模式显存治理：字数—显存实测表、cudaMallocAsync、动态预检、请求后释放与空闲停服回收
+
+- 状态：**verified** ｜ 类型：`experience` ｜ 范围：TTS、GPT-SoVITS、GPT模式、显存治理、cudaMallocAsync、cudaMallocAsync、动态预检、空闲回收
+- 首次记录：2026-12-30 ｜ 最后验证：2026-12-30
+- 标签：TTS、GPT-SoVITS、显存、cudaMallocAsync、动态预检、空闲回收、网页实测
+- 摘要：目标：不靠 CPU 规避，治住 GPT 模式按条数/字数逼近 8GB 的问题。实测（GTX 1080 8G，torch 2.5.1+cu118，backend=cudaMallocAsync）建立字数—显存表：150字峰值整卡7248MiB（alloc 4473/resv 5376）、164字最坏7787MiB（4660/5920，余405MiB）、200字8013MiB（5017/6432，余仅179MiB，判定不安全）。据此生产 GPT 切段保持 100~150 字、适配器硬上限 SOVITS_MAX_CHARS=170；api.py import torch 前默认 backend:cudaMallocAsync，新增 _vram_plan 挡位表与 _vram_preflight 动态预检（>170字 HTTP 413；按当前占用与 reserved峰值+1950MB 取最大，留150MB余量，不足先 /debug/trim 再判，仍不足 507），每请求 reset_peak_memory_stats 并记录 [mem-plan]/[mem]。请求结束后 empty_cache 使 inactive_split=0、reserved≈allocated+0~400MB；但热态整卡约4.8GB 的主体是活张量约2.7GB + 非PyTorch工作区/上下文约1.1GB + 其他进程0.7GB，trim 无法回收非PyTorch工作区，停 TTS 进程后整卡从4934回落到503MiB，冷启动8s回3137~3248MiB。因此 app/server.py 看门狗增加 TTS_IDLE_STOP_SEC=300 空闲停服回收（任务/试听/合成/音频播放/手动启动刷新活跃，种子试听锁定期间不停止），短阈值12s实测：ready时3137MiB→空闲12s后stopped、528MiB。内置浏览器操作网页 GPT 模式重新合成第6章：9/9条成功、音频198.44s、用时98s、逐请求 [mem-plan] 全过、整卡峰值6412MiB、结束4791MiB、无413/507/OOM；原文去换行后逐字一致、emotion全空、fallback_blocks=0。
+
+**已验证事实**
+
+- 字数—显存实测（run_tier_test.py 直连 9968，backend=cudaMallocAsync）：150字 max_alloc=4473.1/max_res=5376/nvidia峰值7248MiB、音频35.10s/RMS0.0379/无截断；164字最坏 max_alloc=4659.9/max_res=5920/nvidia峰值7787MiB、音频38.42s/RMS0.0380/尾静音300ms无截断；164字冷启动复测峰值7032MiB（34.22s）、热态复测峰值6285MiB（29.06s），说明峰值随采样音频时长波动，表按最坏值取；200字 max_alloc=5016.7/max_res=6432/nvidia峰值8013MiB（余179MiB）判定不安全。
+- 原生分配器对照（164字）：max_reserved=5854、max_allocated=4667、inactive_split=494MB、reserved-max_allocated≈1187MB；cudaMallocAsync 下 inactive_split=0、请求后 reserved≈allocated+0~199MB（trim后 reserved 3168/allocated 2914），消除大块空池/碎片。
+- 动态预检落地：GPT-SoVITS/api.py 顶层 import torch 前设置 PYTORCH_CUDA_ALLOC_CONF 默认 backend:cudaMallocAsync（SOVITS_ALLOC_CONF 可覆盖）；_vram_plan 挡位表 100/150/170/200 字；_vram_preflight：>170字直接 HTTP 413（200字实测 0.01s 拒绝、峰值仅3128MiB、未进入推理），按 max(当前整卡占用-可回收+新增reserved, reserved峰值+1950) 预估，留150MB安全余量，不足先 trim 再判否则 507；每请求 reset_peak_memory_stats；新增 /debug/plan?chars=、/debug/trim、/debug/alloc、/debug/mem。
+- 请求后残留拆分（热态）：整卡约4788~4934MiB = PyTorch 活张量约2674~2914MB（模型常驻2484 + 首请求后SV等常驻约200~430）+ 非PyTorch工作区/驱动缓存约1.1GB + 其他进程约0.7~0.8GB；/debug/trim 只释放分配器空池，热态 trim 前后 reserved 3168→3168（allocated 2914不变），说明残留主体不是 PyTorch 缓存碎片。
+- 冷启动基线：停 TTS 后整卡 503~537MiB；冷启动就绪约8s，整卡3137~3248MiB（torch allocated 2483.5 / reserved 2496 / driver_used 3514.9）；热态停 TTS 从4934MiB回落到503MiB，释放约4.2GB。
+- 空闲回收实测：临时 TTS_IDLE_STOP_SEC=12 启动8503并拉起 TTS，ready 时整卡3137MiB；无 TTS 活动 12s 后 /api/services tts state=stopped、整卡528MiB，日志 `空闲显存回收 | tts | 空闲12秒>=阈值12秒 | 停止=True 已停止`；随后恢复默认 300s 与正常 8503（pid 15324，注入模块 []）。
+- 网页 GPT 模式实测（内置浏览器点击 8503 第6章“重新合成”）：job kind=tts/book=00卷_65f01224/chapter=6 done；9/9条重新合成、音频198.44s、用时98s、日志无报错；script_gpt/ch0006.json 9条长度113/113/96/101/95/94/106/118/104，去换行后与 chapters.json 第6章逐字一致、emotion全空、fallback_blocks=0；输出 work/00卷_65f01224/synth/ch0006.wav（9,525,164B、24kHz单声道、198.44s）。
+- 网页运行显存：9条请求 [mem-plan] 全部 ok=true（预测峰值6750~7326MiB，余量866~1442MB）；9条实际 max_reserved 3648~4704MB、max_allocated 3159~3780MB、cufft_plans=0；web_gpt_ch6_vram.csv 0.5s采样整卡峰值6412MiB（00:07:08 第6条），结束后4791MiB，无413/507/OOM；对照治理前同章整卡7969MiB/TTS占7326MB。
+- 配置落地：app/config.py SOVITS_MAX_CHARS 默认300→170（适配器超170按标点切块、保留原文；GPT_SEG_MIN=100/GPT_SEG_MAX=150 未变），新增 TTS_IDLE_STOP_SEC=300；app/server.py 看门狗 _maybe_idle_stop_tts 按合成/试听/音频播放/任务运行/手动启动刷新活跃计时，空闲达阈值停 TTS 进程，种子试听锁定期间跳过。
+
+**踩坑与避免**
+
+- 现象：把请求后 4.9GB 残留都当成 PyTorch 缓存，以为 empty_cache 就能压到 2.5GB
+  - 原因：热态 4.9GB 中约 2.7GB 是活张量、约 1.1GB 是非 PyTorch 工作区/驱动缓存、约 0.7GB 是其他进程；非 PyTorch 部分只有进程退出才释放
+  - 避免：请求后先 trim 回收分配器空池；残留热态显存用空闲/主动停 TTS 进程释放，不能只调 empty_cache
+- 现象：按 164 字单次 7631/7787MiB 的安全余量推算 200 字也能跑
+  - 原因：200 字峰值 8013MiB 仅余 179MiB，且峰值随 TTS 采样音频时长波动
+  - 避免：生产 GPT 切段保持 100~150 字、适配器硬上限 170；200 字以上由 _vram_preflight 直接 413 拒绝，不拿单次不崩当安全
+- 现象：用数值表估算显存只看 reserved 峰值，忽略冷/热启动非 PyTorch 开销差
+  - 原因：冷启动时整卡基线 3137~3248MiB，首请求后驱动/上下文开销会涨到约 1.9GB；只看当前空闲可能低估峰值
+  - 避免：动态预检同时取 max(当前占用+新增reserved, reserved峰值+1950MB)，再留150MB余量；不足先 trim 再判，仍不足返回 507
+
+**不要重复做（do_not_redo）**
+
+- 不要用 CPU 频谱补丁作为显存/合成问题的根因修复；本轮治理保持 CUDA 计算路径并已在生产网页 GPT 模式实测。
+- 不要把 SOVITS_MAX_CHARS 调回 >170 或把 GPT_SEG_MAX 调到 >150 来“提速”；200 字峰值8013MiB余179MiB已判定不安全。
+- 不要再把热态约4.9GB归因于 PyTorch 分配器碎片而反复调 empty_cache；已实测 trim 前后 reserved 不变，需停 TTS 进程回收。
+
+**尝试与方案/实际改动**
+
+- 2026-12-30 [kept] 意图：在 cudaMallocAsync 下实测 150/164/200 字挡位；实际：150 峰值7248MiB、164 最坏7787MiB、200 峰值8013MiB（余179MiB）；三者音频均完整无截断；结果：确定 170 字硬上限与 200 字不安全结论
+- 2026-12-30 [kept] 意图：落地动态预检并用直连请求验证拦截；实际：加固后 200 字 HTTP 413 0.01s 拒绝、峰值3128MiB未进入推理；164字冷/热均通过（峰值7032/6285MiB）；结果：动态预检按预期拦截
+- 2026-12-30 [kept] 意图：停 TTS 与短阈值空闲回收验证；实际：停 TTS 整卡 4934→503MiB；临时 TTS_IDLE_STOP_SEC=12 下 ready 3137MiB 空闲后 stopped/528MiB，日志记录空闲回收；结果：确认热态残留可经停进程回收
+- 2026-12-30 [kept] 意图：内置浏览器网页 GPT 模式重新合成第6章；实际：9/9条成功、198.44s、98s、峰值6412MiB、结束4791MiB、mem-plan全通过、原文逐字一致；结果：生产链路闭环通过
+
+**涉及文件（仓库相对路径）**
+
+- `GPT-SoVITS/api.py`
+- `app/config.py`
+- `app/server.py`
+- `work/sovits_limit_test/run_tier_test.py`
+- `work/sovits_limit_test/tier_results.jsonl`
+- `work/sovits_limit_test/web_gpt_ch6_vram.csv`
+- `docs/小说朗读项目协作交流.md`
+- `docs/ledger/ledger.json`
+- `docs/ledger/LEDGER.md`
+- `README.md`
+
+**备份位置**
+
+- `BAK-20261230-VRAMGOV`：`.cache/bak/web_gpt_20261230/vram_fix/`（local-cache）— api.py.bak-before-governance、config.py.bak-before-idle-governance、server.py.bak-before-idle-governance；备注：回滚覆盖回对应源码路径
+- `BAK-20261230-VRAMDOC`：`.cache/bak/vram_governance_20261230/`（local-cache）— collab.md.bak、README.md.bak、ledger.json.bak、LEDGER.md.bak；备注：回滚覆盖回对应文档/台账路径
+
+**验证记录**
+
+- 2026-12-30 [verified] 方法：直连9968实测150/164/200字 + 200字预检拦截 + 停TTS/12s空闲回收实测 + 内置浏览器8503网页GPT模式第6章9条重合成与0.5s显存采样 + 原文逐字与产物校验；结果：150 7248MiB；164 最坏7787MiB；200 8013MiB(余179)且加固后413拒绝；停TTS 4934→503MiB，空闲12s 3137→528MiB；网页第6章9/9成功、峰值6412MiB、结束4791MiB、原文去换行逐字一致、无OOM
+
+**未解决项**
+
+- QQ/Chrome/dwm 等其他进程约0.7~0.8GB 常驻显存
+  - 影响：占整卡余量但不属于 GPT 服务；关闭本页后不影响服务回收
+  - 下一步：无需为本任务处理；若后续仍接近上限，再按 nvidia-smi 进程表单独治理
+- 200字以上单次合成的真实音频上限（本次实测 44.62s 未触54s截断但显存不安全）
+  - 影响：生产已限制 170 字，故不影响网页 GPT 模式；仅影响未来改挡位
+  - 下一步：如需放宽上限，先在独立冷启动下测 250/300 字并同时记录截断与 OOM，不直接改生产配置
+
+**相关链接**
+
+- [协作交流显存治理章节](docs/小说朗读项目协作交流.md)
+- [README GPT模式显存治理](README.md)
+- [TTS-004 CUDA FFT 根因](docs/ledger/LEDGER.md)
+
+---
+
+<a id="tts-006"></a>
+### TTS-006 · GPT-SoVITS v2ProPlus 的 sample_steps 是空转参数：五档 8/10/12/14/16 同种子输出等同（1 LSB 抖动），请求级 seed 可固定随机性
+
+- 状态：**verified** ｜ 类型：`experiment` ｜ 范围：TTS、GPT-SoVITS、GPT模式、sample_steps、随机种子、v2ProPlus
+- 首次记录：2026-12-31 ｜ 最后验证：2026-12-31
+- 标签：TTS、GPT-SoVITS、sample_steps、v2ProPlus、种子、seed、音色对照、逐档测试
+- 摘要：用户要求把 GPT-SoVITS 采样步数逐档对照 8/10/12/14/16，并先解除非预设值回退 32/8 的限制、验证采样器按传入步数执行、输出彼此不同。实测（v2ProPlus，150字第6章原文，白洁15秒样本，ref_free，top_k=15/top_p=1.0/temperature=1.0/speed=1.0，seed=12345）五档全部 HTTP 200、响应头 X-Sample-Steps 分别为 8/10/12/14/16，但五档是同一段音频：采样点数同为 1,074,560，最大波形差 3.05e-05（正好 1 个 16bit LSB），相关系数 1.000000，声纹余弦互为 1.0000，时长/基频/能量到 4 位小数完全一致；稳态耗时 14.59~15.09s（首条冷启动 19.97s），张量分配峰值恒 4389.2MB。原因：v2ProPlus 走 SynthesizerTrn.decode→self.flow 的 VITS 解码，无 CFM 扩散采样器，sample_steps 只在 v3/v4/v5 的 CFM 分支生效（服务端日志 [sampling] version=v2ProPlus sample_steps=8 sampler=vits_flow(no_steps)）。同种子重复与首条只差 1 LSB；换 seed=54321 则时长 34.18s、基频 236.3Hz、声纹余弦 0.7267，证明请求级 seed 生效。对 v2ProPlus 真正影响音色的杠杆是参考文本（当前空，ref_free）、参考音频与 top_k/top_p/temperature，不是 sample_steps。
+
+**已验证事实**
+
+- 服务端日志实测：每次请求输出 `[sampling] version=v2ProPlus sample_steps=<8/10/12/14/16> sampler=vits_flow(no_steps)` 与 `[seed] torch seed=12345`，响应头 X-Sample-Steps 与传入一致，说明接口层原样收到步数。
+- 五档（seed=12345、文本 sha1 fe60923f8a4a4b066881975451a74063aa3bfa71、150字、参考 .cache/sovits_ref.wav、ref_free、top_k=15/top_p=1.0/temperature=1.0/speed=1.0/if_sr=False/cfg_rate=0.0）HTTP 200，WAV 均 2,149,164 字节、32kHz 单声道、33.58s、RMS 0.0379、峰值 0.3316、声纹余弦对参考 0.7117、基频均值 250.8Hz/中位 247.0Hz。
+- 波形对比：五档两两 same_len=true、最大绝对差 3.05e-05（=1/32768，1 个 16bit LSB）、平均绝对差约 3e-9、相关系数 1.000000；声纹余弦两两 1.0000。文件 SHA256 不同仅因该单比特级抖动，内容等同、人耳不可分辨。
+- 耗时与显存：耗时 19.97s（首条冷）/14.59/14.62/14.73/15.09s；张量分配峰值五档恒 4389.2MB（reserved 峰值 5216~5632MB）；整卡峰值 7211/7435/7435/7515/7628MiB，随连续请求热态残留爬升（before driver_used 3514.9→5098.9→5194.9→5162.9→5226.9MB），与 sample_steps 无关。
+- 同种子重复（8步 seed=12345）与 step08 同样是 1 LSB 级差、声纹余弦 1.0000；换种子（8步 seed=54321）输出 WAV 2,187,564 字节、34.18s、基频均值 236.3Hz、声纹余弦 0.7267，与五档显著不同。
+- 代码根因：v2ProPlus 走 GPT_SoVITS/module/models.py:996 SynthesizerTrn.decode → self.flow(ResidualCouplingBlock)，无 CFM/Euler 采样；api.py get_tts_wav 只在 version in {v3,v4} | V5_VERSIONS 时走 cfm.inference(sample_steps)；apply_cache_dit 对无 cfm 属性的 v2ProPlus 直接返回 None。本地 GPT_SoVITS/pretrained_models 只有 s2Gv2ProPlus.pth、s2Dv2ProPlus.pth、s1v3.ckpt，无 v3/v4 SoVITS 权重。
+- api.py 改动（只增不改默认）：解除 v3/v4 非预设步数回退 32/8，改为只兜底 >=1；get_tts_wav/handle/POST/GET 增加可选 seed 参数（torch.manual_seed + cuda.manual_seed_all）；新增 [sampling]/[seed] 日志与 X-Sample-Steps 响应头。不传 seed 时行为不变；app/config.py 的 SOVITS_SAMPLE_STEPS=8 与 app/tts.py 均未改。
+- 测试期间 9968 进程因网页后端 TTS_IDLE_STOP_SEC=300 空闲回收被停过；经 POST /api/service/tts/start 由网页后端拉起新进程（无控制台窗口），跑测前每次请求前 POST 该接口刷新活跃计时。
+
+**踩坑与避免**
+
+- 现象：改了 sample_steps 8/10/12/14/16 并解除回退，五档文件 SHA256 全不一样，误以为逐步数产生了不同音频
+  - 原因：CUDA 非确定性让输出存在 1 个 16bit LSB 的抖动（最大差 3.05e-05、相关 1.0），SHA 必不同但对内容毫无影响；v2ProPlus 的 decode 根本不读 sample_steps
+  - 避免：判断采样步数是否生效要看波形差/相关与日志 sampler 字段，不能只看文件哈希；v2ProPlus 不要调 sample_steps，要调参考文本/参考音频/top_k/top_p/temperature
+- 现象：直接连 9968 跑多条对照，中途语音服务突然没了
+  - 原因：网页后端看门狗按 TTS_IDLE_STOP_SEC=300 空闲回收 TTS 进程，直连 9968 不刷新活跃计时
+  - 避免：批量测试脚本每条前先 POST http://127.0.0.1:8503/api/service/tts/start（已在运行时会返回已在运行并刷新活跃计时）
+- 现象：以为 GPT-SoVITS 不支持固定随机种子
+  - 原因：原 api.py 没有 seed 入参，请求级 RNG 不受控
+  - 避免：已加请求级可选 seed（torch.manual_seed + cuda.manual_seed_all），同种子输出只差 1 LSB 级抖动、内容可复现
+
+**不要重复做（do_not_redo）**
+
+- 不要在 v2ProPlus 上继续测 sample_steps 8/10/12/14/16 或更大步数：已证实对当前唯一 SoVITS 权重完全不生效，耗时/显存/音色零差异。
+- 不要用文件 SHA256 是否相同判断两段合成音频内容是否不同：CUDA 抖动就有 1 LSB 差。
+- 不要为了测步数去下载/切换 v3/v4 权重前先确认显存与用户授权；本地没有 v3/v4 SoVITS 权重，s1v3.ckpt 只是 GPT 层。
+
+**尝试与方案/实际改动**
+
+- 2026-12-31 [kept] 意图：解除 v3/v4 非预设步数回退限制并加请求级 seed，验证采样器是否按传入步数执行；实际：备份 api.py 后改回退逻辑为 >=1 兜底、加 seed 参数与 [sampling]/[seed] 日志/X-Sample-Steps；经 8503 API 重启 9968，跑 8/10/12/14/16（seed=12345）+ 同种子重复 + 换种子校验；结果：五档响应头与日志收到对应步数，但 sampler=vits_flow(no_steps)，输出等同（1 LSB 差）、耗时 14.6~15.1s、分配峰值恒 4389MB；换种子才真正不同
+
+**涉及文件（仓库相对路径）**
+
+- `GPT-SoVITS/api.py`
+- `work/steps_test/run_steps_test.py`
+- `work/steps_test/analyze_audio.py`
+- `work/steps_test/compare_waveforms.py`
+- `out/采样步数对照/对比结论.md`
+- `docs/ledger/ledger.json`
+- `docs/ledger/LEDGER.md`
+
+**备份位置**
+
+- `BAK-20261231-STEPS`：`.cache/bak/steps_test_20261231/`（local-cache）— api.py.bak-20261231-pre-stepseed、ledger.json.bak-stepstest；备注：回滚覆盖回 GPT-SoVITS/api.py 与 docs/ledger/ledger.json；同步另存于 GPT-SoVITS/api.py.bak-20261231-pre-stepseed
+
+**验证记录**
+
+- 2026-12-31 [verified] 方法：直连 9968 依序请求 sample_steps=8/10/12/14/16（seed=12345）+ 8步同种子重复 + 8步 seed=54321；每请求记录耗时、nvidia-smi 轮询峰值、/debug/mem 与 /debug/alloc；随后用 librosa/soundfile 做波形差对比，用 GPT-SoVITS 的 SV(CPU,float32) 计算对参考样本声纹余弦与 pyin 基频；结果：五档互差最大 3.05e-05（1 LSB）、相关 1.000000、声纹余弦 1.0000、声纹对参考 0.7117、基频均值 250.8Hz、时长 33.58s、分配峰值 4389.2MB；稳态耗时 14.59~15.09s；同种子重复同样 1 LSB；换种子 34.18s/236.3Hz/0.7267；日志 [sampling] version=v2ProPlus ... sampler=vits_flow(no_steps)
+
+**未解决项**
+
+- v2ProPlus 下真正能拉近音色相似度的参数尚未逐项对照
+  - 影响：用户反馈音色与样板有差距，当前 sample_steps 路线无效
+  - 下一步：先补 15 秒样本的准确参考文本（prompt_text，脱离 ref_free）做同文本同种子对照；再视情况对比 top_k/top_p/temperature
+- 若要在本机验证扩散采样步数（8/10/12/14/16）的差异，需要 v3/v4/v5 SoVITS 权重
+  - 影响：本地 pretrained_models 只有 v2ProPlus，无法做真正的步数档位效果测试
+  - 下一步：未经用户同意不下载；若用户同意再评估显存（8G 上限）与该权重可否常驻
+
+**相关链接**
+
+- [五档对比结论](out/采样步数对照/对比结论.md)
+- [对比数据](out/采样步数对照/对比数据.csv)
+- [测试脚本](work/steps_test/run_steps_test.py)
+- [README](README.md)
+- [TTS-005 显存治理](docs/ledger/LEDGER.md)
+
+---
+
+<a id="tts-007"></a>
+### TTS-007 · GPT-SoVITS 独立参数矩阵（0.92/0.98/50 候选组 + 温度/top_p/top_k/语速/种子扫描）：退出 ref_free 后声纹余弦 0.7117→0.7513，首选 T0.92 top_p0.98 top_k50 speed1.0
+
+- 状态：**verified** ｜ 类型：`experiment` ｜ 范围：TTS、GPT-SoVITS、参数矩阵、temperature、top_p、top_k、speed、seed、音色相似度、ref_free
+- 首次记录：2026-12-31 ｜ 最后验证：2026-12-31
+- 标签：TTS、GPT-SoVITS、参数矩阵、temperature、top_p、top_k、speed、seed、ref_free、声纹余弦
+- 摘要：用户确认用白洁参考音频 + 准确参考文本（62字，退出 ref_free）先固定 seed=12345、sample_steps=8 逐档对照 temperature/top_k/top_p/speed，再在最佳组合换种子；GPT-SoVITS 参数必须独立，不与 9B 标注或 Qwen3-TTS 共用。实测 23 组全部 HTTP 200：候选组 T0.92/top_p0.98/top_k50/speed1.0 seed12345 声纹余弦对白洁样本 0.7513（23 组并列第 2，最高 S1.05=0.7527），基频均值 247.0Hz 对参考 246.0Hz 偏差 +0.4%，时长 30.22s、语速 4.96 字/秒（参考 4.13 的 1.20×）、耗时 14.76s；当前默认 T1.0/p1.0/k15 为 0.7384；旧 ref_free 基线 0.7117 → 退出 ref_free 带来 +0.027~0.040。温度 0.92 最高（0.7513），0.92~1.12 同档；top_p 0.94~0.98（0.7479/0.7513）好于 0.88/1.00；top_k 50 最好（15/30/80 为 0.725~0.730，80 能量CV 0.791 最不稳）；speed 0.95~1.05 都 0.746~0.753，0.80/0.90 语速更接近参考但 cos 降到 0.727/0.732。同参数换 5 个种子声纹余弦 0.7247~0.7513（均值 0.7349、样本标准差 0.0100，时长 29.46~35.42s、基频 236.2~248.2Hz），单种子下 <0.01 的差异不可当定论。推荐首选 temperature=0.92 top_p=0.98 top_k=50 speed=1.0（seed 全书固定），备选 speed0.95/0.90 或 temperature1.12。未改生产默认配置，选中后只改 SOVITS_* 独立键（不动 LLM_* 与 TTS_FIXED_*）。
+
+**已验证事实**
+
+- 测试固定：目标文本 work/steps_test/text_used.txt（150 字，sha1 fe60923f8a4a4b066881975451a74063aa3bfa71）；参考音频 .cache/sovits_ref.wav；参考文本 62 字 sha1 a6f9ce250275166847a383a99b45e0efee7be87e（退出 ref_free）；prompt_language=zh、text_language=all_zh；sample_steps=8；if_sr=False；cfg_rate=0.0；请求字段不含 repetition_penalty/max_seconds。
+- 候选组 T0.92/top_p0.98/top_k50/speed1.0/seed12345：HTTP 200，常驻耗时 14.76s，时长 30.22s，声纹余弦 0.7513，基频均值 247.0Hz(+0.4%)、中位 244.2、标准差 65.6，语速 4.964 字/秒，静音占比 0.226，能量CV 0.733。
+- 当前默认 T1.0/top_p1.0/top_k15/speed1.0/seed12345：HTTP 200，13.94s，时长 30.94s，声纹余弦 0.7384，基频 242.8Hz(-1.3%)，语速 4.848。
+- 旧 ref_free 基线（out/采样步数对照/steps_08.wav，无参考文本、seed 未固定）：声纹余弦 0.7117、时长 33.58s、基频 250.8Hz、标准差 72.8。退出 ref_free 后候选组升至 0.7513、默认参数组升至 0.7384。
+- 温度扫描（k50 p0.98 s1.0 seed12345）：0.72→0.7253(基频std 82.9 波动大)；0.82→0.7417；0.92→0.7513；1.02→0.7452；1.12→0.7495。
+- top_p 扫描（T0.92 k50 s1.0）：0.88→0.7306(基频-5.9%)；0.94→0.7479；0.98→0.7513；1.00→0.7327。
+- top_k 扫描（T0.92 p0.98 s1.0）：15→0.7298；30→0.7273；50→0.7513；80→0.7252(能量CV 0.791、静音 0.205 最不稳)。
+- 语速扫描（T0.92 k50 p0.98 seed12345）：0.80→0.7274(37.72s,3.98字/秒,0.96×参考);0.90→0.7315(33.56s,4.47,1.08×);0.95→0.7513(31.80s,4.72,1.14×);1.00→0.7513(30.22s,4.96,1.20×);1.05→0.7527(28.80s,5.21,1.26×);1.10→0.7462(27.52s,5.45,1.32×)。
+- 交叉点：T0.82/k30/p0.94→0.7209；T1.02/k80/p1.00→0.7345。
+- 种子扫描（T0.92 p0.98 k50 s1.0）：12345→0.7513/30.22s/247.0Hz；31415→0.7360/31.14s/248.2Hz；777→0.7326/33.26s/236.2Hz；2025→0.7301/35.42s/242.4Hz；8888→0.7247/29.46s/242.3Hz。均值 0.7349，样本标准差 0.0100。
+- 参考样本自身基线：时长 15.0s、基频均值 246.0Hz、中位 242.8、标准差 58.2、语速 4.133 字/秒（62 字/15s）、静音占比 0.073、能量CV 0.881、SV 参考嵌入由同一 SV(cpu,float32) 计算。
+- 配置隔离现状核对：app/config.py 第 42-43 行 LLM_TEMPERATURE=0.25/LLM_TOP_P=0.8（9B 标注）；第 129-133 行 TTS_FIXED_TEMPERATURE=0.92/TTS_FIXED_TOP_P=0.98/TTS_FIXED_TOP_K=50/REPETITION_PENALTY=1.05/MAX_SECONDS=60（Qwen3-TTS）；第 172-176 行 SOVITS_TOP_K=15/SOVITS_TOP_P=1.0/SOVITS_TEMPERATURE=1.0/SOVITS_SPEED=1.0/SOVITS_SAMPLE_STEPS=8（GPT-SoVITS 独立），三者互不共用。
+- 本轮未改 app/、未改 api.py、未改生产默认配置；只新建 work/gpt_param_matrix 脚本与 out/参数矩阵对照 交付物。
+
+**踩坑与避免**
+
+- 现象：单种子下 0.7513 与 0.7527 只差 0.0014，容易把偶然差异当参数优劣排序
+  - 原因：同参数换 5 个种子声纹余弦 0.7247~0.7513、标准差 0.0100，参数造成的差异（全矩阵 0.7209~0.7527）与种子噪声同量级
+  - 避免：比较参数要看同一种子下的趋势 + 多种子复核；落地必须固定全书 seed
+- 现象：以为把 Qwen3-TTS 的 0.92/0.98/50 给 GPT-SoVITS 是复用同一份配置
+  - 原因：两套引擎配置键不同：Qwen3-TTS 用 TTS_FIXED_*，GPT-SoVITS 用 SOVITS_*
+  - 避免：只把数值作为 GPT 独立候选；落地时只改 SOVITS_TEMPERATURE/SOVITS_TOP_P/SOVITS_TOP_K/SOVITS_SPEED，不得改 LLM_* 或 TTS_FIXED_*
+- 现象：候选组语速 4.96 字/秒比白洁样本 4.13 快约 20%，听感可能偏快
+  - 原因：speed=1.0 时 GPT-SoVITS 语速与样本本身节奏不完全一致
+  - 避免：若用户听感偏快，用同组合的 speed=0.90（4.47 字/秒、1.08×、cos 0.7315）或 speed=0.95（4.72、1.14×、cos 0.7513）
+- 现象：analyze_matrix 第一次把 CSV 列名写成了英文 group，与其它中文字段不一致
+  - 原因：改脚本加 speed 字段时把 '组别' 键名改成了 'group'
+  - 避免：已用 finalize_table.py 统一为 '组别' 并重写 参数矩阵.csv；后续加字段注意保持中文列名
+
+**不要重复做（do_not_redo）**
+
+- 不要在 v2ProPlus 上调 sample_steps（TTS-006 已证实无效，本轮固定为 8）。
+- 不要向 GPT-SoVITS 接口传 repetition_penalty / max_seconds 等 Qwen3-TTS 专属字段。
+- 不要未经用户选定就改 SOVITS_TEMPERATURE/SOVITS_TOP_P/SOVITS_TOP_K/SOVITS_SPEED 或 SOVITS_REF_TEXT 生产默认值。
+- 不要用单种子单次结果小于 0.01 的声纹余弦差排序参数。
+
+**尝试与方案/实际改动**
+
+- 2026-12-31 [kept] 意图：退出 ref_free 后用白洁准确参考文本做 GPT 独立参数矩阵：先固定 seed 逐档比温度/top_p/top_k/语速，再在最佳组合换种子；实际：14 组主矩阵（候选组+默认+温度5+top_p4+top_k4+交叉2，去重后14）+5 档语速+4 个额外种子 = 23 组；用 GPT-SoVITS 的 SV(cpu,float32) 算对参考声纹余弦，pyin 算基频，统计语速/静音/能量CV；产出 CSV、推荐组合.md、试听优先 7 个 wav、audio 全 23 个；结果：全部 HTTP 200；候选组 0.7513 优于默认 0.7384 与旧 ref_free 0.7117；推荐 T0.92/p0.98/k50/s1.0；种子噪声 ±0.01
+
+**涉及文件（仓库相对路径）**
+
+- `work/gpt_param_matrix/run_matrix_test.py`
+- `work/gpt_param_matrix/run_extra.py`
+- `work/gpt_param_matrix/analyze_matrix.py`
+- `work/gpt_param_matrix/finalize_table.py`
+- `work/gpt_param_matrix/print_summary.py`
+- `out/参数矩阵对照/推荐组合.md`
+- `out/参数矩阵对照/参数矩阵.csv`
+- `docs/ledger/ledger.json`
+- `docs/ledger/LEDGER.md`
+
+**备份位置**
+
+- `BAK-20261231-PARAMMATRIX`：`.cache/bak/param_matrix_20261231/`（local-cache）— ledger.json.bak-parammatrix；备注：写 TTS-007 前的 ledger.json 快照；本轮未改生产代码，无代码备份需求
+
+**验证记录**
+
+- 2026-12-31 [verified] 方法：POST 127.0.0.1:9968（GPT-SoVITS api.py，v2ProPlus）串行跑 23 组；每组记录 HTTP/耗时/时长/RMS/峰值；离线用 librosa+soundfile+SV(cpu) 计算声纹余弦、基频、语速、静音占比、能量CV；生成 参数矩阵.csv 与 推荐组合.md；结果：23/23 HTTP 200；候选组 0.7513/247.0Hz(+0.4%)/30.22s/4.96字/秒；默认 0.7384；ref_free 基线 0.7117；种子 5 组 cos 0.7247~0.7513（std 0.0100）；矩阵详见 out/参数矩阵对照/参数矩阵.csv
+
+**未解决项**
+
+- 推荐组合尚未写入生产配置（SOVITS_TEMPERATURE/SOVITS_TOP_P/SOVITS_TOP_K/SOVITS_SPEED 与 SOVITS_REF_TEXT）
+  - 影响：网页 GPT 模式仍按默认 1.0/1.0/15/1.0、参考文本空运行
+  - 下一步：等用户试听 out/参数矩阵对照/试听优先/ 后选定组合，再只改 SOVITS_* 独立键（含参考文本），并回归验证网页合成
+- 音色相似度评估是声纹余弦+F0+语速等客观指标，最终“最像白洁、自然”仍需用户试听判断
+  - 影响：客观指标与主观听感可能不完全一致（尤其 speed 0.9 vs 1.0 的语速取舍）
+  - 下一步：用户试听 01 首选、02 默认、03 慢语速、04/05 备选后给出选择；如仍不满意再考虑换参考音频或 v3/v4 权重
+
+**相关链接**
+
+- [推荐组合与结论](out/参数矩阵对照/推荐组合.md)
+- [参数矩阵数据](out/参数矩阵对照/参数矩阵.csv)
+- [参数矩阵脚本](work/gpt_param_matrix/run_matrix_test.py)
+- [TTS-006 采样步数结论](docs/ledger/LEDGER.md)
+
+---
+
+<a id="tts-008"></a>
+### TTS-008 · GPT-SoVITS 专用批量快速找种子网页链路（app/gptseed.py，与 Qwen3 quickseed 隔离）：网页后端拉起 api.py 真实推理 3/3 成功；aiep_sbox 注入导致 cuFFT 崩溃是本次失败根因
+
+- 状态：**verified** ｜ 类型：`experiment` ｜ 范围：TTS、GPT-SoVITS、批量找种子、gptseed、隔离、seed、网页、aiep_sbox、cuFFT
+- 首次记录：2026-12-31 ｜ 最后验证：2026-12-31
+- 标签：TTS、GPT-SoVITS、gptseed、批量找种子、seed、隔离、aiep_sbox、cuFFT、网页
+- 摘要：新增 GPT 专用批量找种子模块 app/gptseed.py 与 5 个网页后端路由、ui.js 弹窗（gptseedModal）：固定白洁参考音频（15.0s，.cache/gptseed/ref_wav.wav，sha1 7a070050…）+ 62 字准确参考文本 + 中文普通话；独立采样参数 temperature/top_p/top_k/speed（默认 0.92/0.98/50/1.0，可存 .cache/gptseed/config.json），sample_steps=8、cfg_rate=0.0 固定；网页独立测试文本框（≤200 字，仅本次试听）；种子串/数量批量下发；任务目录 work/<bid>/gptseed/jobs/<job_id>/。实测 job 94374059（seed 12345/54321/22222）3/3 成功，新 WAV 时间戳 02:13:43~02:14:16，sovits-api.log 有 POST 200、[seed] torch seed=…、[sampling] version=v2ProPlus sample_steps=8 sampler=vits_flow(no_steps)、1500 步 tqdm 与 [mem] freed。首次网页任务 job 10ec2df1 0/2 失败的根因不是代码：从 agent pwsh Start-Process 重启的 8503 服务及其子进程 api.py 继承了 aiep_sbox.dll/aiep_ipc.dll 注入，凡被注入进程调用 CUDA cuFFT（torch.fft.fft / torch.stft）必 access violation 0xC0000005；用 WMI Win32_Process.Create 无注入方式重启 8503 后同一接口同一代码一次通过。
+
+**已验证事实**
+
+- 接口与隔离：GET /api/book/{bid}/gptseed 返回 config/ref/job/_gp_meta；POST /gptseed/config 保存 GPT 独立配置；POST /gptseed/start 启动；POST /gptseed/stop 停止；GET /gptseed/audio/{job_id}/{fname} 输出 WAV（no-store）。GPT 模式下 quickseed 的 /quickseed/start 与 /quickseed/screen/start 返回 409。
+- 固定项：REF_AUDIO=样本/少妇白洁001_3到18秒.mp3 → .cache/gptseed/ref_wav.wav（720176B，24kHz 单声道，sha1 7a0700506143d0239120a24e83320eea208ed741）；REF_TEXT 62 字准确文本写死在 app/gptseed.py，不读 config.SOVITS_REF_TEXT；REF_LANGUAGE=zh、TEXT_LANGUAGE=all_zh；SAMPLE_STEPS=8；CFG_RATE=0.0；拒绝 repetition_penalty/max_seconds。
+- 请求级 seed：tts.py GPTSoVITSAdapter.synth 仅 overrides 生效时把 seed/temperature/top_p/top_k/speed/sample_steps/cfg_rate/refer_wav_path/prompt_text/prompt_language/text_language/cut_punc 送 api.py；生产路径无 overrides 不传 seed。
+- job 94374059（网页后端触发，api.py pid=14276 父进程=8503 服务 pid=2864，inj=[]）：seed 12345 相似度 81.6 基频 242.4Hz 时长 30.22s 耗时 20.64s → gs_12345.wav（1450638B，02:13:43）；seed 22222 相似度 81.0 基频 228.6Hz 时长 32.46s 耗时 15.33s → gs_22222.wav（1558158B，02:14:16）；seed 54321 相似度 79.4 基频 235.3Hz 时长 35.62s 耗时 17.24s → gs_54321.wav（1709838B，02:14:01）。
+- 三个 WAV SHA256 前 16 位分别为 6622E23960BCBC48 / 6B31B9A7D425DCBE / 05F34EA828B222D2，互不相同。normalize_wav 统一转 24kHz 单声道 16bit，所以新 gs_54321.wav（24k，854880 帧，35.62s）与旧 out/参数矩阵对照/audio/seed54321_T0.92_k50_p0.98.wav（32k 直出，1139840 帧，35.62s，2279724B）字节不同；旧文件重采样到 24k 后与新文件逐样本相关 1.0000、长度一致，证明同 seed 可复现、新文件为真实推理而非拷贝。
+- 根因对照：直接由 agent pwsh 启动 GPT-SoVITS venv python 跑 probe_fft.py（aiep_sbox=True aiep_ipc=True）→ torch.fft.fft 崩溃 exit -1073741819；同一脚本经 WMI Win32_Process.Create 启动（aiep_sbox=False aiep_ipc=False）→ FFT_OK (1024,) 85.50179。8503 服务（pythonw 15268 旧 / 2864 新）与 api.py 进程是否 loaded aiep_sbox 可用 Get-Process -Id <pid> -Module 查看。
+- 恢复方式：taskkill /PID <8503 launcher> /T /F 后，Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='"I:\novel_reader_lite\.venv\Scripts\pythonw.exe" -m app.server'; CurrentDirectory='I:\novel_reader_lite'}；02:12:49 网页服务重启，02:13:04 POST /gptseed/start，02:13:08 modelctl 拉起 api.py，02:14:16 完成 3/3。
+- 生产默认未改：config.SOVITS_REF_TEXT=''、SOVITS_TOP_K=15、SOVITS_TOP_P=1.0、SOVITS_TEMPERATURE=1.0、SOVITS_SPEED=1.0、SOVITS_SAMPLE_STEPS=8；.cache/gptseed/config.json 仍 saved:false（未点保存）。
+
+**踩坑与避免**
+
+- 现象：网页 GPT 批量任务 0/N 成功，app 日志 ConnectionError 127.0.0.1:9968 拒绝连接，sovits-api.log 只有 POST 200 → [seed]/[sampling] 后无 tqdm、无 [mem] freed、进程消失
+  - 原因：从被注入 aiep_sbox.dll/aiep_ipc.dll 的 agent shell（pwsh）派生的 8503 服务及子进程 api.py 带注入，调用 CUDA cuFFT（get_spepc→torch.stft）必 access violation 0xC0000005
+  - 避免：不要从被注入的 shell 用 Start-Process 重启 8503；用 WMI Win32_Process.Create（或用户桌面方式）启动，启动前/后核对 python 进程 Modules 无 aiep/sbox
+- 现象：以为显卡驱动坏了或 cuFFT 库损坏
+  - 原因：同一时刻裸 torch.randn(cuda) 正常但 torch.fft.fft/torch.stft 崩溃，且 WMI 无注入进程同脚本正常
+  - 避免：先做注入对照实验再判断 GPU；不重装驱动/不重启机器
+- 现象：新生成的 gs_54321.wav 与旧 seed54321 文件字节不同、文件更小
+  - 原因：新链路经 normalize_wav 统一转 24kHz 单声道 16bit；旧 32k 直出未重采样
+  - 避免：比对新旧同 seed 时应先统一采样率；按相关性/时长判断一致性
+- 现象：Qwen3 的快速找种子按钮在 GPT 模式下误用
+  - 原因：两条链路参数/缓存/接口不同
+  - 避免：GPT 模式一律走 GPT 弹窗；quickseed 启动接口在 sovits 模式返回 409
+
+**不要重复做（do_not_redo）**
+
+- 不要改生产默认 SOVITS_* 或 SOVITS_REF_TEXT（等用户选定后再改，且只改 SOVITS_* 独立键）。
+- 不要把 GPT 参数写进 LLM_* 或 TTS_FIXED_*，也不要给 GPT-SoVITS 传 repetition_penalty/max_seconds。
+- 不要从被 aiep_sbox 注入的 shell 直接启动/重启 8503 或 api.py；不要为此重装显卡驱动。
+- 不要在 v2ProPlus 上再测 sample_steps（TTS-006 已证实无效）。
+
+**尝试与方案/实际改动**
+
+- 2026-12-31 [kept] 意图：实现 GPT 专用批量快速找种子链路并在网页端实测；实际：新增 app/gptseed.py；扩展 tts.py GPTSoVITSAdapter.synth 支持请求级 seed/参考/采样覆盖；server.py 加 5 个路由与 quickseed 409 守卫；ui.js/index.html 加 gptseedModal；首次任务 job 10ec2df1 0/2（api.py 崩溃）；定位 aiep_sbox 注入导致 cuFFT 崩溃；02:12 WMI 非注入重启 8503 后 job 94374059 3/3 成功；结果：3/3 真实推理产出新种子 WAV；同 seed 54321 与旧产物重采样后相关 1.0000
+
+**涉及文件（仓库相对路径）**
+
+- `app/gptseed.py`
+- `app/tts.py`
+- `app/server.py`
+- `app/static/ui.js`
+- `app/static/index.html`
+- `docs/GPT批量找种子使用说明.md`
+- `docs/ledger/ledger.json`
+- `docs/ledger/LEDGER.md`
+- `out/GPT批量找种子试听/01_seed12345_相似度81.6.wav`
+- `out/GPT批量找种子试听/02_seed22222_相似度81.0.wav`
+- `out/GPT批量找种子试听/03_seed54321_相似度79.4.wav`
+- `out/GPT批量找种子试听/results.json`
+- `work/gptseed_debug/probe_fft.py`
+- `work/gptseed_debug/probe_mods.py`
+- `work/gptseed_debug/cmp_old_new.py`
+
+**备份位置**
+
+- `BAK-20261231-GPTSEED`：`.cache/bak/gptseed_20261231/`（local-cache）— tts.py.bak、server.py.bak、ui.js.bak、index.html.bak、ledger.json.bak-gptseed；备注：改代码与写台账前快照；.cache 为本机缓存
+
+**验证记录**
+
+- 2026-12-31 [verified] 方法：WMI 无注入重启 8503 后，POST /api/book/白洁_3e7272c3/gptseed/start {test_text=work/steps_test/text_used.txt(150字), seeds='12345,54321,22222'}，轮询 /gptseed，比对 work/白洁_3e7272c3/gptseed/jobs/94374059 文件时间戳/哈希，读取 app-2026-12-31.log 与 sovits-api.log，检查 python 进程 Modules 注入标记；结果：3/3 成功：seed 12345 81.6/242.4Hz/30.22s/20.64s；22222 81.0/228.6Hz/32.46s/15.33s；54321 79.4/235.3Hz/35.62s/17.24s；api.py(pid14276,父2864) inj=[]；日志含 [seed]/[sampling]/1500步 tqdm/[mem] freed；同 seed 旧新相关 1.0000
+
+**未解决项**
+
+- gptseedModal 尚未在真实用户浏览器中人工点击验收（HTTP 资源已确认 index.html 含 gptseedModal、ui.js 含 openGseedModal）
+  - 影响：用户旧页需 F5 刷新加载 ui.js?v=20261231h4
+  - 下一步：用户 F5 后点「GPT 批量找种子」实点一次确认界面与试听播放器
+- GPT 独立参数尚未点保存（.cache/gptseed/config.json saved:false），生产 SOVITS_* 未改
+  - 影响：当前使用模块默认值 0.92/0.98/50/1.0 作为候选；默认配置仍为旧值
+  - 下一步：用户试听后决定是否点「保存为 GPT 独立配置」及是否改生产默认
+
+**相关链接**
+
+- [使用说明](docs/GPT批量找种子使用说明.md)
+- [试听交付](out/GPT批量找种子试听/)
+- [任务结果](work/白洁_3e7272c3/gptseed/jobs/94374059/results.json)
+- [注入对照脚本](work/gptseed_debug/probe_fft.py)
+- [TTS-007 参数矩阵](docs/ledger/LEDGER.md)
+
+---
+
+<a id="env-002"></a>
+### ENV-002 · 豆包沙箱模块 aiep_sbox.dll 注入子进程会致 CUDA cuFFT（torch.fft/torch.stft）access violation 0xC0000005——重启服务不要从被注入的 agent shell 派生
+
+- 状态：**verified** ｜ 类型：`experience` ｜ 范围：环境、Windows、aiep_sbox、注入、cuFFT、torch、服务启动、排查
+- 首次记录：2026-12-31 ｜ 最后验证：2026-12-31
+- 标签：环境、Windows、aiep_sbox、注入、cuFFT、torch、服务启动
+- 摘要：本机 agent 的 pwsh 及其子进程会被注入 D:\Doubao\app\sbox\x64\aiep_sbox.dll 与 aiep_ipc.dll（豆包自身沙箱模块，Doubao.exe、file_utils_host、pwsh、pythonw 均有）。凡带此注入的 Python 进程调用 CUDA cuFFT（torch.fft.fft / torch.stft / torchaudio stft）立即 access violation 0xC0000005；用 WMI Win32_Process.Create 启动的同脚本无注入则正常。本轮 GPT-SoVITS api.py 0/2 崩溃即由从被注入 shell 重启 8503 服务继承注入导致，不是 GPU/驱动损坏，也不需改驱动或重启机器。
+
+**已验证事实**
+
+- 注入扫描：Get-Process -Id <pid> -Module 过滤 ModuleName 匹配 aiep|sbox；本机 pwsh/pythonw(8503 旧 15268、新 2864)/file_utils_host/Doubao 可见 aiep_sbox.dll、aiep_ipc.dll。
+- 对照实验：probe_fft.py 直接由 agent pwsh 跑 → aiep_sbox=True aiep_ipc=True，torch.fft.fft 崩溃 exit -1073741819；经 Invoke-CimMethod Win32_Process.Create 跑 → aiep_sbox=False aiep_ipc=False，FFT_OK (1024,) 85.50179。
+- 崩溃特征：sovits-api.log 在 POST / 200 → [mem] tts start → [seed]/[sampling] 之后没有任何 tqdm 进度与 [mem] freed 进程即消失；faulthandler exit 3221225477 (0xC0000005)，堆栈 torch/functional.py:704 stft ← GPT_SoVITS/module/mel_processing.py:60 spectrogram_torch ← api.py:669 get_spepc ← api.py:970 get_tts_wav。
+- 修复：taskkill /PID <launcher> /T /F 后 Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='"<PROJECT_ROOT>\.venv\Scripts\pythonw.exe" -m app.server'; CurrentDirectory='<PROJECT_ROOT>'}；服务及其 modelctl 拉起的 api.py 均 inj=[]，推理恢复正常。
+- nvidia-smi 显示驱动 581.42、GPU 状态正常、无 TDR/显示错误事件；未改驱动、未重启机器。
+
+**踩坑与避免**
+
+- 现象：从 agent shell （pwsh 工具）用 Start-Process 重启网页服务后，所有模型推理崩在 cuFFT
+  - 原因：子进程继承 aiep_sbox.dll/aiep_ipc.dll 注入
+  - 避免：用 WMI Win32_Process.Create（或用户桌面）启动网页服务；启动后检查模块注入标记
+- 现象：用裸 torch.fft.fft(cuda) 判 GPU 坏，想重装驱动/重启
+  - 原因：未区分注入进程与干净进程
+  - 避免：先对比注入/非注入两进程同脚本结果，再决定是否需要重启机器
+
+**不要重复做（do_not_redo）**
+
+- 不要把 cuFFT 崩溃直接归因于显卡驱动或重装驱动；不要从被注入的 shell 启动 8503 后直接断定服务或代码回归。
+- 不要只杀子进程不重启 8503：注入是在 8503 服务进程里继承的，必须整个服务树换成非注入启动。
+
+**尝试与方案/实际改动**
+
+- 2026-12-31 [kept] 意图：定位 GPT-SoVITS api.py 在 get_spepc 崩 cuFFT 的原因；实际：扫描模块确认 aiep_sbox 注入；probe_fft.py 直接 vs WMI 对照；WMI 重启 8503 后 job 94374059 3/3 成功；结果：确认注入是根因，非注入链路恢复
+
+**涉及文件（仓库相对路径）**
+
+- `docs/GPT批量找种子使用说明.md`
+- `docs/ledger/ledger.json`
+- `docs/ledger/LEDGER.md`
+- `work/gptseed_debug/probe_fft.py`
+- `work/gptseed_debug/probe_mods.py`
+
+**备份位置**
+
+- `BAK-20261231-GPTSEED`：`.cache/bak/gptseed_20261231/`（local-cache）— ledger.json.bak-gptseed；备注：写台账前快照
+
+**验证记录**
+
+- 2026-12-31 [verified] 方法：注入进程 vs WMI 无注入进程执行 probe_fft.py；重启后检查 8503(2864)/api.py(14276) Modules 与 job 94374059 结果；结果：注入进程 exit -1073741819；无注入 FFT_OK；重启后 3/3 成功
+
+**未解决项**
+
+- 若用户手动从桌面或浏览器重启 8503 是否会带注入未逐个验证
+  - 影响：可能再次出现 cuFFT 崩溃
+  - 下一步：重启后先按验证命令检查 python 进程 Modules 是否含 aiep/sbox
+
+**相关链接**
+
+- [使用说明·服务启动链路](docs/GPT批量找种子使用说明.md)
+- [probe_fft.py](work/gptseed_debug/probe_fft.py)
+
+---
+
+<a id="tts-009"></a>
+### TTS-009 · GPT 批量找种子参考样本改为从项目 样本 文件夹动态选择：网页下拉+POST /gptseed/ref，按源文件哈希缓存 24kHz WAV，请求级 refer_wav_path 生效（隔离生产/Qwen3/9B）
+
+- 状态：**obsolete** ｜ 类型：`experiment` ｜ 范围：TTS、GPT-SoVITS、gptseed、参考样本、样本目录、隔离、网页、ref_selection
+- 首次记录：2026-12-31 ｜ 最后验证：2026-12-31
+- 标签：TTS、GPT-SoVITS、gptseed、参考样本、样本目录、隔离、网页、ref_selection
+- 摘要：用户要求参考样本统一来自项目 样本 文件夹，放入受支持音频后刷新网页即可选作 GPT 批量找种子的参考样本，仅限 GPT 独立测试链路，不改生产配置/小说原文/已有标注，不影响 9B 标注与 Qwen3-TTS 链路，禁止外部上传。实现：config.py 新增 SAMPLE_DIR（默认 ROOT/样本）与 SAMPLE_AUDIO_EXTS={.mp3,.wav,.m4a,.ogg,.flac}；gptseed.py 递归扫描 样本 目录（含 豆包音色 子目录 7 个音频），选择持久化 .cache/gptseed/ref_selection.json，所选样本按源文件 sha1 前 16 位转 24kHz 单声道 16bit WAV 缓存到 .cache/gptseed/refs/ref_<hash>.wav（每样本独立缓存，不覆盖旧样本，任务运行中切换样本也不影响已开始任务引用的 WAV）；ref_info 增加 ref_audio_rel/is_default/samples/sample_exts 字段；start_job 用所选样本的 name/rel/wav 记录到 job.ref 并写日志，_build_overrides 将 job.ref.ref_wav 作为 refer_wav_path 传 api.py。server.py 新增 POST /api/book/{bid}/gptseed/ref（只接受 样本 目录内受支持音频相对路径，拒绝 ../、绝对路径、目录、非音频、不存在文件），GET /gptseed 的 ref 随附 samples；ui.js 的 gptseedModal 增加 ① 参考样本下拉 + 「刷新列表」按钮（动态来自 ref.samples，切换调 POST /gptseed/ref，失败回滚并提示）；index.html 缓存版本升到 ui.js?v=20261231h9。未新增文件上传接口，无外部上传。（2026-12-31 已被 TTS-011 取代：取消独立选择文件 .cache/gptseed/ref_selection.json 与扫描首项回退，参考样本改为直接跟随本书生产音色 work/<bid>/voice.json。）
+
+**已验证事实**
+
+- 样本扫描：list_ref_samples() 扫到 9 个（根目录 少妇白洁001.mp3、少妇白洁001_3到18秒.mp3；豆包音色/ 下 克隆合成测试.wav、小甜妹.mp3、温柔桃子（升级版）.mp3、温柔桃子（经典版）.mp3、甜美小雪.mp3、阳光甜妹（升级版）.mp3、顾姐.mp3），Sample 目录中的 AlbumArtSmall.jpg/Folder.jpg 被后缀过滤。
+- 默认样本与缓存：选中默认 少妇白洁001_3到18秒.mp3 时 ref_sha1=7a0700506143d0239120a24e83320eea208ed741（720176B），WAV 缓存 .cache/gptseed/refs/ref_0de8a664f20d1622.wav，与旧 .cache/sovits_ref.wav 一致（同内容），与 quickseed 的 .cache/quickseed/ref_meta.json 无读写。
+- 切换实测（离线+API）：POST /api/book/白洁_3e7272c3/gptseed/ref {path:'豆包音色/小甜妹.mp3'} → ok=True、ref_audio_rel=豆包音色/小甜妹.mp3、is_default=False、ref_sha1=b3cb1c5ed31a9c691d4e0dd30bda3195c5dbd2a9、ref_bytes=116430（24kHz mono 16bit 58176 帧 2.42s）、WAV=.cache/gptseed/refs/ref_0422b784dcbfdd47.wav；默认缓存仍保留。GET 再读确认 selected 仅该样本。
+- 非法输入拒绝：'../GPT-SoVITS/api.py'、'豆包音色'（目录）、'不存在的.mp3'、'Folder.jpg'、'/etc/passwd'、空串 在离线 save_ref_selection 全抛 ValueError；HTTP POST 非法路径返回 400。
+- 请求级生效实测：选中 豆包音色/小甜妹.mp3 后 POST /gptseed/start {test_text:'你好，这是一次参考样本切换测试。', seeds:'12345'} → job dac71536，1/1 成功，耗时 12.82s，输出时长 14.06s（674958B）；job.ref.sample_rel=豆包音色/小甜妹.mp3、ref_wav=.cache/gptseed/refs/ref_0422b784dcbfdd47.wav、参考 2.42s 基频 222.2Hz；sovits-api.log 02:33:46 起有 [mem] tts start len=16 → POST / 200 → [seed] torch seed=12345 → [sampling] version=v2ProPlus sample_steps=8 → 1500 步 tqdm → [mem] freed。
+- 隔离检查：切换后 .cache/quickseed/ref_meta.json（2026-12-30 13:27:18）、.cache/sovits_ref.wav（2026-12-30 21:03:41）与 app/config.py 的 mtime/大小未变；生产 config.SOVITS_REF_TEXT 仍为空、SOVITS_* 仍为 15/1.0/1.0/1.0/8；未改小说原文/标注；未新增上传接口。
+- 恢复默认：验证后 POST /gptseed/ref {path:'少妇白洁001_3到18秒.mp3'} → is_default=True、ref_sha1=7a0700506143d0239120a24e83320eea208ed741。
+- 重启注意仍适用：8503 用 WMI Win32_Process.Create 无注入方式重启（pid 9256→17480，inj=[]），否则子进程 api.py 继承 aiep_sbox 注入会在 cuFFT 崩溃（见 ENV-002）。
+
+**踩坑与避免**
+
+- 现象：切换样本后任务实际仍用旧 WAV 或改掉正在运行任务的参考音频
+  - 原因：旧实现单一 REF_WAV 文件按 mtime 判断是否重转，且各样本共用同一路径
+  - 避免：按源文件 sha1 分文件缓存 .cache/gptseed/refs/ref_<hash>.wav，任务启动时把 ref_wav 写进 job.ref
+- 现象：不同样本的提示文本仍固定为 62 字白洁文本
+  - 原因：本需求只改参考样本音频；GPT 参考文本按先前确认保持固定 62 字
+  - 避免：选非白洁样本时知悉 prompt_text 与音频内容可能不匹配，属零样本规则；如需按样本配文本另走需求
+- 现象：在前端缓存未刷新时看不到「参考样本」下拉
+  - 原因：ui.js 更新需更新 index.html 的 ?v= 缓存号并重启 8503
+  - 避免：index.html 已升到 ui.js?v=20261231h9；页面 F5
+
+**不要重复做（do_not_redo）**
+
+- 不要新增外部上传接口或把音频上传到外部。
+- 不要改生产 SOVITS_REF_TEXT / SOVITS_*，不要动 quickseed 的样板登记与 .cache/sovits_ref.wav。
+- 不要改小说原文/情绪稿/已有标注。
+
+**尝试与方案/实际改动**
+
+- 2026-12-31 [kept] 意图：GPT 批量找种子参考样本改为从 样本 文件夹动态选择；实际：config.py 加 SAMPLE_DIR/SAMPLE_AUDIO_EXTS；gptseed.py 改为多样本哈希缓存+选择持久化+样本列表；server.py 加 POST /gptseed/ref；ui.js 加下拉与刷新/切换逻辑；index.html 缓存号升 h9；重启 8503 无注入后 API 与真实任务验证；结果：9 个样本可见，切换 小甜妹.mp3 后 job dac71536 1/1 成功，切回默认 sha1 一致；隔离项未变
+
+**涉及文件（仓库相对路径）**
+
+- `app/config.py`
+- `app/gptseed.py`
+- `app/server.py`
+- `app/static/ui.js`
+- `app/static/index.html`
+- `docs/GPT批量找种子使用说明.md`
+- `docs/ledger/ledger.json`
+- `docs/ledger/LEDGER.md`
+- `work/gptseed_debug/test_ref_samples.py`
+
+**备份位置**
+
+- `BAK-20261231-SAMPLEFOLDER`：`.cache/bak/sample_folder_20261231/`（local-cache）— config.py.bak-before-sample-folder、gptseed.py.bak-before-sample-folder、ui.js.bak-before-sample-folder、index.html.bak-before-sample-folder、ledger.json.bak-refsamples；备注：本轮改样本选择前的备份
+
+**验证记录**
+
+- 2026-12-31 [verified] 方法：py_compile config/gptseed/server（通过）；node --check ui.js（通过）；work/gptseed_debug/test_ref_samples.py 离线测扫描/切换/缓存/非法路径；WMI 无注入重启 8503 后 GET/POST /gptseed/ref；选中 小甜妹.mp3 跑 job dac71536 真实合成并核 sovits-api.log；切回默认；结果：samples=9；切换/切回成功；job dac71536 1/1、14.06s、POST 200+seed+sampling+1500步+freed；非法路径 400；保护项 mtime 未变
+
+**未解决项**
+
+- 弹窗「参考样本」下拉与「刷新列表」按钮未在真实浏览器人工点击验收（HTTP 静态资源已确认 ui.js?v=20261231h9 含 gseedRefSelect/saveGseedRef）
+  - 影响：需 F5 刷新页面后操作
+  - 下一步：用户刷新 8503 页面，打开 GPT 批量找种子，确认下拉列出 9 个样本并可切换
+- 切到非白洁样本时参考文本仍固定 62 字白洁文本
+  - 影响：克隆音色可能受影响（提示文本与音频内容不一致）
+  - 下一步：如需按样本自定义参考文本/参考文本文件联动，另提需求
+
+**相关链接**
+
+- [使用说明](docs/GPT批量找种子使用说明.md)
+- [样本目录](样本/)
+- [离线测试脚本](work/gptseed_debug/test_ref_samples.py)
+
+---
+
+<a id="tts-010"></a>
+### TTS-010 · GPT 批量找种子随机模式误停与高 CPU：样本扫描/选择互递归、前端轮询堆积、看门狗心跳误判
+
+- 状态：**verified** ｜ 类型：`experiment` ｜ 范围：TTS、GPT-SoVITS、gptseed、网页、看门狗、性能、递归
+- 首次记录：2026-12-31 ｜ 最后验证：2026-12-31
+- 标签：TTS、GPT-SoVITS、gptseed、看门狗、递归、轮询、性能、网页
+- 摘要：用户在 GPT 批量找种子中选择随机、未填种子，模型实际已启动并完成第 1 个种子，第 2 个种子开始合成后被看门狗取消，随后后端高 CPU。根因是 list_ref_samples() 与 selected_ref_path() 互递归，RecursionError 被 except Exception 吞掉，每层继续扫描、排序和统计；前端每 1.2 秒并发轮询状态接口，请求堆积占满连接和服务端线程，/api/overview 心跳超过 12 秒窗口，看门狗误判页面关闭并停止任务和模型。修复：拆分 _scan_ref_samples() 与 _saved_ref_rel()，扫描不再读取当前选择；前端轮询改为请求完成后再安排下一轮并加 8 秒超时；书相关请求刷新页面存活时间，PAGE_GONE_GRACE 默认从 12 秒提高到 45 秒；静态缓存号升到 ui.js?v=20261231h11。
+
+**已验证事实**
+
+- 故障日志：03:05:55 启动 10 个随机种子，03:05:59 GPT-SoVITS 服务启动，03:06:35 第 1 个种子 1697491442 成功，03:06:37 看门狗取消任务，03:06:38 停止模型，03:06:51 第 2 个种子 396038718 连接 9968 被拒，任务 cancelled。
+- 只读基准：修复前 gptseed.ref_info() 单次 29562/27020 毫秒，list_ref_samples() 单次 12327/12592 毫秒；纯 SAMPLE_DIR.rglob('*') 为 0.00 秒。递归深度对照：recursionlimit=120 时 0.855 秒、selected_ref_path 调用 38 次；limit=400 时 3.811 秒、132 次调用，耗时与层数线性相关。
+- 修复后实测：gptseed.ref_info() 单次 0.042 秒，返回 9 个样本；py_compile gptseed.py/server.py 与 node --check ui.js 均通过。
+- 本机重启验证：结束 8503 旧监听进程后用项目 venv 的 pythonw.exe 启动 app.server，GET /api/overview 返回 200，GET /api/book/色库全书(331)_f68d8a0c/gptseed 返回 200。
+
+**踩坑与避免**
+
+- 现象：GPT 批量找种子运行到第 2 个种子被取消，模型停止，后端 CPU 约 343%
+  - 原因：样本扫描与选择函数互递归，异常被吞后重复扫描；前端并发轮询堆积，心跳被阻塞，看门狗误杀
+  - 避免：扫描函数不得调用选择函数；前端轮询必须串行并加超时；书相关请求也应刷新页面存活信号
+- 现象：递归触顶后没有直接报错，而是接口越来越慢
+  - 原因：except Exception 捕获 RecursionError 后继续执行扫描逻辑
+  - 避免：避免用宽泛异常吞掉递归错误；扫描与选择职责分离
+
+**不要重复做（do_not_redo）**
+
+- 不要恢复 list_ref_samples() 与 selected_ref_path() 的相互调用。
+- 不要把 setInterval 并发轮询改回无串行约束的请求。
+- 不要在未获用户明确允许时启动内置浏览器或自动操作网页。
+
+**尝试与方案/实际改动**
+
+- 2026-12-31 [kept] 意图：修复 GPT 批量找种子误停和高 CPU；实际：拆分样本扫描与选择，前端轮询串行化并加超时，看门狗接受书相关请求作为存活信号并放宽超时，更新静态缓存号，重启本机服务验证；结果：样本扫描从 27~30 秒降到 0.042 秒，语法和接口检查通过
+
+**涉及文件（仓库相对路径）**
+
+- `app/gptseed.py`
+- `app/server.py`
+- `app/static/ui.js`
+- `app/static/index.html`
+- `docs/ledger/ledger.json`
+
+**备份位置**
+
+- `BAK-20261231-GPTSEED-WATCHDOG`：`.cache/bak/gptseed_watchdog_20261231_031901/`（local-cache）— gptseed.py、server.py、ui.js、index.html、ledger.json 的修复前副本；备注：仅本机有效，跨机器需依赖仓库内当前源码和台账
+
+**验证记录**
+
+- 2026-12-31 [verified] 方法：Python 计时调用 ref_info；py_compile 与 node --check；本机重启后请求 /api/overview 和 /gptseed；结果：ref_info=0.042 秒、9 个样本；语法通过；两个接口均返回 200
+
+**未解决项**
+
+- 尚未在真实网页中跑完整 10 个随机种子任务
+  - 影响：端到端任务完成情况未验证
+  - 下一步：用户刷新页面后手动运行批量找种子，观察任务完成和 CPU 占用
+
+**相关链接**
+
+- [GPT 批量找种子使用说明](docs/GPT批量找种子使用说明.md)
+
+---
+
+<a id="tts-011"></a>
+### TTS-011 · GPT 批量找种子参考样本改为跟随本书生产音色：主页面换音色即同步，取消独立 ref_selection.json 与扫描首项回退
+
+- 状态：**verified** ｜ 类型：`decision` ｜ 范围：TTS、GPT-SoVITS、gptseed、参考样本、音色同步、网页
+- 首次记录：2026-12-31 ｜ 最后验证：2026-12-31
+- 标签：TTS、GPT-SoVITS、gptseed、参考样本、音色同步、voice.json、旧样本回退、网页
+- 摘要：用户主页面「朗读设置 → 音色」保存为 少妇白洁001_3到18秒.mp3 后，GPT 批量找种子仍显示/发送旧的 7 秒备份样本并提示不在可用列表；根因是 GPT 独立选择文件 .cache/gptseed/ref_selection.json 与生产音色 work/<bid>/voice.json 两条链路不同步，且独立选择失效时 selected_ref_path 回退到扫描列表第一项（按路径排序第一是 备份/少妇白洁001_3到10秒_7秒_备份.mp3）。修复：gptseed 参考样本改为直接从 library.book_voice(bid) 的 CloneSample:<rel> 解析，不再读取 ref_selection.json、不再回退扫描首项；音色失效或不是样本克隆音色时明确报错；弹窗 ① 选择样本改为写回本书生产音色（library.save_book_voice），server 的 /voice 与 /gptseed/ref 共用章节作废逻辑，主页面与弹窗双向同步；GPT 元信息/任务记录的 voice 与 voice_label 改为本书当前音色而非写死 Clone_Doujie；modelctl._sovits_ref_audio 不再读 GPT 选择，改为生产默认参考音频；config.SOVITS_REF_AUDIO 默认从已不存在的 少妇白洁001_3到12秒.mp3 修正为现存 15 秒样板 少妇白洁001_3到18秒.mp3。参考文本口径、GPT 独立采样参数、9B 标注、Qwen3-TTS、任务目录与缓存隔离均未改。
+
+**已验证事实**
+
+- 复现根因：旧 gptseed.selected_ref_path() 优先读 .cache/gptseed/ref_selection.json，缺失/失效时取 _scan_ref_samples() 第一项；样本目录按相对路径排序第一项是 备份/少妇白洁001_3到10秒_7秒_备份.mp3，而主页面保存的生产音色在 work/<bid>/voice.json，两条链路互不同步。
+- 改后离线实测（.venv python，未启动网页服务）：色库全书(331)_f68d8a0c 的 library.book_voice=CloneSample:少妇白洁001_3到18秒.mp3，gptseed.ref_info(bid).ref_audio_rel=少妇白洁001_3到18秒.mp3、is_default=True，samples 中选中项仅该样本；00卷_65f01224 的音色为 CloneSample:豆包音色/顾姐.mp3，ref_info 返回 豆包音色/顾姐.mp3，证明不再读取旧 ref_selection.json（其内容为 少妇白洁001_3到18秒.mp3）。
+- 失效与类型守卫：mock 本书音色为 CloneSample:不存在.mp3 时 selected_ref_path 抛 GptSeedError「本书音色对应的样本音频不可用…」；mock 为 Serena 时抛 GptSeedError「本书当前音色不是样本克隆音色…」；均未回退扫描首项。
+- 双向同步与路径守卫：mock library.save_book_voice 后调用 gptseed.save_ref_selection(bid, '豆包音色/小甜妹.mp3')，确认写入的音色值为 CloneSample:豆包音色/小甜妹.mp3 且返回 ref_audio_rel=豆包音色/小甜妹.mp3；'../GPT-SoVITS/api.py'、'豆包音色/不存在.mp3'、'C:/Windows/win.ini' 全部抛 ValueError 拒绝。
+- 默认音色修正：config.SOVITS_REF_AUDIO 现为 样本/少妇白洁001_3到18秒.mp3（存在），default_clone_voice()=CloneSample:少妇白洁001_3到18秒.mp3，modelctl._sovits_ref_audio() 返回该 15 秒样板，不再落到 备份/…7秒….mp3。
+- 语法检查：py_compile app/gptseed.py app/server.py app/modelctl.py app/tts.py app/config.py 通过；node --check app/static/ui.js 通过；index.html 静态版本升到 ui.js?v=20261231h13。
+
+**踩坑与避免**
+
+- 现象：主页面已选并存好白洁 15 秒样本，GPT 种子试听仍用旧的 7 秒备份样本或报样本不在可用列表
+  - 原因：GPT 链路另存 .cache/gptseed/ref_selection.json 独立选择，与生产 work/<bid>/voice.json 不同步；选择缺失/失效时又静默回退到扫描排序第一项（备份目录 7 秒样本）
+  - 避免：以本书生产音色 work/<bid>/voice.json 为唯一事实源，GPT 参考样本直接从 library.book_voice(bid) 解析；弹窗内切换也写回同一音色；失效时明确报错，不做扫描首项回退
+- 现象：GPT 弹窗克隆音色始终显示 Clone_Doujie（白洁），与实际所选样本不一致
+  - 原因：gptseed._meta() 与 server._gp_meta() 写死 config.SOVITS_VOICE_DEFAULT / CLONE_VOICES
+  - 避免：统一从 library.book_voice(bid) 取名，标签用 config.clone_voice_map() 解析
+- 现象：模型启动默认参考音频落到 备份/…7秒备份.mp3
+  - 原因：config.SOVITS_REF_AUDIO 默认指向已不存在的 少妇白洁001_3到12秒.mp3，default_clone_voice 回退按路径排序取到 备份 子目录
+  - 避免：默认值保持指向现存 15 秒样板 少妇白洁001_3到18秒.mp3；modelctl 不再读取已取消的 GPT 独立选择
+
+**不要重复做（do_not_redo）**
+
+- 不要恢复 .cache/gptseed/ref_selection.json 作为 GPT 独立参考样本选择，或让 selected_ref_path 在失效时回退扫描列表第一项。
+- 不要在 gptseed._meta()/server._gp_meta() 写死 Clone_Doujie 或 CLONE_VOICES 作为 GPT 展示/任务音色。
+- 不要把 config.SOVITS_REF_AUDIO 默认改回不存在的 少妇白洁001_3到12秒.mp3。
+- 不要改动 9B 标注、Qwen3-TTS、GPT 独立采样参数 .cache/gptseed/config.json 与参考文本取输入框文本的口径。
+
+**尝试与方案/实际改动**
+
+- 2026-12-31 [kept] 意图：让主页面音色选择与 GPT 种子试听参考音频同步，消除旧 7 秒样本回退；实际：gptseed 参考样本改由 library.book_voice(bid) 解析并取消 ref_selection.json/扫描首项回退；弹窗切换写回本书音色；server 共用音色变化作废章节逻辑；元信息改用本书当前音色；modelctl 启动默认参考音频不再读 GPT 选择；config.SOVITS_REF_AUDIO 修正为现存 15 秒样板；更新 ui.js 提示与文档；离线函数验证与语法检查；结果：两本书分别返回各自保存的样本（15 秒样板/顾姐），失效/预置音色明确报错，切换同步与路径守卫通过；未启动服务、未跑网页端到端
+
+**涉及文件（仓库相对路径）**
+
+- `app/gptseed.py`
+- `app/server.py`
+- `app/modelctl.py`
+- `app/tts.py`
+- `app/config.py`
+- `app/static/ui.js`
+- `app/static/index.html`
+- `docs/GPT批量找种子使用说明.md`
+- `docs/ledger/ledger.json`
+
+**备份位置**
+
+- `BAK-20261231-GPTSEED-VOICE-SYNC`：`.cache/bak/gptseed_voice_sync_20261231/`（local-cache）— 修改前 app/gptseed.py、app/server.py、app/modelctl.py、app/tts.py、app/config.py、app/static/ui.js、app/static/index.html、docs/GPT批量找种子使用说明.md、docs/ledger/ledger.json、docs/ledger/LEDGER.md 副本；备注：仅本机有效；跨机器依赖仓库当前源码与台账
+
+**验证记录**
+
+- 2026-12-31 [partial] 方法：py_compile gptseed/server/modelctl/tts/config；node --check ui.js；离线调用 gptseed.ref_info/selected_ref_path/save_ref_selection/_meta、config.default_clone_voice、modelctl._sovits_ref_audio（用 mock 隔离写操作，不改真实书籍音色）；结果：语法全部通过；b1 返回 少妇白洁001_3到18秒.mp3、b2 返回 豆包音色/顾姐.mp3；失效/失败路径报错符合预期；保存同步与路径守卫通过；未启动/重启 8503 服务，未在真实网页跑 GPT 批量任务
+
+**未解决项**
+
+- 未在真实网页跑一次完整 GPT 试听端到端验证
+  - 影响：接口与 UI 联动仅经静态语法和离线函数验证，页面实际显示与请求待确认
+  - 下一步：用户刷新 8503 页面（ui.js?v=20261231h13）后打开 GPT 弹窗确认参考样本显示与主页面音色一致，再用种子 731942151 试听
+
+**相关链接**
+
+- [GPT 批量找种子使用说明](docs/GPT批量找种子使用说明.md)
+- [旧条目 TTS-009](docs/ledger/LEDGER.md)
+
+---
+
+<a id="tts-012"></a>
+### TTS-012 · GPT 种子试听修复克隆音色校验，并把试听种子从随机批量改为当前种子 ±1 固定微调
+
+- 状态：**partial** ｜ 类型：`decision` ｜ 范围：TTS、GPT-SoVITS、种子试听、种子微调、音色校验、网页
+- 首次记录：2026-12-31 ｜ 最后验证：2026-12-31
+- 标签：TTS、GPT-SoVITS、种子试听、种子微调、音色校验、CloneSample、seed/audition、网页
+- 摘要：【2026-12-31 后续：本条中的「GPT-SoVITS 种子试听与 GPT 批量找种子同口径（gptseed 独立参数 + prompt_text=输入文本）」已被 TTS-014 取代——种子试听改为与生产长章同口径 config.SOVITS_* + SOVITS_REF_TEXT（ref_free）+ 显式 seed；其余（克隆音色校验、种子 ±1 微调 UI、显式 seed 透传）仍有效。】用户已找到种子 731942151，在「种子试听」弹窗点开始试听报「音色不在可用列表里: CloneSample:少妇白洁001_3到18秒.mp3」，且弹窗仍保留随机种子/数量。根因：/api/book/{bid}/seed/audition 仍用 config.QWEN3_SPEAKERS 预置音色白名单校验，拒绝样本目录动态克隆音色；且 _run_seed_audition 只有 Qwen3 固定参数 override，GPT-SoVITS 路径没有显式传 seed，换种子不会真正变化。修复：seed/audition 按 adapter.name 分支校验（sovits 用 config.is_clone_voice + clone_voice_map，qwen3 保留 QWEN3_SPEAKERS 白名单）；移除 count 随机种子分支，缺 seeds 明确报错；GPT-SoVITS 试听与 GPT 批量找种子同口径（.cache/gptseed/config.json 参数 + sample_steps=8 + cfg_rate=0.0 + prompt_text=输入文本 + 显式 seed 传 api.py→torch.manual_seed）；Qwen3 试听参数保持不变。前端「种子试听」弹窗删掉随机种子/指定种子切换与数量步进，改为默认填当前书种子的输入框 +「−1」「+1」按钮（调整后立即试听，无文本时只调整并提示）+ 保留手动输入和「开始试听」；每次点 ±1 都基于当前输入值顺序微调。未改 GPT 批量找种子弹窗、9B 标注、Qwen3 长期合成参数与缓存隔离。（TTS-014 之后又被 TTS-015 取代：最终口径为种子试听/手动试听/正式生成统一 0.92/0.98/50/1.0 + 参考文本快照。）
+
+**已验证事实**
+
+- 现场书《色库全书(331)》work 下 voice.json=CloneSample:少妇白洁001_3到18秒.mp3、seed.json=731942151，样本文件存在；原报错来自 server.py api_book_seed_audition 用 QWEN3_SPEAKERS 校验该克隆音色。
+- 修复后 server._seed_audition_voice_ok：sovits 适配器下 CloneSample:少妇白洁001_3到18秒.mp3=True、Serena=False、不存在的 CloneSample=False；qwen3 适配器下 Serena=True、CloneSample=False。
+- _run_seed_audition 在 fake sovits 适配器下收到 seeds [731942151, 731942152] 时，overrides['seed'] 分别等于对应种子，prompt_text=输入文本，参数与 gptseed.load_config 一致（0.92/0.98/50/1.0）、sample_steps=8、cfg_rate=0.0，生成两个不同文件名 aud_*_<seed>.wav；fake qwen3 适配器下 overrides 仍为 temperature/top_p/top_k/repetition_penalty/max_seconds 且无 seed override。
+- 静态检查：app/server.py 等 py_compile 通过；node --check app/static/ui.js 通过；index.html 静态版本升到 ui.js?v=20261231h14；ui.js 已无 seedModeRandom/seedCountDec/S.seed.mode/S.seed.count 旧引用，包含 seed-tune、seedTuneStep、固定种子微调、seeds:[seedNum]。
+- 验证脚本 work/gptseed_debug/seed_audition_validate_20261231.py 实跑输出 VALIDATION OK；未启动/重启 8503 服务，未在真实网页调用 GPT-SoVITS 推理。
+
+**踩坑与避免**
+
+- 现象：种子试听报「音色不在可用列表里: CloneSample:少妇白洁001_3到18秒.mp3」
+  - 原因：/seed/audition 仍按 Qwen3 预置音色白名单 config.QWEN3_SPEAKERS 校验，GPT-SoVITS 的克隆音色来自样本目录动态扫描 clone_voice_map
+  - 避免：种子试听音色校验按 adapter.name 分支：sovits 用 config.is_clone_voice + clone_voice_map，qwen3 才用 QWEN3_SPEAKERS
+- 现象：GPT-SoVITS 模式下换种子试听结果不变或没带种子
+  - 原因：GPTSoVITSAdapter 仅在 overrides 含 seed/send_seed 时才把 seed 传给 api.py；原 _run_seed_audition 只构造了 Qwen3 参数 override
+  - 避免：sovits 试听 overrides 必须显式带 seed，并使用与 GPT 批量找种子一致的 GPT 独立参数和 prompt_text=输入文本口径
+- 现象：用户已找到种子后，种子试听弹窗仍在抽随机种子/数量
+  - 原因：旧 UI 保留『方式：随机种子/指定种子』与数量步进
+  - 避免：试听只围绕种子输入框做 −1/+1 固定微调并保留手动输入，直接点开始试听只发 seeds 数组
+
+**不要重复做（do_not_redo）**
+
+- 不要用 QWEN3_SPEAKERS 白名单校验 GPT-SoVITS CloneSample 克隆音色。
+- 不要在 /seed/audition 恢复未传 seeds 时随机抽种子的逻辑。
+- 不要改动 GPT 批量找种子弹窗、9B 标注、Qwen3-TTS 长期生产参数或 .cache/gptseed/config.json 的隔离口径。
+- 不要在 GPT-SoVITS 试听中省略 overrides['seed']，否则不同种子不会产生可复现差异。
+
+**尝试与方案/实际改动**
+
+- 2026-12-31 [kept] 意图：修复 GPT 种子试听的克隆音色校验，并把试听种子操作从随机批量改成当前种子 ±1 固定微调（保留手动输入）；实际：server.py 增 _seed_audition_voice_ok 按引擎分支校验音色，移除 count 随机种子，GPT-SoVITS 试听显式传 seed 与 GPT 独立参数；ui.js 弹窗改为种子输入 + −1/+1 立即试听，默认填入当前书种子，选择使用/直接设置/恢复默认后同步输入框；index.html 版本升 h14；备份到 .cache/bak/seed_audition_tune_20261231/；结果：语法与离线验证通过（VALIDATION OK），真实网页与 TTS 端到端待重启 8503 后确认
+
+**涉及文件（仓库相对路径）**
+
+- `app/server.py`
+- `app/static/ui.js`
+- `app/static/index.html`
+- `docs/ledger/ledger.json`
+- `docs/ledger/LEDGER.md`
+
+**备份位置**
+
+- `BAK-20261231-SEED-AUDITION-TUNE`：`.cache/bak/seed_audition_tune_20261231/`（local-cache）— 修改前 app/server.py、app/static/ui.js、app/static/index.html、docs/ledger/ledger.json、docs/ledger/LEDGER.md、docs/GPT批量找种子使用说明.md 副本；备注：仅本机有效；跨机器依赖仓库当前源码与台账
+
+**验证记录**
+
+- 2026-12-31 [partial] 方法：py_compile app/server.py app/gptseed.py app/synth.py app/tts.py app/library.py；node --check app/static/ui.js；运行 work/gptseed_debug/seed_audition_validate_20261231.py（mock 适配器，不调用语音服务、不写真实书籍状态）；结果：语法检查通过；离线脚本输出 VALIDATION OK：克隆音色校验分支符合预期，GPT 试听 overrides seed=731942151/731942152、prompt_text=输入文本、GPT 独立参数与 sample_steps=8/cfg_rate=0.0 均正确，Qwen3 试听参数保持原样；未重启服务、未做真实网页端到端
+
+**未解决项**
+
+- 未重启 8503 网页服务并做真实网页 + GPT-SoVITS 推理端到端验证
+  - 影响：服务端改动需重启 8503 才生效，实际音色/音频与 UI 交互尚未在浏览器中确认
+  - 下一步：用户在本机重启 8503（重启网页.bat 或既有启动方式）后 F5 刷新页面（ui.js?v=20261231h14），打开《色库全书(331)》→ 种子试听，确认当前种子 731942151 已预填，点 +1 / −1 立即试听并核对音频与日志 [seed] torch seed=<种子>
+
+**相关链接**
+
+- [旧条目 TTS-011](docs/ledger/LEDGER.md)
+- [项目经验台账](docs/ledger/README.md)
+- [TTS-014 取代参数口径](docs/ledger/ledger.json)
+
+---
+
+<a id="tts-013"></a>
+### TTS-013 · 修复 GPT 种子试听结果不显示音频播放器（纵向 flex 内 audio 被 flex:1 压成 0 高度）
+
+- 状态：**partial** ｜ 类型：`decision` ｜ 范围：TTS、GPT-SoVITS、种子试听、网页、CSS
+- 首次记录：2026-12-31 ｜ 最后验证：2026-12-31
+- 标签：TTS、GPT-SoVITS、种子试听、网页、CSS、flex、audio
+- 摘要：用户反馈种子 731942152 试听完成，结果卡片只显示「种子 731942152 13.62 s · 基频 —」和「使用此种子」，没有音频播放条；后端已实际生成 653838 字节的 13.62 s 单声道 24 kHz WAV 且 GET 返回 200 audio/wav。排查：ui.js seedResultsHtml() 在无 error 且有 url 时确实输出 <audio controls preload=metadata data-seed-audio=1 src=...>，响应 JSON 与渲染逻辑均无问题；对用户截图逐行扫描像素测得结果卡片内容区 28px = 标题行 24px + 间隙 4px + 音频 0px，音频元素高度被压为 0。根因：.nr-seedres 是 flex-direction:column 且高度自适应，而 .nr-seedres audio 写了 flex:1（即 flex-basis:0%），在不确定主轴的纵向 flex 容器里 audio 高度塌成 0，播放器不可见。修复：app/static/ui.css 的 .nr-seedres audio 改为 display:block;width:100%;height:28px;flex:none;min-width:0;max-width:100%；app/static/index.html 的 ui.css 版本号从 v=20261231h3 升到 v=20261231h4 强制刷新缓存。未改后端接口、种子微调、动态音色同步与 GPT/9B 隔离逻辑。
+
+**已验证事实**
+
+- 用户截图卡片范围 y≈566..609：标题行 y=574..597（24px），之后无任何内容像素，卡片底边 y=609；按 padding 7px + gap 4px 反推 audio 计算高度为 0px。
+- ui.js seedResultsHtml() 在无 it.error 且有 it.url 时直接输出 <audio controls preload="metadata" data-seed-audio="1" src=...>；api_book_seed_audition 响应含 items[].url，无需改动。
+- 工作区 audition 目录下 aud_d79663f78189_731942152.wav 经 wave 模块校验为 1 声道、24000 Hz、16 bit、326880 帧、13.62 s，与页面显示时长一致。
+- 修复前 GET /static/ui.css 已含新规则但旧链路渲染高度为 0；修改后 GET /static/ui.css?v=20261231h4 返回 flex:none 规则，GET / 返回 ui.css?v=20261231h4；音频接口 Range: bytes=0-99 返回 206 audio/wav，GET 返回 200、653838 字节。
+
+**踩坑与避免**
+
+- 现象：试听成功但结果卡片里没有音频播放条，卡片只显示标题行
+  - 原因：父容器 .nr-seedres 为纵向 flex 且高度自适应，子元素 audio 写了 flex:1（flex-basis:0%），Chrome 中该元素计算高度塌成 0px
+  - 避免：纵向 flex 卡片里的 audio 用 flex:none + height 固定值 + width:100%，不要写 flex:1；行方向容器（如 .nr-qscreen-recheck）才适合 flex:1
+- 现象：改了 ui.css 后页面仍可能使用旧样式
+  - 原因：index.html 通过 ?v= 版本号缓存静态样式，版本号未递增
+  - 避免：每次改 ui.css/ui.js 同步递增 index.html 里对应的 ?v= 版本号
+
+**不要重复做（do_not_redo）**
+
+- 不要把 .nr-seedres audio 改回 flex:1 或 flex-basis:0 的写法。
+- 不要为这个显示问题去改后端 /seed/audition 返回结构或重写 seedResultsHtml 的模板逻辑。
+- 不要改动 GPT/9B 隔离、种子微调与动态音色同步逻辑。
+
+**尝试与方案/实际改动**
+
+- 2026-12-31 [kept] 意图：定位并修复种子试听成功结果不显示音频播放器；实际：截图逐行像素扫描确认 audio 高度为 0；ui.css 将 .nr-seedres audio 改为 display:block;width:100%;height:28px;flex:none;min-width:0;max-width:100%；index.html 的 ui.css 版本升到 v=20261231h4；备份到 .cache/bak/seed_audio_player_fix_20261231/；结果：线上静态文件与音频接口验证通过，待用户 F5 后目视确认播放器；结果：截图像素扫描定位 audio 高度为 0；CSS 改为 flex:none + height:28px；index.html 版本升 v=20261231h4；线上静态文件与音频接口验证通过，待用户 Ctrl+F5 后目视确认播放器
+
+**涉及文件（仓库相对路径）**
+
+- `app/static/ui.css`
+- `app/static/index.html`
+- `docs/ledger/ledger.json`
+- `docs/ledger/LEDGER.md`
+
+**备份位置**
+
+- `BAK-20261231-SEED-AUDIO-PLAYER-FIX`：`.cache/bak/seed_audio_player_fix_20261231/`（local-cache）— 修改前 app/static/ui.css、app/static/index.html、app/static/ui.js、docs/ledger/ledger.json、docs/ledger/LEDGER.md 副本；备注：仅本机有效；跨机器依赖仓库当前源码与台账
+
+**验证记录**
+
+- 2026-12-31 [partial] 方法：解析用户截图，逐行统计卡片内非背景像素；wave 校验试听 WAV；GET /static/ui.css?v=20261231h4、GET /、带 Range 请求音频接口；结果：截图确认 信息卡片内 audio 区域 0px；WAV 1 声道 24000 Hz 16bit 13.62 s；线上返回 flex:none 规则与 v=20261231h4；音频 200 audio/wav 653838 字节，Range 206 返回 100 字节
+
+**未解决项**
+
+- 尚未在浏览器里目视确认刷新后的播放器显示与试听
+  - 影响：样式修复已由线上静态文件与像素根因证实，但最终浏览器渲染需用户刷新页面确认
+  - 下一步：用户在已打开的 8503 页面按 Ctrl+F5（确认加载 ui.css?v=20261231h4），打开《色库全书(331)》→ 种子试听，结果卡片下方应出现 28px 高音频播放条并可播放
+
+**相关链接**
+
+- [前序条目 TTS-012](docs/ledger/LEDGER.md)
+- [项目经验台账](docs/ledger/README.md)
+
+---
+
+<a id="tts-014"></a>
+### TTS-014 · GPT-SoVITS 种子试听与生产长章统一到主页面固定参数（T1.0/p1.0/k15/ref_free）+ 生产长章真正送全书 seed；修复试听原用 0.92/0.98/50+prompt_text 与生产不送 seed 导致音色差异
+
+- 状态：**obsolete** ｜ 类型：`decision` ｜ 范围：TTS、GPT-SoVITS、种子试听、固定参数、seed、ref_free、音色一致性
+- 首次记录：2026-12-31 ｜ 最后验证：2026-12-31
+- 标签：TTS、GPT-SoVITS、种子试听、固定参数、seed、ref_free、音色一致性、SOVITS_REF_TEXT
+- 摘要：用户贴出主页面「手动生成固定参数」卡片（voice=CloneSample:少妇白洁001_3到18秒.mp3、sample_steps 8、cfg_rate 0、temperature 1、top_p 1、top_k 15、text_language all_zh，种子试听与手动测试按此固定；长章仍按文本），并反馈音色与试听对比差好多。核查实际代码与日志发现两处不一致：(1) 种子试听 GPT-SoVITS 分支读的是 gptseed.load_config()['params']（.cache/gptseed/config.json 不存在 → 默认 T0.92/top_p0.98/top_k50/speed1.0），并把试听文本当 prompt_text（非 ref_free）；而生产长章用 config.SOVITS_*（1.0/1.0/15/1.0/8/0.0）且 SOVITS_REF_TEXT='' → ref_free。卡片数值只对生产路径生效，种子试听实际没用。(2) 生产长章调 GPTSoVITSAdapter.synth 不带 overrides，adapter 旧逻辑只在 overrides 含 seed/send_seed 时才送 seed，所以全书种子 731942151 从未进 api.py（sovits-api.log 05:35:42 之后 15 条第2467章 POST 均无 [seed] 行），固定种子对长章不生效，也让试听与长章连种子都不同。修复：server._run_seed_audition 的 sovits 分支改为直接用 config.SOVITS_*（temperature/top_p/top_k/speed/sample_steps/cfg_rate）+ config.SOVITS_REF_TEXT（空→ref_free）+ prompt_language/text_language/cut_punc + seed；试听日志记录实际参数；ui.js 参数卡片新增 prompt_text 芯片（空（ref_free））；tts.GPTSoVITSAdapter 只要调用方传入 seed 就送 api.py→torch.manual_seed（生产长章随之送全书 seed，种子试听用 override seed），seed=None 才不带；index.html 缓存号升 ui.js?v=20261231h15。未改 GPT 批量找种子弹窗及其独立 gptseed 配置（仍 0.92/0.98/50 + prompt_text=输入文本），未改 Qwen3 路径与生产 SOVITS_* 默认值。（2026-12-31 后续 TTS-015 取代：用户明确正式生成必须用 0.92/0.98/50，种子试听与正式生成统一锁定到 0.92/0.98/50/1.0 并沿用参考文本条件快照；TTS-014 中统一到 1.0/1.0/15/ref_free 的口径作废，生产长章送全书 seed 等其余有效改动保留。）
+
+**已验证事实**
+
+- 运行配置实际值：config.SOVITS_TOP_K=15、SOVITS_TOP_P=1.0、SOVITS_TEMPERATURE=1.0、SOVITS_SPEED=1.0、SOVITS_SAMPLE_STEPS=8、SOVITS_CFG_RATE=0.0、SOVITS_TEXT_LANGUAGE=all_zh、SOVITS_REF_LANGUAGE=zh、SOVITS_REF_TEXT=''、SOVITS_CUT_PUNC=''；页面卡片显示与之一致。
+- 修复前证据：.cache/gptseed/config.json 不存在，gptseed.load_config()['params'] 默认 T0.92/top_p0.98/top_k50/speed1.0；05:24–05:35 的种子试听日志带 T=0.92/p=0.98/k=50 且 prompt_text=试听文本（57字）；05:40:17–05:43:38 的第2467章 15 条生产 POST 在 sovits-api.log 无 [seed] 行（最后一条 [seed] 是 05:35:42 的 731942151）。
+- 声纹余弦（SV(CPU)，对 .cache/sovits_refs/ref_0de8a664f20d1622.wav）：旧种子试听 aud_944942b4915f_731942151.wav=0.7171；第2467章 15 条生产段均值 0.7345（min 0.7203，max 0.7474），确实与试听不同。
+- 离线验证 work/gptseed_debug/seed_audition_validate_20261231.py 输出 VALIDATION OK：_run_seed_audition 对 fake sovits 的 overrides = temperature 1.0/top_p 1.0/top_k 15/speed 1.0/sample_steps 8/cfg_rate 0.0/prompt_text ''/prompt_language zh/text_language all_zh/cut_punc ''/seed 731942151；用真实 GPTSoVITSAdapter.synth 拦截 requests.post：带 overrides 与生产无 overrides（seed=731942151）两种请求体均含 seed=731942151、top_k 15、top_p 1.0、temperature 1.0、speed 1.0、sample_steps 8、cfg_rate 0.0、prompt_text ''、text_language all_zh，refer_wav_path 均为 .cache/sovits_refs/ref_0de8a664f20d1622.wav；seed=None 时不带 seed 字段。
+- 静态检查：app/server.py、app/tts.py py_compile 通过；node --check app/static/ui.js 通过；index.html 版本 ui.js?v=20261231h15；ui.js 含 prompt_text 芯片与「空（ref_free）」。
+- 未重启 8503 网页服务、未跑真实 GPT-SoVITS 推理端到端；当前 8503 进程仍加载旧 server.py/tts.py。
+- 重启与真实验证（2026-12-31 06:03）：经 WMI 无注入执行 重启网页.bat 后 8503 恢复；POST /api/book/色库全书(331)_f68d8a0c/seed/audition {text:62字参考文本, seeds:[731942151]} 返回 ok、14.02s，输出 work/色库全书(331)_f68d8a0c/audition/aud_6c51b0dbce01_731942151.wav（673038B）；app-2026-12-31.log 06:03:45 种子试听日志出现「固定参数 T=1.0 top_p=1.0 top_k=15 speed=1.0 steps=8 cfg_rate=0.0 text_language=all_zh prompt_text=空（ref_free）」；sovits-api.log 同时出现 [seed] torch seed=731942151 与 POST / 200。
+- 生产路径与种子试听一致性实测：用 GPTSoVITSAdapter().synth(同一62字文本, 同音色, seed=731942151)（无 overrides=生产调用方式，仅内存取回不写书籍目录）生成 work/gptseed_debug/prod_path_seed_731942151_24k.wav，与新的种子试听 wav 逐样本比对：24kHz 单声道 336480 帧（14.02s），最大差 1 个 16bit LSB、相关系数 1.000000；两次请求的 sovits-api.log 均出现 [seed] torch seed=731942151。说明修复后试听与生产长章同参数、同参考模式、同 seed 时输出实质相同（仅 1 LSB 抖动）。
+- 声纹余弦仅作参考：新试听（ref_free+T1/p1/k15+seed731942151）对参考 0.701；旧试听（0.92/0.98/50+62字 prompt_text）0.7171；第2467章旧缓存 15 段均值 0.7345——单条余弦受文本/种子噪声影响，不能据此单独排名；一致性以同文本同 seed 输出逐样本对比（相关 1.000000）为准。
+
+**踩坑与避免**
+
+- 现象：主页面固定参数卡片写 T1/p1/k15、种子试听与手动测试按此固定，但种子试听与长章音色明显不同
+  - 原因：种子试听 GPT 分支读 gptseed 独立参数（0.92/0.98/50）且把试听文本当 prompt_text（退出 ref_free）；生产长章用 config.SOVITS_*（1/1/15，SOVITS_REF_TEXT 空 → ref_free）；两套参数与参考模式都不同
+  - 避免：种子试听、手动测试与生产长章统一用同一组 config.SOVITS_* 与 SOVITS_REF_TEXT（ref_free）；GPT 批量找种子保留自己的独立 gptseed 配置，不要混用
+- 现象：已选全书固定种子 731942151，但 GPT-SoVITS 长章合成日志没有 [seed] 行，种子未生效
+  - 原因：GPTSoVITSAdapter 旧逻辑只在 overrides 含 seed/send_seed 时把 seed 送给 api.py；生产调用无 overrides 时 seed 被丢弃
+  - 避免：调用方传入 seed（生产 book_seed / 试听）就送 api.py→torch.manual_seed，seed=None 才不带 seed
+- 现象：修复后旧的已合成章节听感仍是旧逻辑结果
+  - 原因：段缓存 key 已含种子 731942151，旧段 wav 已在缓存里，缓存命中不会重合成
+  - 避免：对需要验证的章节点重合成（force=True 绕过段缓存）或换种子/清对应段缓存后重新合成；新合成章节自动按固定 seed 送 api.py
+
+**不要重复做（do_not_redo）**
+
+- 不要改 GPT 批量找种子弹窗的独立配置与默认候选值（0.92/0.98/50 + prompt_text=输入文本），那是独立链路。
+- 不要把种子试听改成 prompt_text=试听文本 的非 ref_free 模式（与生产长章不一致）。
+- 不要改生产 config.SOVITS_* 默认值与 SOVITS_REF_TEXT（仍 ref_free）。
+- 不要动 Qwen3 试听/合成路径与 9B 标注。
+
+**尝试与方案/实际改动**
+
+- 2026-12-31 [kept] 意图：核对主页面「手动生成固定参数」卡片是否真被种子试听与生产长章使用，并消除试听与长章音色差异；实际：查 config/gptseed/server/tts 代码与 logs/app-*.log、sovits-api.log、gptseed latest.json、当前书 seed.json/voice.json；用 SV 计算旧试听与第2467章 15 段的声纹余弦；修改 server._run_seed_audition sovits 分支改为 config.SOVITS_* + SOVITS_REF_TEXT；tts.GPTSoVITSAdapter 统一送 seed；ui.js 卡片补 prompt_text 芯片；更新验证脚本并实跑；结果：py_compile/node --check 与验证脚本通过；旧试听 0.7171 vs 生产段均值 0.7345；试听与生产请求体已统一；待重启 8503 与 F5 后用 731942151 重新试听并重合成第2467章确认
+
+**涉及文件（仓库相对路径）**
+
+- `app/server.py`
+- `app/tts.py`
+- `app/static/ui.js`
+- `app/static/index.html`
+- `docs/ledger/ledger.json`
+- `docs/ledger/LEDGER.md`
+- `work/gptseed_debug/seed_audition_validate_20261231.py`
+- `work/gptseed_debug/compare_old_audition_vs_prod_cos.py`
+
+**备份位置**
+
+- `BAK-20261231-SEEDAUDIOFIX`：`.cache/bak/seed_audition_fixed_params_20261231/`（local-cache）— app_server.py、app_static_ui.js、app_static_index.html、docs_ledger_ledger.json、docs_ledger_LEDGER.md、旧 seed_audition_validate_20261231.py、ledger.json.bak-tts014；备注：本机 .cache 备份，不跨机
+
+**验证记录**
+
+- 2026-12-31 [verified] 方法：py_compile app/server.py app/tts.py；node --check app/static/ui.js；运行 work/gptseed_debug/seed_audition_validate_20261231.py（fake adapter + 拦截 tts.requests.post 检查真实请求体）；SV 余弦对比现有旧试听与第2467章 15 段；结果：VALIDATION OK；种子试听与生产请求体均为 T1.0/p1.0/k15/speed1.0/steps8/cfg0.0/prompt_text ''/all_zh/seed=731942151，refer_wav 同一缓存；旧试听 0.7171 vs 生产均值 0.7345
+- 2026-12-31 [未执行] 方法：重启 8503 后 F5，种子试听 731942151 重新生成一条并核对 app 日志的固定参数行与 sovits-api.log 的 [seed] 行；对第2467章点重合成后复查 [seed]；结果：未执行（等待用户重启网页服务并确认）
+- 2026-12-31 [verified] 方法：WMI 重启 8503 后调用真实 /seed/audition（种子 731942151、62字参考文本）并查 app-2026-12-31.log、sovits-api.log；用生产调用方式 GPTSoVITSAdapter().synth(同文本, seed=731942151) 取回音频，与试听 wav 做逐样本对比（GPT-SoVITS venv numpy）；结果：试听 14.02s；日志固定参数行 T=1.0/top_p=1.0/top_k=15/speed=1.0/steps=8/cfg_rate=0.0/all_zh/prompt_text=空（ref_free）；生产路径与试听同文本同 seed 输出 336480 帧、maxdiff=1 LSB、corr=1.000000；两次 POST 日志均 [seed] torch seed=731942151
+
+**未解决项**
+
+- 第2467章 15 条段缓存是旧逻辑（未送 seed）生成的，缓存 key 已含 731942151，不会自动重算
+  - 影响：不点重合成或清缓存则旧章节听感不变
+  - 下一步：在网页对第2467章点重合成（force=True），sovits-api.log 应出现 15 条 [seed] torch seed=731942151；再与新试听 aud_6c51b0dbce01_731942151.wav 对比听感
+- 8503 网页已重启并加载 ui.js?v=20261231h15，但用户浏览器需要 F5 才能看到新参数卡片与播放器修复
+  - 影响：未 F5 时页面仍是旧前端缓存
+  - 下一步：用户按 F5（或 Ctrl+F5）刷新页面后，在「手动生成固定参数」卡片确认新增 prompt_text 空（ref_free）芯片，并试听 731942151
+
+**相关链接**
+
+- [验证脚本](work/gptseed_debug/seed_audition_validate_20261231.py)
+- [声纹对比脚本](work/gptseed_debug/compare_old_audition_vs_prod_cos.py)
+- [参数矩阵对照](out/参数矩阵对照/参数矩阵.csv)
+
+---
+
+<a id="tts-015"></a>
+### TTS-015 · GPT 种子试听与正式生成统一锁定 0.92/0.98/50/1.0，每书保存选种子时的参考样本/参考文本条件快照
+
+- 状态：**verified** ｜ 类型：`decision` ｜ 范围：TTS、GPT-SoVITS、gptseed、正式生成、采样参数、参考文本、条件快照、缓存键
+- 首次记录：2026-12-31 ｜ 最后验证：2026-12-31
+- 标签：TTS、GPT-SoVITS、采样参数锁定、参考文本、条件快照、缓存签名、长章、不换seed
+- 摘要：用户明确：正式生成必须使用找到种子 731942151 时的测试配置 temperature=0.92、top_p=0.98、top_k=50，不能使用当前生产写死的 temperature=1、top_p=1、top_k=15；批量找种子是在完整生成配置下筛音色，只保存种子却换配置会失去筛选条件对应关系。修复：config.py 将 SOVITS_TEMPERATURE/TOP_P/TOP_K/SPEED 锁定为 0.92/0.98/50/1.0（不再读环境变量改档）；gptseed.LOCKED_PARAMS 直接取自 config.SOVITS_*，normalize_params 拒绝改档与 Qwen3 专属键，弹窗 ② 输入框只读并去掉保存按钮；新增 gptseed.production_conditions(bid)/save_seed_conditions/latest_seed_job/conditions_signature：选种子时把试听用参考样本、参考文本（prompt_text）、锁定参数、语言与步数写入 work/<bid>/gptseed/conditions.json，服务重启后可从 latest.json 恢复；旧书无快照时回退最近一次同参考样本的 GPT 找种子任务；当前书 色库全书(331)_f68d8a0c 已按种子 731942151 与任务 d748c805 落盘快照（62 字参考文本 + 少妇白洁001_3到18秒.mp3）。synth.py 正式合成通过 _prod_overrides 传锁定参数与本书参考文本（长章朗读正文仍按章节文本），并把条件签名加入 seg_key/line_key/章节标记，旧参数/旧参考文本的 wav/live/章节标记自动失效不误复用；Qwen3-TTS 链路签名保持空串，缓存键与行为不变。server.py 手动种子试听与选种子接口同步使用同一条件快照；tts.py 仅更新注释。
+
+**已验证事实**
+
+- 锁定值实测：config.SOVITS_TEMPERATURE=0.92、SOVITS_TOP_P=0.98、SOVITS_TOP_K=50、SOVITS_SPEED=1.0；gptseed.load_config()['params']={temperature:0.92, top_p:0.98, top_k:50, speed:1.0}；normalize_params({temperature:1.0}) 抛 ValueError 拒绝改档。
+- 当前书快照实测：work/色库全书(331)_f68d8a0c/gptseed/conditions.json 已生成，source=seed_conditions、selected_seed=731942151、job_id=d748c805、ref_sample_rel=少妇白洁001_3到18秒.mp3、ref_text 62 字、T/p/k/speed=0.92/0.98/50/1.0；旧 latest.json 无 kind 字段导致恢复路径曾返回空，已补 latest_seed_job 回退磁盘 latest.json。
+- 正式合成请求体实测（mock tts.requests.post 捕获，不启动服务）：adapter.synth 发送 temperature=0.92、top_p=0.98、top_k=50、speed=1.0、sample_steps=8、cfg_rate=0.0、seed=731942151、prompt_language=zh、text_language=all_zh；prompt_text 与 62 字快照一致；text 字段为长章正文『测试长章正文一段。』；refer_wav_path=.cache/sovits_refs/ref_0de8a664f20d1622.wav（本书生产音色缓存）。
+- GPT 批量找种子与手动种子试听 overrides 实测：两者均发送 temperature=0.92、top_p=0.98、top_k=50、speed=1.0、sample_steps=8、cfg_rate=0.0、seed=731942151；正式合成/批量找种子/手动试听三方参数一致；批量任务 prompt_text 62 字与快照一致。
+- 缓存失效实测：色库全书旧章节标记 synth/ch2467.json 无 cond_sig，load_marker 现在返回 None；sovits 条件签名 aed822af93 进入 seg_key/line_key/章节标记，旧参数生成的 wav/live 不会命中。
+- 语法检查：py_compile config.py gptseed.py synth.py tts.py server.py 通过；node --check app/static/ui.js 通过；index.html 当前静态版本 ui.js?v=20261231h15（工作期间外部曾更新版本号，未回退）。
+- 外部并发条目 TTS-014 曾把种子试听统一到 1.0/1.0/15/ref_free；本轮按用户最新明确指令覆盖为统一 0.92/0.98/50/1.0 + 参考文本快照，TTS-014 标 obsolete；其生产长章送全书 seed 的改动保留。
+
+**踩坑与避免**
+
+- 现象：种子是在 0.92/0.98/50 下筛出来的，正式合成却用 1.0/1.0/15 且参考文本为空，音色/语气对应关系失真
+  - 原因：生产 config.SOVITS_* 与 GPT 找种子参数分离，正式合成未传每书参考文本
+  - 避免：生产与找种子共用 config.SOVITS_* 锁定值；正式合成读 production_conditions 传锁定参数与参考文本；不再把参数拆成两套
+- 现象：换生产参数后旧 wav/live/章节标记仍被复用，看似改了配置实际播的是旧音频
+  - 原因：缓存键只含 text/voice/seed/emotion，不含生成条件
+  - 避免：sovits 链路把条件签名并入 seg_key/line_key 与 marker.cond_sig；Qwen3 签名留空保持原缓存
+- 现象：服务重启后选种子无法保存条件快照
+  - 原因：latest.json 的 public_job 不含 kind 字段，latest_job 读盘校验 kind 失败
+  - 避免：用 latest_seed_job 回退读取 latest.json 的种子任务记录
+
+**不要重复做（do_not_redo）**
+
+- 不要把正式 GPT 采样参数改回 1.0/1.0/15 或把两者拆成两套；锁定值为 0.92/0.98/50/1.0。
+- 不要把参考文本设成空 ref_free 来跑已选 GPT 种子；正式合成与种子试听应沿用同一参考文本快照，但长章朗读正文仍按章节文本。
+- 不要删除条件签名，否则旧参数缓存会被误命中。
+- 不要改动 Qwen3-TTS 的缓存键与参数链路；本次只影响 GPT-SoVITS。
+
+**尝试与方案/实际改动**
+
+- 2026-12-31 [kept] 意图：把 GPT 找种子/手动种子试听/正式生成三方统一到 0.92/0.98/50 与同一参考文本条件；实际：config.py 锁定参数；gptseed 锁定 normalize_params 并新增条件快照/签名；synth 正式合成传 overrides 并把条件签名加入缓存键与章节标记；server 选种子保存快照且手动试听读快照；ui.js 禁用参数输入；为当前书落盘条件快照；更新文档与台账；mock 请求体验证三方参数；结果：三方请求参数与参考文本实测一致；旧章节标记/旧缓存因签名变化自动失效；未启动服务、未跑真实网页与真实 GPT 推理
+
+**涉及文件（仓库相对路径）**
+
+- `app/config.py`
+- `app/gptseed.py`
+- `app/synth.py`
+- `app/tts.py`
+- `app/server.py`
+- `app/static/ui.js`
+- `app/static/index.html`
+- `work/色库全书(331)_f68d8a0c/gptseed/conditions.json`
+- `docs/GPT批量找种子使用说明.md`
+- `docs/ledger/ledger.json`
+
+**备份位置**
+
+- `BAK-20261231-GPT-COND-LOCK`：`.cache/bak/gpt_cond_lock_20261231/`（local-cache）— 修改前 app/config.py、app/gptseed.py、app/synth.py、app/tts.py、app/server.py、app/static/ui.js、app/static/index.html、docs/GPT批量找种子使用说明.md、docs/ledger/ledger.json、docs/ledger/LEDGER.md 副本；conditions.json 此前不存在；备注：仅本机有效；conditions.json 为新文件无覆盖
+
+**验证记录**
+
+- 2026-12-31 [partial] 方法：py_compile + node --check；离线读取 config/gptseed/synth 条件；mock tts.requests.post 捕获正式 adapter.synth 请求体；离线调用 gptseed._build_overrides 与 server._run_seed_audition（mock adapter）比较三方 overrides；检查旧章节标记 load_marker 结果；结果：三方请求体 temperature=0.92、top_p=0.98、top_k=50、speed=1.0、sample_steps=8、cfg_rate=0.0、seed=731942151 一致；正式合成 prompt_text=62 字快照且朗读正文仍为章节文本；旧章节标记失效。未启动/重启 8503 服务，未跑真实网页与真实 GPT 推理。
+
+**未解决项**
+
+- 未重启 8503 服务，未在真实网页跑一次正式合成与 GPT 种子试听端到端
+  - 影响：请求体与条件逻辑已验证，但页面缓存版本与真实推理结果待用户本机确认
+  - 下一步：用户重启 8503 服务并刷新页面后，确认 GPT 弹窗参数只读为 0.92/0.98/50/1.0；用种子 731942151 试听一次；再正式合成章节确认日志/请求为同参数同参考文本且长章正文按章节文本
+
+**相关链接**
+
+- [GPT 批量找种子使用说明](docs/GPT批量找种子使用说明.md)
+- [相关条目 TTS-014](docs/ledger/LEDGER.md)
 
 ---
 

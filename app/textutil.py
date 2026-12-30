@@ -5,6 +5,9 @@ import unicodedata
 _END = "。！？!?…"
 _CLOSE = "”’」』\"'）)】》"
 _SECONDARY = "，、；：,;:"
+# GPT 专用模式的自然停顿标点集：与 9B 模式 800~1000 字长条口径隔离，
+# 在原有句末/分句标点基础上明确纳入半角句点、半角冒号、全角冒号和省略号。
+GPT_PAUSE_PUNCT = "。！？!?；;，,、：:.…"
 
 
 def read_text_file(path: str) -> str:
@@ -212,6 +215,78 @@ def split_clauses(text: str) -> list[str]:
         i += 1
     if buf.strip():
         out.append(buf.strip())
+    return out
+
+
+def split_gpt_clauses(text: str) -> list[str]:
+    """GPT 模式自然停顿切分：统一识别句末/分句标点及半角句点、半角冒号、全角冒号、省略号。
+    逐字符扫描并保留原始字符（包括引号/空白）；连续半角点号（如 ...）和连续省略号作为一个停顿单元；
+    半角句点位于两个数字之间（小数点/版本号）时不断开，避免把 2.73 切成两条。"""
+    out: list[str] = []
+    buf: list[str] = []
+    i, n = 0, len(text or "")
+    while i < n:
+        ch = text[i]
+        buf.append(ch)
+        pause = False
+        if ch == "\n":
+            pause = True
+        elif ch == ".":
+            prev = text[i - 1] if i > 0 else ""
+            nxt = text[i + 1] if i + 1 < n else ""
+            if not (prev.isdigit() and nxt.isdigit()):
+                while i + 1 < n and text[i + 1] == ".":
+                    i += 1
+                    buf.append(text[i])
+                pause = True
+        elif ch == "…":
+            while i + 1 < n and text[i + 1] in "….":
+                i += 1
+                buf.append(text[i])
+            pause = True
+        elif ch in "。！？!?；;，,、：:":
+            pause = True
+        if pause:
+            while i + 1 < n and text[i + 1] in _CLOSE:
+                i += 1
+                buf.append(text[i])
+            out.append("".join(buf))
+            buf = []
+        i += 1
+    if buf:
+        out.append("".join(buf))
+    return out
+
+
+def split_gpt_natural(text: str, max_len: int) -> list[str]:
+    """GPT 适配器 170 字硬上限兜底：按统一自然停顿标点切块，单块超限才硬切。
+    未触发硬切时各块按原顺序拼接等于原文（仅去掉首尾空白），不改字、不删字。"""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    limit = max(1, int(max_len))
+    if len(raw) <= limit:
+        return [raw]
+    chunks: list[str] = []
+    buf = ""
+    for p in split_gpt_clauses(raw):
+        if buf and len(buf) + len(p) > limit:
+            chunks.append(buf)
+            buf = p
+        else:
+            buf += p
+    if buf:
+        chunks.append(buf)
+    out: list[str] = []
+    for c in chunks:
+        if len(c) <= limit:
+            out.append(c)
+        else:
+            while len(c) > limit:
+                out.append(c[:limit])
+                c = c[limit:]
+            if c:
+                out.append(c)
     return out
 
 

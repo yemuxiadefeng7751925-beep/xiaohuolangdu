@@ -33,7 +33,9 @@ CREATE_NO_WINDOW = 0x08000000
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 
 LLM_PORT = urlparse(config.LLM_BASE_URL).port or 8686
-TTS_PORT = urlparse(config.SPEECHCPP_BASE_URL).port or 9967
+TTS_PORT_QWEN3 = urlparse(config.SPEECHCPP_BASE_URL).port or 9967
+TTS_PORT_SOVITS = urlparse(config.SOVITS_BASE_URL).port or 9968
+TTS_PORT = TTS_PORT_SOVITS if config.tts_engine() == "sovits" else TTS_PORT_QWEN3
 
 
 # ---------------- 子进程随主进程退出（Windows 作业对象） ----------------
@@ -617,22 +619,69 @@ class LLMService(_Service):
 
 
 # ---------------- Qwen3-TTS GGUF（speech.cpp）----------------
+def _sovits_ref_audio() -> Path:
+    """GPT-SoVITS 启动参数里的默认参考音频（仅作启动加载校验；每次合成请求都会带 refer_wav_path）。
+    GPT 找种子的参考样本已跟随本书生产音色、不再有独立选择；此处优先生产默认 SOVITS_REF_AUDIO，
+    其次样本目录默认克隆音色，最后样本目录扫描到的第一个受支持音频。"""
+    p = config.SOVITS_REF_AUDIO
+    if p.is_file():
+        return p
+    try:
+        v = config.default_clone_voice()
+        if config.is_clone_voice(v):
+            q = config.SAMPLE_DIR / config.clone_voice_rel(v)
+            if q.is_file():
+                return q
+        if config.SAMPLE_DIR.is_dir():
+            for q in sorted(config.SAMPLE_DIR.rglob("*")):
+                if q.is_file() and q.suffix.lower() in config.SAMPLE_AUDIO_EXTS:
+                    return q
+    except Exception as e:
+        log.warning(f"读取样本目录参考音频失败，回退生产默认参考音频：{e}")
+    return p
+
+
 class TTSService(_Service):
     name = "tts"
-    label = "语音服务 Qwen3-TTS"
-    port = TTS_PORT
-    exe_name = "speech.exe"
-    log_file = "speechcpp-serve.log"
     health_timeout = 1.2
+
+    @property
+    def _is_sovits(self) -> bool:
+        return config.tts_engine() == "sovits"
+
+    @property
+    def label(self) -> str:
+        return "语音服务 GPT-SoVITS 克隆" if self._is_sovits else "语音服务 Qwen3-TTS"
+
+    @property
+    def port(self) -> int:
+        return TTS_PORT_SOVITS if self._is_sovits else TTS_PORT_QWEN3
+
+    @property
+    def exe_name(self) -> str:
+        return "python.exe" if self._is_sovits else "speech.exe"
+
+    @property
+    def log_file(self) -> str:
+        return "sovits-api.log" if self._is_sovits else "speechcpp-serve.log"
 
     def __init__(self):
         super().__init__()
-        self.cur_model = config.SPEECHCPP_MODEL
+        self.cur_model = config.SOVITS_VITS_MODEL.name if self._is_sovits else config.SPEECHCPP_MODEL
 
     def _health_url(self) -> str:
-        return config.SPEECHCPP_BASE_URL.rstrip("/") + "/health"
+        base = config.SOVITS_BASE_URL if self._is_sovits else config.SPEECHCPP_BASE_URL
+        return base.rstrip("/") + "/health"
+
+    def _model_arg(self, cmd: list[str]) -> str:
+        return str(config.SOVITS_API_PY) if self._is_sovits else super()._model_arg(cmd)
 
     def list_models(self) -> list[dict]:
+        if self._is_sovits:
+            mp = config.SOVITS_VITS_MODEL
+            return [{"name": mp.name, "label": "GPT-SoVITS v2ProPlus · 样本克隆",
+                     "size_mb": round(mp.stat().st_size / 1048576) if mp.exists() else 0,
+                     "exists": mp.exists()}]
         out = []
         d = config.SPEECHCPP_MODEL_DIR
         if d.exists():
@@ -642,12 +691,40 @@ class TTSService(_Service):
         return out
 
     def _model_info(self) -> dict:
-        return {"model": self.cur_model, "models": self.list_models(), "exe": str(config.SPEECHCPP_EXE)}
+        if self._is_sovits:
+            return {"model": self.cur_model, "models": self.list_models(),
+                    "exe": str(config.SOVITS_PYTHON), "engine": "sovits"}
+        return {"model": self.cur_model, "models": self.list_models(),
+                "exe": str(config.SPEECHCPP_EXE), "engine": "qwen3"}
 
     def _build(self, model: str | None) -> tuple[list[str], Path]:
+        if self._is_sovits:
+            if not config.SOVITS_PYTHON.is_file():
+                raise RuntimeError(f"找不到 GPT-SoVITS Python：{config.SOVITS_PYTHON}")
+            if not config.SOVITS_API_PY.is_file():
+                raise RuntimeError(f"找不到 GPT-SoVITS 服务脚本：{config.SOVITS_API_PY}")
+            ref_audio = _sovits_ref_audio()
+            for label, p in (("GPT 权重", config.SOVITS_GPT_MODEL),
+                             ("SoVITS 权重", config.SOVITS_VITS_MODEL),
+                             ("参考音频", ref_audio)):
+                if not p.is_file():
+                    raise RuntimeError(f"找不到{label}：{p}")
+            self.cur_model = config.SOVITS_VITS_MODEL.name
+            # api.py 启动时直接加载权重并设置默认参考音频；-d cuda 保证全 GPU 推理
+            cmd = [str(config.SOVITS_PYTHON), str(config.SOVITS_API_PY),
+                   "-s", str(config.SOVITS_VITS_MODEL), "-g", str(config.SOVITS_GPT_MODEL),
+                   "-dr", str(ref_audio), "-dt", config.SOVITS_REF_TEXT,
+                   "-dl", config.SOVITS_REF_LANGUAGE,
+                   "-d", "cuda", "-a", "127.0.0.1", "-p", str(self.port),
+                   "-cp", config.SOVITS_CUT_PUNC]
+            # api.py 与 sv.py 均按 os.getcwd() 构造 sys.path，cwd 必须是 SOVITS_ROOT
+            return cmd, config.SOVITS_ROOT
         name = model or self.cur_model or config.SPEECHCPP_MODEL
-        # 允许传完整路径或文件名
+        # 允许传完整路径或文件名；从 sovits 切回 qwen3 时 cur_model 可能是 .pth，回退默认 GGUF
         mp = Path(name) if Path(name).is_absolute() else config.SPEECHCPP_MODEL_DIR / name
+        if not mp.exists() or mp.suffix.lower() != ".gguf":
+            name = config.SPEECHCPP_MODEL
+            mp = config.SPEECHCPP_MODEL_DIR / name
         if not mp.exists():
             raise RuntimeError(f"模型文件不存在：{mp}")
         self.cur_model = mp.name

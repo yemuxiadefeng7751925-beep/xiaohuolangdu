@@ -298,3 +298,11 @@ I:\novel_reader_lite\
 - 已记录：`METHOD-001` 多格式统一解析方法论（TXT/EPUB/CHM 标准/CHM 书库模板/CHM 模板化导航画像，10 阶段：识别→目录层级→索引→目录页剔除→标题恢复→正文读取→分页渲染→状态保留→验证→沉淀）；`CHM-001~007`（模板化 CHM 结构坑、269 9906→9761 临时映射与验证、逐层懒加载性能、331/雷云保护边界、通用自动解析暂停项、269 第6204~6213章标题恢复修正与误判撤销、269 第417/418章尖括号标题恢复）；`ENV-001` 跨平台交接；`CONSTRAINT-001~006`（源 CHM 只读、331/雷云成品保护、固定 seed/音色/800 字规则、备份原子替换、逐层分页验收、手工映射非长期方案）。
 - 当前状态：269 仍使用 `app/parsers/chm_dir_names.json` 单本临时映射；通用自动提取中文目录名暂停（未实现），不得把它当通用能力或复制给新 CHM；恢复前先读 `CHM-005` 与 `METHOD-001` 并用新同型 CHM fixture 验证。
 - 本台账与 README/源码互补，不替代源 CHM 只读、固定 seed、音色一致与长条 800 字等既定约束。
+
+## GPT 模式显存治理落地（2026-12-30/31 实测）
+
+- **字数—显存需求表（GTX 1080 8G，cudaMallocAsync）**：150 字峰值 7248MiB（alloc 4473 / resv 5376）、164 字峰值 7787MiB（4660 / 5920，余 405MiB）、200 字峰值 8013MiB（5017 / 6432，余 179MiB，不安全）。生产 GPT 切段 100~150 字，硬上限 `SOVITS_MAX_CHARS=170`；200 字被预检 HTTP 413 拦截。
+- **动态控制**：`GPT-SoVITS/api.py` 默认 `backend:cudaMallocAsync`，新增 `_vram_plan` / `_vram_preflight`（按当前占用 + 1950MB 非 PyTorch 开销预估峰值，留 150MB 余量；不足先 trim 再判，仍不足 507）、每请求 `reset_peak_memory_stats`、`/debug/plan?chars=`、`/debug/trim`、`/debug/alloc`、`/debug/mem`。
+- **请求后释放与残留**：`empty_cache`/trim 后 `reserved≈allocated+0~400MB`（`inactive_split=0`）；热态 4.8GB = 活张量 2.7GB + 非 PyTorch 工作区/上下文约 1.1GB + 其他进程 0.7GB。停 TTS 进程后整卡 4934→503MiB，冷启动回到 3137~3248MiB。`app/server.py` 新增 `TTS_IDLE_STOP_SEC=300` 空闲自动停 TTS 回收显存。空闲回收临时 12s 阈值实测：就绪 3137MiB→空闲后 stopped/528MiB，验证后已恢复默认 300s。
+- **网页 GPT 模式实测**：第 6 章 9/9 重新合成成功，音频 198.44s、用时 98s、逐请求 `[mem-plan]` 全通过、整卡峰值 6412MiB、结束回落 4791MiB；原文去换行后逐字一致、`emotion` 全空、`fallback_blocks=0`。原始数据 `work/sovits_limit_test/tier_results.jsonl`、`web_gpt_ch6_vram.csv`。
+- 详细记录见 `docs/小说朗读项目协作交流.md` 与台账 `TTS-005`。
