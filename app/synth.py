@@ -132,11 +132,15 @@ def invalidate_all_chapters(work: Path) -> int:
     return n
 
 
-def _synth_retry(adapter, text: str, voice: str, emotion: str, seed: int) -> bytes:
+def _synth_retry(adapter, text: str, voice: str, emotion: str, seed: int,
+                 overrides: dict | None = None) -> bytes:
     last: Exception | None = None
     for attempt in range(config.TTS_RETRIES + 1):
         try:
-            data = adapter.synth(text, voice, emotion, seed=seed)
+            if overrides:
+                data = adapter.synth(text, voice, emotion, seed=seed, overrides=overrides)
+            else:
+                data = adapter.synth(text, voice, emotion, seed=seed)
             if data and len(data) > 100:
                 return data
             last = TTSError("返回空音频")
