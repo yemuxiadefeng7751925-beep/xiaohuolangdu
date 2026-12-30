@@ -5,7 +5,8 @@ from . import chm, epub, txt
 from ..textutil import strip_promo_lines
 
 SUPPORTED = {".txt", ".epub", ".chm"}
-PARSER_VER = 2   # 2: 解析时清理整行推广链接/站点公告（新书与未标注的旧书自动重新解析）
+PARSER_VER = 3   # 3: 标准 CHM(.hhc) 保留原生 UL 树层级 cat（逐层浏览）；txt/EPUB 不变（2: 清理推广行）
+CHM_NAV_VER = 3  # 3: 模板标题恢复支持整行尖括号排版标题（< 二. 筠梦> → 二. 筠梦），不再被 _clean_title 剥空；其余同 2；只迁移无情绪稿的 CHM
 
 
 def parse_book(path: str | Path) -> dict:
@@ -28,4 +29,8 @@ def parse_book(path: str | Path) -> dict:
     chapters = [c for c in chapters if c["text"].strip()]
     for i, c in enumerate(chapters, 1):
         c["index"] = i
-    return {"title": title, "ext": ext, "chapters": chapters}
+    # 标准 CHM(.hhc) 的目录层级要严格对齐源树，文件夹内不再按标题前缀二次分组；带 src 的是书库模板 txt 页（按文件夹分组）
+    tree_group = True
+    if ext == ".chm":
+        tree_group = any(c.get("src") for c in chapters)
+    return {"title": title, "ext": ext, "chapters": chapters, "tree_group": tree_group}

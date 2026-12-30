@@ -182,7 +182,10 @@ def _html_to_text(frag: str) -> str:
     out: list[str] = []
 
     def walk(el) -> None:
-        tag = el.tag.split("}")[-1].lower() if isinstance(el.tag, str) else ""
+        if not isinstance(el.tag, str):
+            # 跳过注释节点本身（HTMLBuilder 的 HTMLBUILERPART0 注释），父级循环仍会补上它的 tail 正文
+            return
+        tag = el.tag.split("}")[-1].lower()
         if tag in _BLOCK_TAGS:
             out.append("\n")
         if el.text:
@@ -208,6 +211,46 @@ def _clean_title(s: str) -> str:
     s = _html.unescape(s).replace("\u3000", " ").replace("\xa0", " ")
     s = re.sub(r"[\u200b-\u200f\u2028\u2029]", "", s)
     return re.sub(r"\s+", " ", s).strip()
+
+
+_TEMPLATE_JUNK_RE = re.compile(r"^(?:>+|(?:HTMLBUILERPART0)+)$", re.I)
+
+
+def _is_template_junk(s: str) -> bool:
+    """模板化 CHM 页里的导航碎片/空壳行（>>>、HTMLBUILERPART0）：不能当标题或正文。
+    注意不能先走 _clean_title：正文里像“< 二. 筠梦>”这样带尖括号的标题会被当成标签剥空。"""
+    t = re.sub(r"\s+", " ", (s or "").replace("\u3000", " ").replace("\xa0", " ")).strip()
+    return (not t) or bool(_TEMPLATE_JUNK_RE.fullmatch(t))
+
+
+_ANGLE_HEADING_RE = re.compile(r"^<\s*([^<>]+?)\s*>$")
+_TAG_LIKE_RE = re.compile(r"^/?[A-Za-z][A-Za-z0-9:-]*(?:\s[^<>]*)?/?$")
+
+
+def _clean_heading_line(s: str) -> str:
+    """模板化 CHM 正文首行标题清洗：整行被一对尖括号包住的排版标题（如 < 二. 筠梦>）
+    只脱掉最外层装饰括号，保留中间标题文字；不能直接走 _clean_title 的 <[^>]+> 删除，
+    否则整行会被剥空成空标题。行内夹杂尖括号（如“阿宾系列( 68 )~三个好友 < 一.Candy >”）
+    以及真正的 HTML 标签仍沿用 _clean_title 旧逻辑，不扩大改动范围。"""
+    raw = (s or "").strip()
+    m = _ANGLE_HEADING_RE.match(raw)
+    if m:
+        inner = m.group(1).strip()
+        # 文本来自 _html_to_text，正常不会再有标签；<br>/<font ...> 这类标签形态按旧逻辑处理。
+        if inner and not _TAG_LIKE_RE.match(inner):
+            inner = _html.unescape(inner).replace("\u3000", " ").replace("\xa0", " ")
+            return re.sub(r"\s+", " ", inner).strip()
+    return _clean_title(s)
+
+
+def _looks_like_body_line(s: str) -> bool:
+    """模板页顶部居中行若是对白、呻吟或超长正文，不是标题，需沿用同目录上一章标题。"""
+    t = _clean_title(s)
+    if len(t) > 40:
+        return True
+    # 30 字以上且带成对引号/呻吟符号的，基本是正文对白（如“大师，你舒服点了吗？…”“啊┅┅…”），
+    # 零星短标题里的引号不受影响。
+    return len(t) >= 30 and (bool(re.search(r"[“”‘’「」『』\"]", t)) or "┅" in t)
 
 
 # ---------------- 书库模板（txt/ 页 + js/page.js） ----------------
@@ -392,14 +435,88 @@ def _page_title_from_html(raw: bytes) -> str:
     return ""
 
 
-def _parse_hhc(root: Path) -> list[dict]:
-    """标准 CHM：按 .hhc 目录顺序，把每个 htm/html 页面抽成章节；相邻超短页并入上一章。"""
+_HHC_TOK_RE = re.compile(r"<UL\s*>|</UL\s*>|<LI\s*>|<OBJECT\b[^>]*>.*?</OBJECT>", re.I | re.S)
+
+
+def _hhc_tree_entries(hhc: Path) -> list[tuple[str, str, tuple]]:
+    """解析 .hhc 的 UL/LI/OBJECT 嵌套：返回 [(Name, Local, 祖先文件夹名元组)]，保持原生树顺序。
+    Local 为空的对象是文件夹节点，其后的 <UL> 里的页面都归到该文件夹下（普通页面节点的 cat 为祖先目录）。"""
+    try:
+        s = _decode(hhc.read_bytes())
+    except OSError:
+        return []
+    out: list[tuple[str, str, tuple]] = []
+    stack: list[str | None] = []
+    pending_folder: str | None = None
+    for m in _HHC_TOK_RE.finditer(s):
+        tok = m.group(0)
+        head = tok[:3].upper()
+        if head == "<UL":
+            stack.append(pending_folder)
+            pending_folder = None
+            continue
+        if head == "</U":
+            if stack:
+                stack.pop()
+            pending_folder = None
+            continue
+        if head == "<LI":
+            continue
+        name = local = ""
+        for pm in _PARAM_TAG_RE.finditer(tok):
+            attrs = {}
+            for am in _ATTR_RE.finditer(pm.group(0)):
+                key = am.group(1).lower()
+                val = next((g for g in am.groups()[1:] if g is not None), "")
+                attrs[key] = val
+            k = (attrs.get("name") or "").lower()
+            if k == "name":
+                name = attrs.get("value") or ""
+            elif k == "local":
+                local = attrs.get("value") or ""
+        if not name and not local:
+            continue
+        local = local.strip()
+        if not local:
+            # 文件夹节点（Local 为空）：下一层 <UL> 的子节点都归到它下面
+            pending_folder = _clean_title(name) or "未命名目录"
+            continue
+        cat = tuple(x for x in stack if x)
+        out.append((_clean_title(name), local, cat))
+    return out
+
+
+_DIR_NAMES_FILE = Path(__file__).with_name("chm_dir_names.json")
+_dir_names_cache: dict | None = None
+
+
+def _dir_labels_for(src: Path) -> dict[str, str]:
+    """模板化 CHM（.hhc 节点名全是 ggz/页面代码）的文件夹中文显示名：{原文件夹链: 中文名}。
+    映射只用于显示路径/面包屑，不改页面内容；文件缺失或格式不对时返回空映射，保持旧行为。"""
+    global _dir_names_cache
+    if _dir_names_cache is None:
+        try:
+            raw = json.loads(_DIR_NAMES_FILE.read_text(encoding="utf-8"))
+            books = raw.get("books") if isinstance(raw, dict) else None
+            _dir_names_cache = {str(k).lower(): v for k, v in (books or {}).items() if isinstance(v, dict)}
+        except Exception:
+            _dir_names_cache = {}
+    return dict(_dir_names_cache.get(src.name.lower()) or {})
+
+
+def _parse_hhc(root: Path, dir_labels: dict[str, str] | None = None) -> list[dict]:
+    """标准 CHM：按 .hhc 原生树逐页展开，每章带祖先文件夹层级 cat（供前端逐层浏览）；相邻超短页并入上一章。
+    模板化 .hhc（所有页面节点 Name 都是 ggz、文件夹名是 H1/1001_03 这类代码）额外：
+    1) 用 chm_dir_names.json 把文件夹链映射成 GGZ/封面上的中文目录名；
+    2) 跳过 aaa/bbb/index 这类目录/封面/声明页，不把目录页当章节；
+    3) 清除 >>> / HTMLBUILERPART0 等模板碎片后，取正文真正标题行；对白/呻吟/超长正文页沿用同目录
+       上一章标题（超长首行仍并回上一章），不再把 >>> 或正文首句当章节名。"""
     hhcs = sorted(root.rglob("*.hhc"), key=lambda p: (-p.stat().st_size, str(p)))
     idx = _html_index(root)
-    order: list[tuple[str, Path]] = []      # (目录标题, 页面文件)
+    order: list[tuple[str, Path, tuple]] = []      # (目录标题, 页面文件, 祖先文件夹链)
     seen: set[str] = set()
     for hhc in hhcs[:1]:
-        for name, local in _hhc_entries(hhc):
+        for name, local, cat_tuple in _hhc_tree_entries(hhc):
             loc = unquote(local.split("#", 1)[0].split("?", 1)[0]).replace("\\", "/").lstrip("/")
             while loc.startswith("./"):
                 loc = loc[2:]
@@ -413,7 +530,7 @@ def _parse_hhc(root: Path) -> list[dict]:
             if p is None or key in seen:
                 continue
             seen.add(key)
-            order.append((name, p))
+            order.append((name, p, cat_tuple))
 
     if not order:
         # 没有 .hhc（或目录里没有页面链接）：退化为按文件名序遍历全部 html，跳过常见模板页
@@ -422,17 +539,80 @@ def _parse_hhc(root: Path) -> list[dict]:
             p = idx[key]
             if p.name.lower() in skip:
                 continue
-            order.append(("", p))
+            order.append(("", p, ()))
+
+    template_nav = False
+    if len(order) >= 3:
+        generic = sum(1 for name, _p, _cat in order if (name or "").strip().lower() in ("ggz", "new page 1"))
+        template_nav = generic >= len(order) * 0.9
+
+    # 同一父节点下的同名文件夹按出现顺序加后缀，保证 path 唯一且不合并原生树里的不同节点
+    child_names: dict[tuple, set] = {}
+    path_cache: dict[tuple, str] = {}
+
+    def folder_label(chain: tuple) -> str:
+        if not chain:
+            return ""
+        key = chain
+        if key in path_cache:
+            return path_cache[key]
+        parent = chain[:-1]
+        orig_base = str(chain[-1]).replace("/", "／").replace("\\", "／").strip() or "未命名目录"
+        mapped = (dir_labels or {}).get("/".join(str(x) for x in chain))
+        base = str(mapped).replace("/", "／").strip() if mapped else orig_base
+        used = child_names.setdefault(parent, set())
+        nm = base
+        k = 2
+        while nm in used:
+            nm = f"{base}（{k}）"
+            k += 1
+        used.add(nm)
+        path_cache[key] = nm
+        return nm
+
+    def cat_str(chain: tuple) -> str:
+        if not chain:
+            return ""
+        parts = [folder_label(chain[:i + 1]) for i in range(len(chain))]
+        return "/".join(x for x in parts if x)
 
     chapters: list[dict] = []
     pending_title, pending_text = "", ""
-    for name, p in order:
+    for name, p, cat_tuple in order:
         try:
             raw = p.read_bytes()
         except OSError:
             continue
         text = _html_to_text(_decode(raw))
         if len(text) < 20:
+            continue
+        if template_nav:
+            if p.name.lower() in ("aaa.htm", "bbb.htm", "index.htm"):
+                continue
+            lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            clean_lines = [ln for ln in lines if not _is_template_junk(ln)]
+            if not clean_lines:
+                continue
+            first = _clean_heading_line(clean_lines[0])
+            if re.fullmatch(r"目\s*录", first):
+                continue
+            # 只去掉模板标记 >>> 行，其余排版/空白保持不变
+            body = "\n".join(ln for ln in text.splitlines() if not re.fullmatch(r">+", ln.strip()))
+            cat = cat_str(cat_tuple)
+            prev = chapters[-1] if chapters and (chapters[-1].get("cat") or "") == cat else None
+            if _looks_like_body_line(first):
+                # 无独立标题的续页：超长首行仍并回上一章；短的对白/呻吟行保留独立章并沿用上一章标题
+                if len(first) > 40 and prev is not None:
+                    prev["text"] += "\n" + body
+                    continue
+                leaf = cat.rsplit("/", 1)[-1] if cat else "正文"
+                title = (prev or {}).get("title") or f"{leaf} 续篇"
+            else:
+                title = first
+            ch = {"index": len(chapters) + 1, "title": _clean_title(title)[:60], "text": body}
+            if cat:
+                ch["cat"] = cat
+            chapters.append(ch)
             continue
         title = name or _page_title_from_html(raw) or p.stem
         if len(text) < 200 and len(order) > 3:
@@ -447,7 +627,11 @@ def _parse_hhc(root: Path) -> list[dict]:
             pending_text = ""
             if not title:
                 title = pending_title
-        chapters.append({"index": len(chapters) + 1, "title": _clean_title(title)[:60], "text": text})
+        ch = {"index": len(chapters) + 1, "title": _clean_title(title)[:60], "text": text}
+        cat = cat_str(cat_tuple)
+        if cat:
+            ch["cat"] = cat
+        chapters.append(ch)
     if pending_text and chapters:
         chapters[-1]["text"] += "\n" + pending_text
     return chapters
@@ -481,7 +665,7 @@ def parse(path: str | Path) -> list[dict]:
             c["index"] = i
         return chapters
 
-    chapters = _parse_hhc(root)
+    chapters = _parse_hhc(root, dir_labels=_dir_labels_for(p))
     if not chapters:
         raise ValueError("CHM 里没有解析出正文")
     for i, c in enumerate(chapters, 1):
