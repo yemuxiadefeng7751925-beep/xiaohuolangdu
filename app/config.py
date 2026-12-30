@@ -77,7 +77,7 @@ LLM_MTP_ARGS = _env(
 )
 LLM_DENSE_ARGS = _env(
     "LLM_DENSE_ARGS",
-    "--fit on --fit-target 700 -c 8192 --spec-type ngram-cache",
+    "--fit on --fit-target 700 -c 8192 --spec-type ngram-simple --spec-ngram-simple-size-n 4 --spec-ngram-simple-size-m 32",
 )
 LLM_START_TIMEOUT = int(_env("LLM_START_TIMEOUT", "300"))
 LLM_CTX = int(_env("LLM_CTX", "8192"))
@@ -125,6 +125,12 @@ TTS_SAMPLE_RATE = 24000
 TTS_RETRIES = int(_env("TTS_RETRIES", "2"))
 # 单段触及时长上限（模型拖音/跑飞被 speech.cpp 硬截断）时，仅改文本重试，seed 始终固定
 TTS_TRUNC_RETRIES = int(_env("TTS_TRUNC_RETRIES", "2"))
+# 手动生成/全书合成固定采样口径（不传 ref_audio/speed；code_predictor 保持 speech.cpp 默认）
+TTS_FIXED_TEMPERATURE = float(_env("TTS_FIXED_TEMPERATURE", "0.92"))
+TTS_FIXED_TOP_P = float(_env("TTS_FIXED_TOP_P", "0.98"))
+TTS_FIXED_TOP_K = int(_env("TTS_FIXED_TOP_K", "50"))
+TTS_FIXED_REPETITION_PENALTY = float(_env("TTS_FIXED_REPETITION_PENALTY", "1.05"))
+TTS_FIXED_MAX_SECONDS = float(_env("TTS_FIXED_MAX_SECONDS", "60"))
 TTS_PITCH_GUARD = _env("TTS_PITCH_GUARD", "1").strip().lower() not in ("0", "false", "no", "off")
 TTS_PITCH_RANGE_FEMALE = (155.0, 265.0)   # 预置女声允许的中位基频范围（Hz）
 TTS_PITCH_RANGE_MALE = (70.0, 170.0)      # 预置男声允许的中位基频范围（Hz）

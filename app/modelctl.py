@@ -413,7 +413,7 @@ def llm_model_mode(model_path: str) -> str:
 def llm_mode_label(mode: str) -> str:
     if mode == "mtp":
         return "自动配置：MTP 投机解码 · 8K 上下文 · 留 2.4G 显存"
-    return "自动配置：8K 上下文 · ngram 投机 · 留 700M 显存"
+    return "自动配置：8K 上下文 · ngram-simple 投机（n=4 · m=32）"
 
 
 def llm_extra_args(model_path: str) -> list[str]:

@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import mimetypes
 import os
 import re
 import secrets
@@ -14,8 +15,9 @@ from pathlib import Path
 
 from fastapi import FastAPI, File, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
 
-from . import annotate, config, library, modelctl, pipeline, synth
+from . import annotate, config, library, modelctl, pipeline, quickseed, sampleprofile, synth
 from .parsers import chm as chm_parser
 from .jsonrepair import normalize_entries
 from .logging_setup import rotate_if_big, setup as setup_logging, tail_logs
@@ -42,6 +44,7 @@ library.start_background_scan()
 
 app = FastAPI(title="小说朗读")
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 @app.exception_handler(Exception)
@@ -247,6 +250,16 @@ def api_overview():
         "services": {"llm": modelctl.llm_service.status(), "tts": modelctl.tts_service.status()},
         "disk": _disk(), "tts_model": modelctl.tts_service.cur_model,
          "tts_model_label": config.SPEECHCPP_MODEL_LABELS.get(Path(str(modelctl.tts_service.cur_model or "")).name, modelctl.tts_service.cur_model),
+         "tts_fixed_params": {
+             "temperature": config.TTS_FIXED_TEMPERATURE,
+             "top_p": config.TTS_FIXED_TOP_P,
+             "top_k": config.TTS_FIXED_TOP_K,
+             "repetition_penalty": config.TTS_FIXED_REPETITION_PENALTY,
+             "max_seconds": config.TTS_FIXED_MAX_SECONDS,
+             "code_predictor": "默认",
+             "ref_audio": False,
+             "speed": False,
+         },
          "llm_model_path": modelctl.selected_llm_path(),
     }
 
@@ -562,7 +575,17 @@ def _run_seed_audition(bid: str, text: str, voice: str, seeds: list[int], adapte
                     items.append({"seed": seed, "error": f"语音服务启动失败：{msg}"})
                     continue
             try:
-                raw = synth._synth_retry(adapter, text, voice, config.DEFAULT_EMOTION, seed)
+                # 手动种子试听固定参数口径；不传 ref_audio/speed，code_predictor 使用引擎默认
+                raw = synth._synth_retry(
+                    adapter, text, voice, config.DEFAULT_EMOTION, seed,
+                    overrides={
+                        "temperature": config.TTS_FIXED_TEMPERATURE,
+                        "top_p": config.TTS_FIXED_TOP_P,
+                        "top_k": config.TTS_FIXED_TOP_K,
+                        "repetition_penalty": config.TTS_FIXED_REPETITION_PENALTY,
+                        "max_seconds": config.TTS_FIXED_MAX_SECONDS,
+                    },
+                )
             except Exception as e:
                 items.append({"seed": seed, "error": f"{type(e).__name__}: {e}"})
                 continue
@@ -588,6 +611,294 @@ def api_book_seed_audition_audio(bid: str, token: str, fname: str):
     if not p.exists():
         return _err("试听音频不存在", 404)
     return FileResponse(p, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+
+# ---------------- 快速找种子（样板音频 + 样板文本 + 当前小说测试文本，只变种子） ----------------
+def _qs_meta(bid: str) -> dict:
+    adapter = get_adapter()
+    voice = library.book_voice(bid)
+    model_file = Path(str(modelctl.tts_service.cur_model or config.SPEECHCPP_MODEL)).name
+    info = config.QWEN3_SPEAKERS.get(voice)
+    return {
+        "voice": voice,
+        "voice_label": info[0] if info else "",
+        "engine": adapter.name,
+        "model": model_file,
+        "model_label": config.SPEECHCPP_MODEL_LABELS.get(model_file, model_file),
+        "model_caps": adapter.model_caps(),
+    }
+
+
+@app.get("/api/seed/samples")
+def api_qs_samples():
+    return {"ok": True, "dir": str(quickseed.SAMPLES_DIR), "items": quickseed.list_samples()}
+
+
+@app.post("/api/seed/sample/upload")
+async def api_qs_sample_upload(file: UploadFile = File(...)):
+    """上传新的参考样板音频（保存到 样本/上传/，原文件不动）。"""
+    try:
+        data = await file.read()
+        if len(data) > 100 * 1024 * 1024:
+            return _err("样板音频不能超过 100 MB")
+        item = await asyncio.to_thread(quickseed.save_upload, file.filename or "sample", data)
+    except ValueError as e:
+        return _err(str(e))
+    except Exception as e:
+        logger.exception("上传样板失败")
+        return _err(f"上传样板失败：{type(e).__name__}: {e}", 500)
+    logger.info(f"上传样板 | {item['name']} | {item['size']} 字节")
+    return {"ok": True, "item": item, "items": quickseed.list_samples()}
+
+
+@app.post("/api/seed/sample/text")
+async def api_qs_sample_text(request: Request):
+    """登记/更新某个样板音频对应的样板文本（样板文本只读展示，用于校准样板语速）。"""
+    body = await request.json()
+    try:
+        m = quickseed.save_ref_text(str(body.get("sample") or ""), str(body.get("ref_text") or ""),
+                                    body.get("source") if "source" in body else None)
+    except (ValueError, FileNotFoundError) as e:
+        return _err(str(e))
+    return {"ok": True, "ref_text": m.get("ref_text") or "", "ref_source": m.get("ref_source") or "", "items": quickseed.list_samples()}
+
+
+@app.get("/api/seed/sample/audio")
+def api_qs_sample_audio(name: str = ""):
+    try:
+        p = quickseed.resolve_sample(name)
+    except (ValueError, FileNotFoundError) as e:
+        return _err(str(e), 404)
+    media = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+    return FileResponse(p, media_type=media, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/book/{bid}/quickseed")
+def api_qs_state(bid: str, job: str = ""):
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    meta = library.get_meta(bid) or {}
+    return {
+        "ok": True,
+        "defaults": {
+            "seed_min": quickseed.SEED_MIN,
+            "seed_max": quickseed.SEED_MAX,
+            "seed_default": quickseed.SEED_DEFAULT,
+            "test_max_chars": quickseed.TEST_MAX_CHARS,
+            "ref_text_max_chars": quickseed.REF_TEXT_MAX_CHARS,
+        },
+        "samples": quickseed.list_samples(),
+        "samples_dir": str(quickseed.SAMPLES_DIR),
+        "job": quickseed.job_state(bid, job or None),
+        "seed_info": _seed_info(bid),
+        "book": {"id": bid, "title": str(meta.get("title") or bid), "source": str(meta.get("source") or "")},
+        "test_versions": quickseed.related_versions(bid),
+        **_qs_meta(bid),
+    }
+
+
+@app.get("/api/book/{bid}/quickseed/testtext")
+def api_qs_testtext(bid: str, chapter: int | None = None, source_bid: str = "", sample: str = ""):
+    """从当前书（或用户明确选定的同书另一版本）情绪稿/原文取测试文本。
+    sample 传入当前样板名时，自动跳过与样板文本重合的开头段落，避免把样板文本当测试文本。"""
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    src_bid = (source_bid or "").strip() or None
+    if src_bid and src_bid != bid and not library.get_meta(src_bid):
+        return _err("找不到指定版本的书", 404)
+    avoid = ""
+    if sample:
+        try:
+            avoid = quickseed.get_ref_text(sample)
+        except (ValueError, FileNotFoundError):
+            avoid = ""
+    try:
+        r = quickseed.suggest_test_text(bid, chapter, src_bid, avoid)
+    except ValueError as e:
+        return _err(str(e))
+    return {"ok": True, **r}
+
+
+@app.post("/api/book/{bid}/quickseed/start")
+async def api_qs_start(bid: str, request: Request):
+    """开始一批快速找种子：固定样板/样板文本/测试文本/音色/其他参数，只变化种子（默认 12 个，范围 10~20）。"""
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    j = pipeline.runner.job
+    if j and j.status == "running":
+        return _err("有任务正在运行，等它结束或先停止任务再试听", 409)
+    body = await request.json()
+    voice = str(body.get("voice") or library.book_voice(bid)).strip() or library.book_voice(bid)
+    try:
+        job = await asyncio.to_thread(
+            quickseed.start_job, bid,
+            str(body.get("sample") or ""), str(body.get("ref_text") or ""),
+            str(body.get("test_text") or ""), voice,
+            body.get("seeds"), body.get("count"),
+            {
+                "test_book_title": body.get("test_book_title"),
+                "test_book_source": body.get("test_book_source"),
+                "test_is_current_book": body.get("test_is_current_book"),
+            },
+        )
+    except quickseed.QuickSeedBusy as e:
+        return _err(str(e), 409)
+    except (ValueError, FileNotFoundError) as e:
+        return _err(str(e))
+    except Exception as e:
+        logger.exception(f"快速找种子启动异常 | {bid}")
+        return _err(f"快速找种子启动失败：{type(e).__name__}: {e}", 500)
+    return {"ok": True, "job": quickseed.public_job(job), **_qs_meta(bid)}
+
+
+@app.post("/api/book/{bid}/quickseed/stop")
+def api_qs_stop(bid: str):
+    if not quickseed.stop_job(bid):
+        return _err("当前没有正在运行的快速找种子任务", 409)
+    return {"ok": True}
+
+
+@app.get("/api/book/{bid}/quickseed/audio/{job_id}/{fname}")
+def api_qs_audio(bid: str, job_id: str, fname: str):
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    p = quickseed.job_audio_path(bid, job_id, fname)
+    if p is None:
+        return _err("试听音频不存在", 404)
+    return FileResponse(p, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/book/{bid}/quickseed/screen")
+def api_qs_screen_state(bid: str):
+    """十批筛选状态：每批结果、逐级精筛与淘汰原因、最终候选。"""
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    return {
+        "ok": True,
+        "screen": quickseed.screen_state(bid),
+        "defaults": {
+            "base_seed": quickseed.BASE_SEED_DEFAULT,
+            "batch_count": quickseed.BATCH_DEFAULT,
+            "per_batch": quickseed.SEED_MAX,
+            "final_keep": quickseed.FINAL_DEFAULT,
+            "batch_min": quickseed.BATCH_MIN, "batch_max": quickseed.BATCH_MAX,
+            "seed_min": quickseed.SEED_MIN, "seed_max": quickseed.SEED_MAX,
+            "final_min": quickseed.FINAL_MIN, "final_max": quickseed.FINAL_MAX,
+        },
+        **_qs_meta(bid),
+    }
+
+
+@app.post("/api/book/{bid}/quickseed/screen/start")
+async def api_qs_screen_start(bid: str, request: Request):
+    """开始十批筛选：每批 10~20 个种子 → 每批前三 → 多级精筛 → 终选复核 → 最终 N 个候选。"""
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    j = pipeline.runner.job
+    if j and j.status == "running":
+        return _err("有任务正在运行，等它结束或先停止任务再试听", 409)
+    body = await request.json()
+    voice = str(body.get("voice") or library.book_voice(bid)).strip() or library.book_voice(bid)
+    gp = {}
+    if isinstance(body.get("gen_params"), dict):
+        gp.update(body["gen_params"])
+    for k in ("temperature", "top_p", "top_k", "repetition_penalty", "max_seconds"):
+        if body.get(k) is not None:
+            gp[k] = body[k]
+    try:
+        screen = await asyncio.to_thread(
+            quickseed.start_screen_job, bid,
+            str(body.get("sample") or ""), str(body.get("ref_text") or ""),
+            str(body.get("test_text") or ""), voice,
+            body.get("base_seed"), body.get("batch_count"), body.get("per_batch"), body.get("final_keep"),
+            {
+                "test_book_title": body.get("test_book_title"),
+                "test_book_source": body.get("test_book_source"),
+                "test_is_current_book": body.get("test_is_current_book"),
+            },
+            accept_posthoc=bool(body.get("accept_posthoc_screening")),
+            gen_params=gp or None,
+        )
+    except quickseed.QuickSeedBusy as e:
+        return _err(str(e), 409)
+    except (ValueError, FileNotFoundError) as e:
+        return _err(str(e))
+    except Exception as e:
+        logger.exception(f"十批筛选启动异常 | {bid}")
+        return _err(f"十批筛选启动失败：{type(e).__name__}: {e}", 500)
+    return {"ok": True, "screen": screen, **_qs_meta(bid)}
+
+
+@app.post("/api/book/{bid}/quickseed/screen/stop")
+def api_qs_screen_stop(bid: str):
+    if not quickseed.stop_screen_job(bid):
+        return _err("当前没有正在运行的十批筛选任务", 409)
+    return {"ok": True}
+
+
+@app.get("/api/book/{bid}/quickseed/sampleprofile")
+def api_qs_sampleprofile(bid: str, sample: str = ""):
+    """读取当前样板的深度分析状态（profile + 中文报告 + 是否已确认）。"""
+    try:
+        sp = quickseed.resolve_sample(sample)
+        st = sampleprofile.load_state(sp)
+    except (ValueError, FileNotFoundError) as e:
+        return _err(str(e), 404)
+    return {"ok": True, "sample": sample, **st}
+
+
+@app.post("/api/book/{bid}/quickseed/sampleprofile/analyze")
+async def api_qs_sampleprofile_analyze(bid: str, request: Request):
+    """对当前样板执行深度声学分析（可复用：按传入 sample / text / original 计算），不改动任何成品。"""
+    body = await request.json()
+    sample = str(body.get("sample") or "")
+    try:
+        sp = quickseed.resolve_sample(sample)
+    except (ValueError, FileNotFoundError) as e:
+        return _err(str(e))
+    text = str(body.get("text") or "").strip()
+    if not text:
+        try:
+            text = quickseed.get_ref_text(sample)
+        except Exception:
+            text = ""
+    if not text:
+        text = sampleprofile.DEFAULT_TEXT
+    orig = str(body.get("original") or "").strip()
+    orig_path = Path(orig) if orig and Path(orig).is_file() else None
+    try:
+        prof = await asyncio.to_thread(sampleprofile.analyze_sample, sp, text, orig_path)
+        rep = sampleprofile.build_report(prof)
+        st = await asyncio.to_thread(sampleprofile.save_state, sp, prof, rep)
+        # 同步写一份到项目的分析记录目录，便于跨任务复用与查看
+        try:
+            out_dir = quickseed._jobs_root(bid)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            quickseed._atomic_write_json(out_dir / "sample_profile.json", prof)
+            tmp = out_dir / "样板声学分析报告.md.tmp"
+            tmp.write_text(rep, encoding="utf-8")
+            os.replace(tmp, out_dir / "样板声学分析报告.md")
+        except Exception:
+            pass
+    except Exception as e:
+        logger.exception(f"样板深度分析失败 | {bid} | {sample}")
+        return _err(f"样板深度分析失败：{type(e).__name__}: {e}", 500)
+    logger.info(f"样板深度分析完成 | {sample} | 确认状态={'已确认' if st.get('confirmed') else '待确认'}")
+    return {"ok": True, "sample": sample, **st}
+
+
+@app.post("/api/book/{bid}/quickseed/sampleprofile/confirm")
+async def api_qs_sampleprofile_confirm(bid: str, request: Request):
+    """确认样板分析基准：确认后才允许启动十批筛选。"""
+    body = await request.json()
+    sample = str(body.get("sample") or "")
+    try:
+        sp = quickseed.resolve_sample(sample)
+        st = sampleprofile.confirm_state(sp)
+    except (ValueError, FileNotFoundError) as e:
+        return _err(str(e))
+    logger.info(f"样板分析基准已确认 | {bid} | {sample}")
+    return {"ok": True, "sample": sample, **st}
 
 
 @app.get("/api/book/{bid}/chapter/{idx}")

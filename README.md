@@ -101,7 +101,7 @@ I:\novel_reader_lite\
 | `LLM_MODEL_PATH` | `F:\AI-Models\Huihui-Qwen3.5-9B-abliterated.Q4_K_M\Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf` | 标注模型（默认 Qwen3.5-9B dense；换回 `...35B-A3B-abliterated-MTP...` 会按路径自动改用 MTP 参数） |
 | `LLM_SERVER_ARGS` | `-np 1 -fa on --jinja --load-mode none` | 公共启动参数 |
 | `LLM_MTP_ARGS` | `--fit on --fit-target 2393 --fit-ctx 8192 --spec-type draft-mtp --spec-draft-n-max 4` | 路径含 `mtp` 的模型追加：原生 MTP 投机解码 |
-| `LLM_DENSE_ARGS` | `--fit on --fit-target 700 -c 8192 --spec-type ngram-cache` | 普通 dense 模型追加：固定 8K 上下文 + ngram 投机（不需草稿模型） |
+| `LLM_DENSE_ARGS` | `--fit on --fit-target 700 -c 8192 --spec-type ngram-simple --spec-ngram-simple-size-n 4 --spec-ngram-simple-size-m 32` | 普通 dense 模型追加：固定 8K 上下文 + ngram-simple 投机（n=4 · m=32，不需草稿模型） |
 | `ENABLE_THINKING` | `0` | 关思考 |
 | `BLOCK_MIN` / `BLOCK_TARGET` / `BLOCK_MAX` | `500` / `800` / `800` | 每块原文汉字数；整块优先合成一条 600~800 字的朗读条目 |
 | `SPEECHCPP_EXE` | `I:\novel_reader\vendor\speech_cpp\speech.exe` | 语音引擎 |

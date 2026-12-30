@@ -114,6 +114,34 @@ class SpeechCppAdapter:
         # 页面上只显示中文描述；英文 id 只在内部传给 speech.cpp
         return [{"id": k, "label": d[0], "gender": d[1]} for k, d in config.QWEN3_SPEAKERS.items()]
 
+    def model_caps(self) -> dict:
+        """读取 /v1/models 真实能力声明，判断模型是否接受样板音频/说话人嵌入等样本驱动条件。"""
+        try:
+            r = requests.get(self.base + "/v1/models", timeout=3)
+            data = (r.json() or {}).get("data") or []
+            if not data:
+                return {"ok": False, "error": "模型列表为空"}
+            m = data[0]
+            sp = m.get("speech") or {}
+            opts = [str(o.get("name") or "") for o in (sp.get("options") or [])]
+            voice_files = bool(sp.get("voice_files"))
+            voice_recordings = bool(sp.get("voice_recordings"))
+            has_audio_input_opt = any(k in opts for k in ("ref_audio", "reference_audio", "audio", "voice_file", "reference"))
+            return {
+                "ok": True,
+                "model_id": str(m.get("id") or ""),
+                "finetune": str(sp.get("finetune") or ""),
+                "voice_files": voice_files,
+                "voice_recordings": voice_recordings,
+                "sample_driven": bool(voice_files or voice_recordings or has_audio_input_opt),
+                "supports_instructions": "instructions" in opts,
+                "options": opts,
+                "voices": [str(v.get("name") or "") for v in (sp.get("voices") or [])],
+                "note": "voice_files=模型接受参考录音/声音文件；voice_recordings=接受参考录音；options 为模型实际声明的请求参数",
+            }
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
     # ---------- 合成 ----------
     def _allow_instruct(self) -> bool:
         mode = config.SPEECHCPP_INSTRUCTIONS
@@ -133,18 +161,31 @@ class SpeechCppAdapter:
     def max_seconds_for(text: str) -> float:
         """单段音频时长上限（秒）：只兜底模型跑飞，不限制正常长句。
         实测正常语速约 0.2~0.35 秒/字；按最长 0.55 秒/字留余量。
-        800 字 → 441 秒；speech.cpp 的 max_seconds 选项硬上限为 655.36 秒，应用侧 clamp 到 650 秒。"""
+        800 字 → 441 秒；speech.cpp 的 max_seconds 选项硬上限为 655.36 秒，应用侧 clamp 到 650 秒。
+        手动试听/测试固定 60 秒，由调用方显式传 overrides，不改变长章合成分段口径。"""
         est = max(2.5, 1.0 + 0.55 * len(text or ""))
         return round(min(config.TTS_MAX_SECONDS_LIMIT, est), 1)
 
-    def synth(self, text: str, voice: str, emotion: str, seed: int | None = None) -> bytes:
+    def synth(self, text: str, voice: str, emotion: str, seed: int | None = None,
+              overrides: dict | None = None) -> bytes:
         payload = {
             "input": text,
             "voice": voice.lower(),          # speech.cpp 的说话人名是小写：serena / vivian / ...
             "response_format": "wav",
             "language": config.QWEN3_LANG_CODE,
+            # 固定采样口径；只允许这几个数值键，不传 ref_audio/speed，也不发送 code_predictor
+            "temperature": config.TTS_FIXED_TEMPERATURE,
+            "top_p": config.TTS_FIXED_TOP_P,
+            "top_k": config.TTS_FIXED_TOP_K,
+            "repetition_penalty": config.TTS_FIXED_REPETITION_PENALTY,
             "max_seconds": self.max_seconds_for(text),
         }
+        # 试听/筛选允许显式固定采样参数，但只接受这些数值键，绝不透传 ref_audio/speed 等样本驱动字段
+        if overrides:
+            allowed = {"temperature", "top_p", "top_k", "repetition_penalty", "max_seconds"}
+            for key, val in overrides.items():
+                if key in allowed and val is not None:
+                    payload[key] = val
         if seed is not None:
             payload["seed"] = int(seed)
         if self._allow_instruct():
