@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>小说朗读 · 工作台</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/static/ui.css?v=20261230m">
+<link rel="stylesheet" href="/static/ui.css?v=20261230p">
 </head>
 <body>
 <div id="appShell" class="nr-app">
@@ -182,6 +182,15 @@
     <div class="nr-status__seg nr-status__locate">
       <button id="btnLocate" class="nr-iconbtn nr-iconbtn--sm" data-action="locate" aria-label="定位当前条目" data-tip="定位当前条目" disabled><span data-icon="locate" data-icon-size="14"></span></button>
     </div>
+    <div class="nr-status__seg nr-status__rate" aria-label="播放速率">
+      <span class="nr-status__label">速率</span>
+      <div class="nr-rate" role="group" aria-label="播放速率，0.01 到 3.00 倍">
+        <button id="rateDec" class="nr-rate__btn" data-action="rate-dec" aria-label="减速 0.01 倍" title="减速 0.01 倍">−</button>
+        <input id="playRate" class="nr-rate__input" type="text" inputmode="decimal" maxlength="5" value="1.00" aria-label="播放速率，0.01 到 3.00 倍，保持音高" data-tip="播放速率 0.01–3.00 倍，步进 0.01；只影响播放层，保持音高，不改变已合成音频">
+        <span class="nr-rate__unit">倍</span>
+        <button id="rateInc" class="nr-rate__btn" data-action="rate-inc" aria-label="加速 0.01 倍" title="加速 0.01 倍">+</button>
+      </div>
+    </div>
     <div class="nr-status__seg nr-status__prefetch">
       <span class="nr-status__label">预生成</span>
       <div class="nr-stepper">
@@ -214,6 +223,6 @@
 <div id="toastStack" class="nr-toaststack" aria-live="polite"></div>
 <div id="tooltip" class="nr-tooltip" role="tooltip" hidden></div>
 <datalist id="emoList"></datalist>
-<script src="/static/ui.js?v=20261230o" defer></script>
+<script src="/static/ui.js?v=20261230z1" defer></script>
 </body>
 </html>

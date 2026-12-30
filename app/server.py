@@ -427,9 +427,9 @@ async def api_book_voice(bid: str, request: Request):
         return _err(str(e))
     if new != old:
         wd = library.work_dir(bid)
-        for c in library.load_chapters(bid):
-            if synth.load_marker(wd, int(c["index"])):
-                synth.invalidate_chapter(wd, int(c["index"]))
+        for idx in library._indexed_files(wd / "synth"):
+            if synth.load_marker(wd, int(idx)):
+                synth.invalidate_chapter(wd, int(idx))
         logger.info(f"换音色 | {bid} | {old} -> {new}")
     return {"ok": True, "voice": new}
 
@@ -904,26 +904,14 @@ async def api_qs_sampleprofile_confirm(bid: str, request: Request):
 @app.get("/api/book/{bid}/chapter/{idx}")
 def api_chapter(bid: str, idx: int):
     wd = library.work_dir(bid)
-    # CHM：章节自带解包后的 txt 页路径 → 只读这一页（毫秒级）；不再为了看一章去反序列化整本 421MB chapters.json
-    src = library.chapter_source(bid, idx)
-    if src:
-        try:
-            _, text = chm_parser.read_page(src)
-        except Exception:
-            text = ""
-        if text.strip():
-            meta = library.chapter_lite(bid, idx)
-            doc = annotate.load_script(wd, idx)
-            return {"index": idx, "title": meta["title"] if meta else "", "chars": len(text),
-                    "text": text, "text_head": text[:600], "script": doc}
-    chapters = library.load_chapters(bid)
-    ch = next((c for c in chapters if int(c["index"]) == idx), None)
-    if not ch:
-        return _err("章节不存在", 404)
-    doc = annotate.load_script(wd, idx)
-    # text 给阅读区展示未标注章节的完整原文；text_head 保留给旧调用方
-    return {"index": idx, "title": ch["title"], "chars": len(ch["text"]),
-            "text": ch["text"], "text_head": ch["text"][:600], "script": doc}
+    # 单章正文走快速路径：CHM 直接读解包后的那一页 txt；其他格式走 100 章一片的 pages 分片。
+    # 不再为了看一章去反序列化整本 441MB/307MB chapters.json。
+    cont = library.chapter_content(bid, idx)
+    if cont is not None:
+        doc = annotate.load_script(wd, idx)
+        return {"index": idx, "title": cont["title"], "chars": cont["chars"],
+                "text": cont["text"], "text_head": cont["text"][:600], "script": doc}
+    return _err("章节不存在", 404)
 
 
 @app.post("/api/book/{bid}/chapter/{idx}")
@@ -1041,6 +1029,76 @@ def api_chapter_ready(bid: str, idx: int):
     return {"idx": idx, "ready": flags}
 
 
+# ---------------- 大书分级目录 / 分页篇目 / 定位 / 范围统计 / 异步搜索 ----------------
+@app.get("/api/book/{bid}/tree")
+def api_book_tree(bid: str, path: str = ""):
+    """只返回当前节点的直属子分类（一层一层取，不预展开后代）。"""
+    try:
+        return library.tree_children(bid, path)
+    except FileNotFoundError as e:
+        return _err(str(e), 404)
+    except KeyError:
+        return _err("分类节点不存在，可能书已重新解析，请刷新页面", 404)
+
+
+@app.get("/api/book/{bid}/chapters")
+def api_book_chapters(bid: str, path: str = "", page: int = 0, size: int = 100):
+    """叶子分类分页取篇目（每页 100 条，逐章状态只算当前页）。"""
+    try:
+        return library.chapter_page(bid, path, page, size)
+    except FileNotFoundError as e:
+        return _err(str(e), 404)
+    except KeyError:
+        return _err("分类节点不存在，可能书已重新解析，请刷新页面", 404)
+    except ValueError as e:
+        return _err(str(e), 400)
+
+
+@app.get("/api/book/{bid}/locate")
+def api_book_locate(bid: str, idx: int):
+    try:
+        return library.locate_chapter(bid, idx)
+    except FileNotFoundError as e:
+        return _err(str(e), 404)
+
+
+@app.get("/api/book/{bid}/playable")
+def api_book_playable(bid: str):
+    try:
+        return library.playable_list(bid)
+    except FileNotFoundError as e:
+        return _err(str(e), 404)
+
+
+@app.post("/api/book/{bid}/scope_stats")
+async def api_scope_stats(bid: str, request: Request):
+    body = await request.json() if await request.body() else {}
+    chapters = body.get("chapters")
+    if chapters is not None and not isinstance(chapters, list):
+        return _err("chapters 必须是数组或 null")
+    try:
+        return library.scope_stats(bid, chapters)
+    except FileNotFoundError as e:
+        return _err(str(e), 404)
+
+
+@app.post("/api/book/{bid}/search/start")
+async def api_book_search_start(bid: str, request: Request):
+    """启动后台全书搜索（流式扫描 chapters.json，不阻塞其他请求），返回任务号供轮询。"""
+    body = await request.json() if await request.body() else {}
+    q = str(body.get("q") or "").strip()
+    limit = body.get("limit", 200)
+    try:
+        return library.search_start(bid, q, limit)
+    except FileNotFoundError as e:
+        return _err(str(e), 404)
+
+
+@app.get("/api/book/{bid}/search/status")
+def api_book_search_status(bid: str, task: str = ""):
+    return library.search_status(bid, task)
+
+
 _search_cache: dict = {}
 
 
@@ -1117,7 +1175,7 @@ async def api_set_progress(bid: str, request: Request):
         return _err("chapter / line 必须是整数")
     if ch < 0 or li < 0:
         return _err("chapter / line 不能为负")
-    if not any(int(c["index"]) == ch for c in library.load_chapters(bid)):
+    if not library.chapter_lite(bid, ch):
         return _err(f"章节 {ch} 不存在", 404)
     return {"ok": True, "progress": library.save_progress(bid, ch, li)}
 

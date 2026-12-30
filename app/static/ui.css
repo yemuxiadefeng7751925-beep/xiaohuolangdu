@@ -772,6 +772,14 @@ table.nr-grid col.nr-col-e-del{width:40px}
 .nr-status__taskbtn.is-idle{color:var(--text-dim)}
 .nr-status__tasktxt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}
 .nr-status__lights{gap:10px}
+.nr-status__rate{gap:4px}
+.nr-rate{display:inline-flex;align-items:center;gap:2px}
+.nr-rate__btn{width:22px;height:26px;padding:0;border:1px solid var(--line-strong);border-radius:var(--r-xs);background:var(--bg-inset);color:var(--text);font-size:13px;line-height:1;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none}
+.nr-rate__btn:hover:not(:disabled){border-color:var(--accent);color:var(--text-hi)}
+.nr-rate__btn:disabled{opacity:.35;cursor:not-allowed}
+.nr-rate__input{width:48px;height:26px;padding:0 4px;text-align:center;border:1px solid var(--line-strong);border-radius:var(--r-xs);background:var(--bg-void);color:var(--text-hi);font-size:12px;font-variant-numeric:tabular-nums;flex:none}
+.nr-rate__input:focus{outline:none;border-color:var(--accent)}
+.nr-rate__unit{color:var(--text-dim);font-size:11px;white-space:nowrap}
 .nr-sblight{display:inline-flex;align-items:center;gap:4px;border:none;background:transparent;color:var(--text);font-size:11px;padding:2px 3px;white-space:nowrap;border-radius:var(--r-xs)}
 .nr-sblight:hover{background:var(--hover);color:var(--text-hi)}
 .nr-sblight__state{color:var(--text-dim)}
@@ -858,12 +866,15 @@ table.nr-grid col.nr-col-e-del{width:40px}
   .nr-batch__console{flex:1;min-height:280px;overflow:visible}
   .nr-batch__params .nr-panel__body{overflow:visible}
   .nr-batch__console .nr-panel__body{overflow:visible}
-  .nr-statusbar{height:72px;display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;grid-template-rows:36px 36px;grid-template-areas:"play now locate pre" "task task lights lights";align-items:center;padding:0 2px}
+  .nr-statusbar{height:72px;display:grid;grid-template-columns:auto minmax(0,1fr) auto auto auto;grid-template-rows:36px 36px;grid-template-areas:"play now rate locate pre" "task task task lights lights";align-items:center;padding:0 2px}
   .nr-statusbar .nr-status__seg{border-left:none;padding:0 4px}
   .nr-status__play{grid-area:play}
   .nr-status__now{grid-area:now}
   .nr-status__locate{grid-area:locate}
+  .nr-status__rate{grid-area:rate}
+  .nr-status__rate .nr-rate__input{width:40px}
   .nr-status__prefetch{grid-area:pre;justify-content:flex-end;padding-right:4px}
+  .nr-status__now{min-width:70px}
   .nr-status__prefetch .nr-stepper input{width:36px}
   .nr-status__prefetch .nr-status__label{display:none}
   .nr-status__task{grid-area:task;border-top:1px solid var(--line-faint)!important}

@@ -1,5 +1,7 @@
 # 小说朗读（单音色情感版）
 
+> **经验台账（新 CHM / 新格式 / 换机器前先看）**：`docs/ledger/README.md`（维护规则）、`docs/ledger/LEDGER.md`（总览）、`docs/ledger/ledger.json`（唯一事实源，`python tools/ledger.py check|render|query`）。台账记录已踩坑、多格式统一解析方法论 `METHOD-001`、每次方案/实际改动、备份位置、验证结果与未解决项；它与本 README 和源码互补，不替代源 CHM 只读、固定 seed、音色一致与 800 字长条等既定约束。
+
 整本书一个音色从第一个字读到最后，每一句按内容带情绪。项目本体仓库：**小说朗读**（GitHub 私有仓库 `xiaohuolangdu`）。
 
 ```
@@ -124,7 +126,13 @@ I:\novel_reader_lite\
 | POST | `/api/service/{llm\|tts}/{start\|stop}` | 手启/手停模型服务（先停另一个） |
 | GET | `/api/books?q=&offset=&limit=&refresh=` | 书库搜索 |
 | POST | `/api/books/open`、`/api/books/upload` | 按路径打开 / 上传导入 |
-| GET/DELETE | `/api/book/{bid}` | 书详情（章节、进度、输出）/ 删除工作目录 |
+| GET/DELETE | `/api/book/{bid}` | 打开书（**轻量**：元数据、紧凑章号索引、根目录直属分类、统计/可朗读清单，不含全部章节与正文）/ 删除工作目录 |
+| GET | `/api/book/{bid}/tree?path=` | 按源目录路径逐层取当前节点的直属子类（含篇数、子类数、标注/合成完成数），不预展开后代 |
+| GET | `/api/book/{bid}/chapters?path=&page=&size=` | 叶子节点分页取当前页 100 条篇目及逐条状态（非叶节点返回 400） |
+| GET | `/api/book/{bid}/locate?idx=` | 章号定位到叶子路径与页内位置（阅读/搜索后同步目录用） |
+| GET | `/api/book/{bid}/playable` | 可朗读章节清单（有情绪稿且条目数 > 0） |
+| POST | `/api/book/{bid}/scope_stats` | 批量参数页统计：`{chapters:null}` 整本走缓存，数组只算所选章节 |
+| POST | `/api/book/{bid}/search/start`、GET `/api/book/{bid}/search/status?task=` | 全书搜索改为后台线程流式扫描 + 前端轮询进度/结果（上限 200 条） |
 | GET/POST | `/api/book/{bid}/chapter/{idx}` | 读/改某章情绪稿 |
 | GET | `/api/book/{bid}/chapter/{idx}/line/{li}/audio` | **直接朗读**：取该章第 li 条（0 起）的 WAV，未缓存则现合成（只有缺缓存时才起语音服务）；任务运行中返回 409 |
 | GET | `/api/ui/alive` | 最近 90 秒内有没有网页心跳，纯文本 `1`/`0`（启动脚本判断要不要新开浏览器） |
@@ -187,3 +195,106 @@ I:\novel_reader_lite\
 - 第 1072 章旧标注稿：`.cache\bak\longchunk_20261229\ch1072.before.json`
 - 旧提示词备份：`.cache\bak\longchunk_20261229\prompts.before_fidelity.py`
 - 新标注稿：`work\色库全书(331)_f68d8a0c\script\ch1072.json`
+
+## 大书逐层懒加载与分页（2026-12-30 实测记录）
+
+**目标**：打开《色库全书(331)》《色库全书(269)》《从零开始 - 雷云风暴》等大书不再一次性返回/渲染全部章节；目录浏览对齐原生 CHM 的「根目录 → 大类 → 子类 → 小章节 → 正文」逐层体验，翻层、翻页、搜索都不能卡。
+
+**已落地的规则**：
+- 打开书 `/api/book/{bid}` 只返回元数据、紧凑章号索引（`indices`）、`tree_root` 的**根节点直属分类**、顶部统计摘要、可朗读章节清单、断点和下载输出；不读 `chapters.json` 正文、不遍历全部章节详情。
+- 目录严格按源 CHM 树的节点逐层加载：点进某分类只请求该节点的直属子类（`/tree?path=`），叶子节点才请求当前页篇目（`/chapters?path=&page=&size=100`）；不预展开、不预取后代页。EPUB/TXT 无目录树的扁平书按 100 条一页从第 1 页开始。
+- 状态按需计算：分类行的篇数/子类数/已标注/已合成来自节点范围与目录集合交集；叶子分页只组装当前页 100 条的逐章状态；`chapters_index.json`（仅 `[章号, 标题, 字数]`，按 `chapters.json` 的 mtime+size 自动失效）与封面式缓存 `.summary_cache.json` 由后端自动生成/复用。
+- 单章正文按需读取：CHM 有解包页直接 `read_page` 读那一页；其余书首次访问时把 `chapters.json` 流式切成 `pages/p00000.json`（每 100 章一片，原子替换），之后只读所点章所在分片（内存 LRU 8 片）。前端打开书只显示“按目录选择章节”，点击章节或开始朗读才读正文。
+- 搜索改为后台线程流式扫描章节文件，前端每 180→350ms 轮询进度；扫描期间仍可翻目录、翻页，不阻塞界面。
+- 前端只渲染当前页签可见的浏览区（阅读页签只渲染侧栏，章节管理页签才渲染表格），避免隐藏页签重复构建 100 行节点。
+
+**实测（Windows 本机，8503 新服务 + 无头 Chrome 端到端脚本 `.cache\tmp\ui_e2e.py`）**：
+- 打开首屏：269 版（9906 章）根目录 **68ms**，331 版（23248 章）**85ms**，雷云风暴（3384 章扁平）首页 100 条 **251ms**；接口体积从旧版 4.6~7.3MB 降到 37~133KB。
+- 逐层点击：269 `根 → H1(44 子类)` **17ms**，`H1 → 1001_03(31 篇)` **16ms**；331 `根 → 一千零一夜(2 子类)` **18ms**，`→ 散篇(148 篇，100 条/页)` **17ms**；翻到第 2 页 **16ms**，返回已缓存页 **0ms**。
+- 章节管理页签：331 叶子页 100 行表格打开即用（本地缓存）**0ms**，翻第 2 页 48 行约 0.03s；批量参数统计 66ms（整本走缓存）。
+- 单章阅读：269 首章 **39ms**；331 首章（7.8 万字）含正文排版 **386ms**；雷云第 101 章 **59ms**。打开书不自动读正文。
+- 搜索：331 搜「金庸」后台扫描 23248 章约 2.6~3.5s，期间界面可继续操作；269 搜「金庸」1.67s；结束返回结果并带所在分类 `cat`。
+
+**改动文件与备份**：
+- 源码：`app/library.py`（轻量详情、索引、逐层树/分页/定位/范围统计、正文分片 LRU、后台搜索、summary 缓存）、`app/server.py`（新路由、正文/进度/换音色快速路径）、`app/parsers/chm.py`（按 `.hhc` `<UL>/<LI>` 嵌套保留原生层级，目录路径用 `cat`）、`app/parsers/__init__.py`（`PARSER_VER=3`、`tree_group`）、`app/static/ui.js`（逐层懒加载、分页、异步搜索、按需阅读）、`app/static/ui.css`、`app/static/index.html`。
+- 备份目录：`.cache\bak\largebook_lazy_20261230\`（旧 `library.py`、`server.py`、`parsers/chm.py`、`parsers/__init__.py`、`static/ui.js|ui.css|index.html`、旧 269 `meta.json`/`chapters.json`）。
+- 数据：269 版已按新解析器重解析（`PARSER_VER=3`，9906 章、104432603 字与旧版一致，根目录 11 个子类；原始 CHM 未改动）；三本书均已生成 `chapters_index.json` 与 `.summary_cache.json`，有 `pages/` 分片的书自动复用。
+- 旧版已打开页面需要刷新一次（F5）加载新前端；刷新后即按上述逐层方式工作。
+
+## 大书目录中文名与章节标题修正（2026-12-30 实测记录）
+
+**问题**：《色酷全书(269).CHM》的 `.hhc` 是模板生成的，所有页面节点 `Name` 都是 `ggz` / `New Page 1`，文件夹名是 `H1`~`H6`、`abin`、`1001_03` 这类代码；真正的中文目录名只印在各层 GGZ/封面图上，原网页直接显示了这些英文/拼音代码，且章节标题全是 `ggz`，目录页也被当成正文章节。
+
+**已落地**：
+- 新增 `app/parsers/chm_dir_names.json`：按源 CHM 文件名记录 `.hhc` 原生文件夹链 → GGZ 封面/目录中文名（仅 269 版需要，155 个纯 ASCII 节点全部映射，例如 `H1` → `网络情色小说合集 典藏版1`、`H1/abin` → `少年阿宾`、`H1/1001_03` → `2003 一千零一夜`、`H1/1001_04/05` → `第五夜·女警传说之泯情圈套`）。
+- `app/parsers/chm.py`：检测到 `.hhc` 页面名 ≥90% 为 `ggz`/`New Page 1` 的模板化 CHM 时启用导航修正：① 文件夹链套用 `chm_dir_names.json` 中文名；② 跳过 `aaa.htm`/`bbb.htm`/`index.htm` 等声明、封面、目录页，不再当作章节；③ 章节标题取正文首行（无标题长首行续页并回同目录上一章，避免把正文当标题）；非模板 CHM（331 版）逻辑不变。
+- `app/parsers/__init__.py`：新增 `CHM_NAV_VER=1`；`app/library.py` 的 `prepare_book` 仅对**无情绪标注稿**的 CHM 自动重解析迁移，331 版（3 个情绪稿）和雷云风暴均未改动。
+- 269 版重解析后：9761 章、104331155 字，根目录 11 个大类全部为中文；如 根 → `网络情色小说合集 典藏版1`（44 个中文子目录）→ `2004 一千零一夜`（4 个子目录）→ `第五夜·女警传说之泯情圈套`（20 章）→ 点章节读正文。原先混在章节里的 200 个目录页已剔除，章节标题恢复为 `少年阿宾系列( 01 )~房东太太`、`契子`、`一千零一夜第一夜·水夏` 等真实标题，无 `ggz` 标题残留。
+- `app/static/index.html` 前端脚本缓存号更新为 `ui.js?v=20261230y`。
+
+**实测（8503 服务 + 无头 Chrome `.cache\tmp\ui_e2e_titles.py`）**：
+- 269 打开根目录 **69ms**（11 个中文大类）；点大类 **18ms**（44 个中文组目录）；点子目录 **18ms**；进叶子列 20 章 **21ms**；《焚天》171 篇翻第 2 页 **17ms**、返回已缓存第 1 页 **0ms**；点章读正文含排版 **131ms**。
+- 章节管理页签：269 叶子表格正常显示真实章节名，面包屑回上一级 44 个中文目录卡片 0ms；搜索「金庸」111 条命中后台异步完成（1.87s，期间可操作），结果分类为中文（如 `网络情色小说合集 典藏版1 / 少年阿宾`）。
+- 回归：331 版根 17 类 → `一千零一夜/散篇` 100/48 条分页、阅读正常（脚本稿未动）；雷云风暴 3384 章/34 页、阅读正常；全程 0 个 JS 异常。
+
+**改动文件与备份**：
+- 源码：`app/parsers/chm.py`、`app/parsers/__init__.py`、`app/parsers/chm_dir_names.json`（新增）、`app/library.py`、`app/static/index.html`；原始 CHM 与 331/雷云已完成标注/成品未改。
+- 备份：`.cache\bak\chm_titles_20261230\`（旧 `chm.py`、`parsers_init.py`、`library.py`、`index.html` 及 269 旧工作目录 `work269\`）。
+
+## 269 第6204~6213章标题恢复修正（2026-12-30 复核实测）
+
+**误判撤销**：此前“3 个无标题长首行续页全部验证通过”的结论作废。复核源页 `mydoc047~058.htm` 后确认：`6204~6213` 并非无标题续页；此前标题变成 `>>>`、`HTMLBUILERPART0` 或正文首句，是标题恢复逻辑没有跳过模板碎片、并把对白/呻吟行当成了标题。
+
+**源页真实标题恢复结果（1-based 章号，已同步 `chapters.json` / `chapters_index.json` / `meta.json` / `pages/p00062.json`）**：
+
+| 章号 | 标题 | 来源说明 |
+| --- | --- | --- |
+| 6204 | 《天龙八部外传》之月夜探母 | 跳过 `>>>` 与两行 `HTMLBUILERPART0` 后取正文第一真实标题行 |
+| 6205 | 色情之天龙八部 | 同上 |
+| 6206 | 天龙八部 | 同上 |
+| 6207 | 天龙淫传 | 同上 |
+| 6208 | 王语嫣惨失处女身 | 同上 |
+| 6209 | 王语嫣惨失处女身 | 同上 |
+| 6210 | 王语嫣惨失处女身 | 源页 `mydoc053` 顶部为对白，沿用同篇上一章标题；`mydoc054/055` 仍按超长首行续页并入本章正文 |
+| 6211 | 王语嫣惨失处女身 | 源页 `mydoc056` 顶部为呻吟行，沿用同篇上一章标题 |
+| 6212 | 木婉清被奸记 | 跳过 `>>>` 与两行 `HTMLBUILERPART0` 后取正文第一真实标题行 |
+| 6213 | 木婉清後传 | 同上 |
+
+**逻辑修正**：
+- `app/parsers/chm.py`：`_html_to_text` 跳过 HTML 注释节点（不再把 `HTMLBUILERPART0` 当正文），但保留注释后的 tail 正文；模板化导航分支先过滤纯 `>>>` / `HTMLBUILERPART0` 碎片，再取正文第一真实标题行；对白、呻吟或超长正文行判定为正文续页：超长首行（>40 字）仍并回同目录上一章，短的对白/呻吟行保留独立章并沿用同目录上一章标题，不再用正文首句当标题。`_is_template_junk` 不能先走 `_clean_title`，避免把 `< 二. 筠梦>` 这类尖括号标题误当 HTML 标签剥空。
+- `app/parsers/__init__.py`：`CHM_NAV_VER=1 → 2`（仅迁移无情绪稿的 CHM，331/雷云仍受保护、未改动）。
+- 269 重解析后仍为 **9761 章**、根目录 11 个中文大类、`金庸改编/天龙八部` 仍为 57 章 `[6157,6213]`，原生树结构与逐层懒加载接口未变；因清除了 HTML 注释碎片 `HTMLBUILERPART0` 与 `>>>` 装饰行，总字数 **104331155 → 103937378**，已同步更新 `meta.chars`、`chapters_index.json`、`pages` 全部分片与 `.summary_cache.json`。
+- `app/static/index.html` 前端缓存号递增为 `ui.js?v=20261230z`，8503 已重启并加载新数据。
+
+**验证（本机 8503 HTTP 只读验证）**：
+- `GET /api/book/色酷全书(269)_7726a388`：`chapter_count=9761`、`chars=103937378`、`chm_nav_ver=2`；首开 211ms（含首次摘要初始化）。
+- 逐层接口：`金庸改编` 翻层 7ms，`金庸改编/天龙八部` 叶子 3ms；叶子 `/chapters` 返回 57 条，`6204~6213` 标题全部为上表真实标题；`/chapter/6204` 正文首行即 `《天龙八部外传》之月夜探母`，`/chapter/6210` 标题为 `王语嫣惨失处女身`；`/locate?idx=6204` 正常。
+- 保护边界：源 CHM 未改；331（`色库全书(331)_f68d8a0c`）与雷云（`从零开始_-_雷云风暴_-_3423CHS_beaedeba`）工作目录 `meta.json`/`chapters.json` 修改时间仍为 2026-12-29，未被本轮触碰。
+- 通用自动解析中文目录名仍保持暂停，未集成 OCR、未改 `chm_dir_names.json`。
+
+**改动前备份**：`.cache\bak\chm_269_titles_20261230\`（含修改前 `app/parsers/chm.py`、`app/parsers/__init__.py`、`app/static/index.html`、`README.md`、台账文件，以及 269 旧工作目录完整 `work269\`；仅本机缓存，不跨机器）。台账已回写并撤销旧误判，详见 `CHM-006`、`CHM-001`、`CHM-002` 与 `METHOD-001`。
+
+## 269 第417/418章尖括号标题恢复修正（2026-12-30 实测）
+
+**问题**：源页 `H1/abin/mydoc067.htm` 正文首行为 `< 二. 筠梦>`，`mydoc068.htm` 首行为 `< 三. 羚羚>`；旧 `_clean_title` 用 `<[^>]+>` 去 HTML 标签时把整行当标签剥空，导致 `chapters.json` 中第 417/418 章 `title` 为空。
+
+**修正**：
+- `app/parsers/chm.py`：新增 `_clean_heading_line()`，仅用于模板化导航分支的正文首行标题清洗。整行被一对尖括号包住且内部不是标签形态时，只脱掉最外层装饰括号、保留中间文字；行内尖括号（如 416 的 `阿宾系列( 68 )~三个好友 < 一.Candy >`）与 `<br>`/`<font ...>` 等标签形态仍沿用原 `_clean_title`；`_clean_title` 本身未改。
+- `app/parsers/__init__.py`：`CHM_NAV_VER 2 → 3`（仍只迁移无情绪稿的 CHM，331/雷云受保护）。
+- 269 重解析并严格 diff：新旧均 **9761 章**、**103,937,378 字**，`meta.tree` 完全一致，逐章正文 SHA1 全部一致；仅第 417/418 章标题由空变为 `二. 筠梦`、`三. 羚羚`，全书空标题数 0，正文首行仍保留原始尖括号排版。
+- 原子落盘 `chapters.json`、`meta.json`、`chapters_index.json`，删除 `.summary_cache.json` 由服务按新索引重建，重建 `pages` 全部分片；`app/static/index.html` 缓存号递增为 `ui.js?v=20261230z1`。
+
+**验证（8503 现有服务未重启，只读接口 + 文件核对）**：
+- `GET /api/book/色酷全书(269)_7726a388`：首开约 102ms，`chapter_count=9761`、`chars=103937378`、`chm_nav_ver=3`、根目录 11 个中文大类。
+- `GET /api/book/色酷全书(269)_7726a388/chapter/417` → 标题 `二. 筠梦`，首行 `< 二. 筠梦>`；`chapter/418` → 标题 `三. 羚羚`，首行 `< 三. 羚羚>`；叶子 `网络情色小说合集 典藏版1/少年阿宾` 的 `/chapters` 列表中 417/418 标题正确；`/locate?idx=417`、`/locate?idx=418` 路径正常。
+- 保护边界：源 CHM、331（`色库全书(331)_f68d8a0c`）、雷云（`从零开始_-_雷云风暴_-_3423CHS_beaedeba`）的 `meta.json`/`chapters.json` 修改前后 SHA256 完全一致、修改时间未变；通用自动解析仍暂停，未改 `chm_dir_names.json`，未恢复已删新版。
+
+**改动前备份**：`.cache\bak\chm_269_417_418_20261230\`（含修改前 `app/parsers/chm.py`、`app/parsers/__init__.py`、`app/static/index.html`、`README.md`、`docs/ledger/` 全部文件，以及 269 工作目录完整 `work/色酷全书(269)_7726a388/`；仅本机缓存，不跨机器）。台账已新增 `CHM-007` 并关闭 `CHM-006` 中 417/418 未解决项。
+
+## 经验台账与解析交接（2026-12-30）
+
+- 入口：`docs/ledger/README.md`（维护规则与更新流程）、`docs/ledger/LEDGER.md`（自动生成总览）、`docs/ledger/ledger.json`（唯一事实源）。
+- 常用：`python tools/ledger.py query CHM`、`python tools/ledger.py list`、`python tools/ledger.py render`、`python tools/ledger.py check`（仅标准库，Windows/Linux/macOS 通用）。
+- 已记录：`METHOD-001` 多格式统一解析方法论（TXT/EPUB/CHM 标准/CHM 书库模板/CHM 模板化导航画像，10 阶段：识别→目录层级→索引→目录页剔除→标题恢复→正文读取→分页渲染→状态保留→验证→沉淀）；`CHM-001~007`（模板化 CHM 结构坑、269 9906→9761 临时映射与验证、逐层懒加载性能、331/雷云保护边界、通用自动解析暂停项、269 第6204~6213章标题恢复修正与误判撤销、269 第417/418章尖括号标题恢复）；`ENV-001` 跨平台交接；`CONSTRAINT-001~006`（源 CHM 只读、331/雷云成品保护、固定 seed/音色/800 字规则、备份原子替换、逐层分页验收、手工映射非长期方案）。
+- 当前状态：269 仍使用 `app/parsers/chm_dir_names.json` 单本临时映射；通用自动提取中文目录名暂停（未实现），不得把它当通用能力或复制给新 CHM；恢复前先读 `CHM-005` 与 `METHOD-001` 并用新同型 CHM fixture 验证。
+- 本台账与 README/源码互补，不替代源 CHM 只读、固定 seed、音色一致与长条 800 字等既定约束。

@@ -93,7 +93,7 @@ function fillEmoList() {
 
 /* ---------------- 常量 / 存储键 ---------------- */
 const LS_KEYS = {
-  bid: 'nr_lite_bid', sel: 'nr_lite_sel', prefetch: 'nr_lite_prefetch_ahead',
+  bid: 'nr_lite_bid', sel: 'nr_lite_sel', prefetch: 'nr_lite_prefetch_ahead', rate: 'nr_lite_playback_rate',
   tab: 'nr_lite_tab', sidebar: 'nr_lite_sidebar', theme: 'nr_lite_reader_theme', synthOpen: 'nr_lite_synth_open'
 };
 const TABS = ['read', 'chapters', 'batch', 'logs'];
@@ -102,6 +102,10 @@ const LOG_SOURCES = [
 ];
 const SIDE_PAGE = 100, DET_PAGE = 100;
 const PREFETCH_DEFAULT = 3, PREFETCH_MIN = 1, PREFETCH_MAX = 99999, HOT_KEEP = 3;
+const PLAY_RATE_MIN = 0.01, PLAY_RATE_MAX = 3.00, PLAY_RATE_DEFAULT = 1.00, PLAY_RATE_STEP = 0.01;
+const NATIVE_RATE_MIN = 0.0625; // Chromium HTMLMediaElement.playbackRate 下限（低于此值会抛 NotSupportedError）
+const DUTY_STATES = new WeakMap();
+const APPLIED_RATES = new WeakMap();
 const CONFIRM_DELAY = 200;
 
 /* ---------------- 运行状态 ---------------- */
@@ -113,7 +117,8 @@ const S = {
   logSrc: '', logAuto: true, logAtTop: true, logToken: 0, logPullAt: 0, logLoading: false, logError: '', logPath: '', logPathReal: '', logTextRaw: '', logRenderedText: null, logLastSrc: '', logReqToken: 0,
   sel: null, selBid: null, selVer: 0, lastSelIdx: null,
   browse: { path: [], sidePage: 0, detPage: 0 },
-  search: { open: false, q: '', items: [], total: 0, page: 0, loading: false, error: '', token: 0 },
+  lazy: { chMap: new Map(), nodeMap: new Map(), pageMap: new Map(), inflight: new Map(), stats: null, statsSig: '', statsPending: '' },
+  search: { open: false, q: '', items: [], total: 0, page: 0, loading: false, error: '', token: 0, task: '', scanned: 0, totalCh: 0, poll: 0 },
   pick: new Set(), lastPickKey: null,
   readIdx: null, readChapter: null, readToken: 0, readCache: {}, readLoading: false, readError: '', readSig: '', readLoadTimer: 0,
   pageIndices: [], jobBooks: {}, _chMapBook: null,
@@ -1292,7 +1297,6 @@ async function continueListening(id) {
     const ok = await openBook(id);
     if (!ok) return;
   }
-  const all = (S.book.chapters || []).map(function (c) { return c.index; });
   const hadPartial = !(S.sel === null);
   S.sel = null; S.selVer += 1; S.lastSelIdx = null; saveSel();
   syncScopeUI();
@@ -1320,7 +1324,8 @@ function setBook(bid, d) {
     S.readIdx = null; S.readChapter = null; S.readCache = {}; S.readSig = ''; S.readToken += 1;
     S.readLoading = false; S.readError = ''; clearTimeout(S.readLoadTimer);
     S.browse = { path: [], sidePage: 0, detPage: 0 };
-    S.search = { open: false, q: '', items: [], total: 0, page: 0, loading: false, error: '', token: S.search.token + 1 };
+    if (S.search.poll) { clearTimeout(S.search.poll); S.search.poll = 0; }
+    S.search = { open: false, q: '', items: [], total: 0, page: 0, loading: false, error: '', token: S.search.token + 1, task: '', scanned: 0, totalCh: 0, poll: 0 };
     const bs = $('bkSearch'); if (bs) bs.value = '';
     const bsc = $('bkSearchClear'); if (bsc) bsc.hidden = true;
     S.batch.forceScript = false; S.batch.forceTts = false; S.batch.error = ''; S.batch.submitting = null;
@@ -1332,8 +1337,18 @@ function setBook(bid, d) {
     S.pageIndices = [];
   }
   S.bid = bid; S.book = d;
+  lazyReset();
+  rememberChapters(d.playable);
+  if (d.progress_chapter) rememberChapters([d.progress_chapter]);
+  const rootKids = d.flat ? [] : (((d.tree_root && d.tree_root.children) || []).slice());
+  const rootNode = { name: '全部', path: '', count: Number(d.chapter_count || (d.indices || []).length || 0), is_leaf: !!d.flat, children: rootKids };
+  S.lazy.nodeMap.set('', rootNode);
+  rootKids.forEach(function (c) { S.lazy.nodeMap.set(c.path, Object.assign({}, c)); });
+  S.book.chapters = d.chapters || [];
   saveLS(LS_KEYS.bid, bid);
-  if (S.selBid !== bid) { S.selBid = bid; S.sel = loadSel(bid, d.chapters); S.selVer += 1; S.lastSelIdx = null; }
+  if (S.selBid !== bid || S.sel === null) {
+    if (S.selBid !== bid) { S.selBid = bid; S.sel = loadSel(bid, d.indices || []); S.selVer += 1; S.lastSelIdx = null; }
+  }
   const m = d.meta || {};
   const title = m.display_title || m.title || bid;
   const lbl = $('curBookLabel');
@@ -1399,62 +1414,79 @@ function updateBookLabel() {
   if (lbl) { lbl.textContent = title || '未打开书目'; lbl.classList.toggle('is-empty', !title); lbl.title = title; }
 }
 
-/* ---------------- 章节浏览：分级分类 + 分页 ---------------- */
-function treeNode(pathArr) {
-  const t = S.book && S.book.tree; if (!t) return null;
-  let n = t;
-  for (const name of pathArr) {
-    const c = (n.children || []).find(function (x) { return x.name === name; });
-    if (!c) return null;
-    n = c;
-  }
-  return n;
+/* ---------------- 章节浏览：按源 CHM 目录逐层懒加载 + 叶子分页 ---------------- */
+function rememberChapters(items) {
+  if (!S.lazy) return;
+  (items || []).forEach(function (c) { if (c && c.index != null) S.lazy.chMap.set(Number(c.index), c); });
 }
-const _nodeChsCache = new WeakMap();
-function sliceRange(list, a, b) {
-  if (!list.length) return [];
-  const first = list[0].index;
-  if (list[a - first] && list[a - first].index === a && list[b - first] && list[b - first].index === b) return list.slice(a - first, b - first + 1);
-  return list.filter(function (c) { return c.index >= a && c.index <= b; });
+function lazyReset() {
+  S.lazy = { chMap: new Map(), nodeMap: new Map(), pageMap: new Map(), inflight: new Map(), stats: null, statsSig: '', statsPending: '' };
+  S.pageIndices = [];
 }
-function nodeChapters(node) {
-  if (!node) return (S.book && S.book.chapters) || [];
-  const cached = _nodeChsCache.get(node);
-  if (cached) return cached;
-  let out = [];
-  if (node.children && node.children.length) {
-    for (const c of node.children) out = out.concat(nodeChapters(c));
-  } else if (node.ranges && node.ranges.length) {
-    const list = (S.book && S.book.chapters) || [];
-    for (const r of node.ranges) out = out.concat(sliceRange(list, r[0], r[1]));
-  } else if (node.from != null && node.to != null) {
-    out = sliceRange((S.book && S.book.chapters) || [], node.from, node.to);
-  }
-  _nodeChsCache.set(node, out);
-  return out;
+function refreshBrowseViews() {
+  if (!S.book) return;
+  if (S.tab === 'read') renderChapters();
+  else if (S.tab === 'chapters') renderChaptersPanel();
 }
-function chaptersInNode(node) { return nodeChapters(node); }
-function nodeHasIdx(node, idx) {
-  if (!node) return false;
-  if (node.ranges && node.ranges.length) {
-    if (node.ranges.some(function (r) { return idx >= r[0] && idx <= r[1]; })) return true;
-  }
-  if (node.children && node.children.length) {
-    for (const c of node.children) { if (nodeHasIdx(c, idx)) return true; }
-    return false;
-  }
-  if (node.from != null && node.to != null) return idx >= node.from && idx <= node.to;
-  return false;
+function ensureTreeChildren(bid, pathStr) {
+  const ik = 't|' + pathStr;
+  if (S.lazy.inflight.has(ik)) return;
+  const p = api('/api/book/' + encodeURIComponent(bid) + '/tree?path=' + encodeURIComponent(pathStr))
+    .then(function (r) {
+      if (S.bid !== bid) return;
+      const prev = S.lazy.nodeMap.get(pathStr) || {};
+      const node = Object.assign({}, prev, r, { children: r.children || [] });
+      delete node.error; delete node._needTree; delete node._stale;
+      S.lazy.nodeMap.set(pathStr, node);
+      (r.children || []).forEach(function (c) { S.lazy.nodeMap.set(c.path, Object.assign({}, S.lazy.nodeMap.get(c.path) || {}, c)); });
+    })
+    .catch(function (e) {
+      if (S.bid !== bid) return;
+      const prev = S.lazy.nodeMap.get(pathStr) || { name: pathStr || '全部分类', path: pathStr, count: 0 };
+      S.lazy.nodeMap.set(pathStr, Object.assign({}, prev, { error: e.message }));
+    })
+    .then(function () { S.lazy.inflight.delete(ik); if (S.bid === bid) refreshBrowseViews(); });
+  S.lazy.inflight.set(ik, p);
 }
-function catPathOf(idx) {
-  const t = S.book && S.book.tree; if (!t) return [];
-  const out = []; let n = t;
-  for (;;) {
-    const ch = (n.children || []).find(function (c) { return nodeHasIdx(c, idx); });
-    if (!ch) break;
-    out.push(ch.name); n = ch;
+function ensureChapterPage(bid, pathStr, page) {
+  const key = pathStr + '|' + page;
+  if (S.lazy.pageMap.has(key)) return;
+  const ik = 'p|' + key;
+  if (S.lazy.inflight.has(ik)) return;
+  const p = api('/api/book/' + encodeURIComponent(bid) + '/chapters?path=' + encodeURIComponent(pathStr) + '&page=' + page + '&size=' + DET_PAGE)
+    .then(function (r) {
+      if (S.bid !== bid) return;
+      S.lazy.pageMap.set(key, r);
+      rememberChapters(r.items);
+    })
+    .catch(function (e) {
+      if (S.bid !== bid) return;
+      S.lazy.pageMap.set(key, { error: e.message, items: [], total: 0, pages: 1, page: page });
+    })
+    .then(function () { S.lazy.inflight.delete(ik); if (S.bid === bid) refreshBrowseViews(); });
+  S.lazy.inflight.set(ik, p);
+}
+function ensureNodeReady(pathStr) {
+  let node = S.lazy.nodeMap.get(pathStr);
+  if (!node || node._needTree) {
+    if (!node) {
+      const parts = pathStr ? pathStr.split('/') : [];
+      node = { name: parts[parts.length - 1] || '全部', path: pathStr, count: 0, _needTree: true };
+      S.lazy.nodeMap.set(pathStr, node);
+    }
+    if (!node.error) ensureTreeChildren(S.bid, pathStr);
+    return null;
   }
-  return out;
+  if (node.error) return node;
+  if (!node.is_leaf && !Array.isArray(node.children)) {
+    ensureTreeChildren(S.bid, pathStr);
+    return null;
+  }
+  if (!node.is_leaf && node._stale && !S.lazy.inflight.has('t|' + pathStr)) {
+    node._stale = false;
+    ensureTreeChildren(S.bid, pathStr);
+  }
+  return node;
 }
 function breadcrumbHtml() {
   const parts = S.browse.path;
@@ -1468,29 +1500,39 @@ function breadcrumbHtml() {
 }
 function setBrowse(path) {
   S.browse = { path: path || [], sidePage: 0, detPage: 0 };
-  renderChapters();
-  renderChaptersPanel();
+  refreshBrowseViews();
   if (window.innerWidth <= 1100) closeChapterDrawer();
 }
 function browseTo(path) { setBrowse(path ? String(path).split('/').filter(Boolean) : []); }
 function enterCat(path) { setBrowse(path ? String(path).split('/').filter(Boolean) : []); }
-function syncBrowseToChapter(idx) {
-  if (!S.book || !S.book.tree) return;
-  const p = catPathOf(idx);
-  const node = treeNode(p);
-  let page = 0;
-  if (node) {
-    const chs = nodeChapters(node);
-    const pos = chs.findIndex(function (c) { return c.index === idx; });
-    if (pos >= 0) page = Math.floor(pos / SIDE_PAGE);
+async function syncBrowseToChapter(idx) {
+  if (!S.book || !S.bid) return;
+  const bid = S.bid;
+  let loc = null;
+  try {
+    loc = await api('/api/book/' + encodeURIComponent(bid) + '/locate?idx=' + encodeURIComponent(idx));
+  } catch (e) { return; }
+  if (S.bid !== bid || !loc || !loc.found) return;
+  const path = loc.path || [];
+  const page = Math.floor((loc.pos || 0) / SIDE_PAGE);
+  const pathStr = path.join('/');
+  const ex = S.lazy.nodeMap.get(pathStr);
+  if (!ex || !ex.is_leaf || ex.error) {
+    S.lazy.nodeMap.set(pathStr, Object.assign({}, ex || {}, {
+      name: loc.leaf_name || path[path.length - 1] || '全部', path: pathStr,
+      count: Number(loc.count || 0), is_leaf: true, children: []
+    }));
+    const nn = S.lazy.nodeMap.get(pathStr); delete nn.error;
   }
-  const same = p.join('/') === S.browse.path.join('/');
-  if (!same) S.browse = { path: p, sidePage: page, detPage: page };
-  else S.browse.sidePage = page;
+  const same = pathStr === S.browse.path.join('/');
+  if (!same) S.browse = { path: path, sidePage: page, detPage: page };
+  else { S.browse.sidePage = page; S.browse.detPage = page; }
+  if (!S.search.open) refreshBrowseViews();
 }
 function sidePageMove(d) {
-  const node = S.book && S.book.tree ? treeNode(S.browse.path) : null;
-  const total = node ? node.count : ((S.book && S.book.chapters) || []).length;
+  if (!S.book) return;
+  const node = S.lazy.nodeMap.get(S.browse.path.join('/'));
+  const total = node && Number(node.count) ? Number(node.count) : (S.book.chapter_count || 0);
   const pages = Math.max(1, Math.ceil(total / SIDE_PAGE));
   S.browse.sidePage = Math.min(pages - 1, Math.max(0, S.browse.sidePage + d));
   renderChapters();
@@ -1498,12 +1540,29 @@ function sidePageMove(d) {
 }
 function detPageMove(d) {
   if (S.search.open) return;
-  const node = S.book && S.book.tree ? treeNode(S.browse.path) : null;
-  const total = node ? node.count : ((S.book && S.book.chapters) || []).length;
+  if (!S.book) return;
+  const node = S.lazy.nodeMap.get(S.browse.path.join('/'));
+  const total = node && Number(node.count) ? Number(node.count) : (S.book.chapter_count || 0);
   const pages = Math.max(1, Math.ceil(total / DET_PAGE));
   S.browse.detPage = Math.min(pages - 1, Math.max(0, S.browse.detPage + d));
   renderChaptersPanel();
   const wrap = $('panelChaptersBody'); if (wrap) wrap.scrollTop = 0;
+}
+function retryBrowsePage() {
+  if (!S.book) return;
+  const pathStr = S.browse.path.join('/');
+  [S.browse.sidePage, S.browse.detPage].forEach(function (pg) {
+    const key = pathStr + '|' + pg;
+    const p = S.lazy.pageMap.get(key);
+    if (p && p.error) S.lazy.pageMap.delete(key);
+  });
+  const node = S.lazy.nodeMap.get(pathStr);
+  if (node && node.error) {
+    const nn = Object.assign({}, node, { _needTree: true });
+    delete nn.error; delete nn.children;
+    S.lazy.nodeMap.set(pathStr, nn);
+  }
+  refreshBrowseViews();
 }
 function searchPageMove(d) {
   if (!S.search.open) return;
@@ -1534,14 +1593,20 @@ function listPagerHtml(page, pages, total, action) {
 }
 function renderChapters() {
   const box = $('chapterList'); if (!box) return;
-  const list = (S.book && S.book.chapters) || [];
+  // 只渲染当前页签对应的浏览区：另一页签隐藏时不构建几百个节点
+  if (S.tab !== 'read') return;
+  const d = S.book; if (!d) return;
   const si = $('chSideInfo');
-  if (!list.length) { box.innerHTML = emptyHtml('list', '没有章节', '解析结果里没有可显示的章节', '', 'nr-empty--small nr-empty--full'); if (si) si.textContent = ''; return; }
-  const selCount = allIndices().filter(isSel).length;
+  const totalN = Number(d.chapter_count || (d.indices || []).length || 0);
+  if (!totalN) { box.innerHTML = emptyHtml('list', '没有章节', '解析结果里没有可显示的章节', '', 'nr-empty--small nr-empty--full'); if (si) si.textContent = ''; return; }
+  const selCount = selIndices().length;
   if (S.search.open) {
     const sr = S.search;
     let inner = '<div class="nr-crumb"><span class="nr-crumb__btn is-cur">' + icon('search', 11) + ' 搜「' + esc(sr.q) + '」</span></div>';
-    if (sr.loading) inner += skeletonHtml(5);
+    if (sr.loading) {
+      if (sr.totalCh) inner += '<div class="nr-hint nr-searchbannercount">正在扫描全书：已扫 ' + fmtNum(sr.scanned || 0) + ' / ' + fmtNum(sr.totalCh) + ' 篇…（期间可继续浏览目录）</div>';
+      inner += skeletonHtml(5);
+    }
     else if (sr.error) inner += emptyHtml('alert-circle', '搜索失败', sr.error, '<button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="do-search">重试</button>', 'nr-empty--small');
     else if (!sr.items.length) inner += emptyHtml('search', '没有找到「' + sr.q + '」', '试试更短的关键词，或只搜篇名。', '<button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="search-clear">退出搜索</button>', 'nr-empty--small');
     else {
@@ -1551,42 +1616,58 @@ function renderChapters() {
     box.innerHTML = '<div class="nr-chlist__scroll">' + inner + '</div>';
     return;
   }
-  const tree = S.book.tree;
-  if (tree) {
-    let node = treeNode(S.browse.path);
-    if (!node) { S.browse.path = []; node = tree; }
-    let scroll = '<div class="nr-crumb">' + breadcrumbHtml() + '</div>';
-    if ((node.children || []).length) {
-      scroll += node.children.map(function (c) {
-        const path = S.browse.path.concat([c.name]).join('/');
-        const sub = (c.children || []).length;
-        return '<button class="nr-catrow" data-action="enter-cat" data-path="' + esc(path) + '" title="' + esc(c.name) + '（' + c.count + ' 篇）">' +
-          '<span class="nr-catrow__icon">' + icon('folder', 14) + '</span>' +
-          '<span class="nr-catrow__title">' + esc(c.name) + '</span>' +
-          (sub ? '<span class="nr-catrow__sub">' + sub + '子类</span>' : '') +
-          '<span class="nr-catrow__n">' + c.count + ' 篇</span></button>';
-      }).join('');
-      if (si) si.textContent = node.count + ' 篇 · ' + node.children.length + ' 个子类';
-      box.innerHTML = '<div class="nr-chlist__scroll">' + scroll + '</div>';
-      return;
-    }
-    const chs = chaptersInNode(node);
-    const pages = Math.max(1, Math.ceil(chs.length / SIDE_PAGE));
+  const pathStr = S.browse.path.join('/');
+  const node = ensureNodeReady(pathStr);
+  let scroll = '<div class="nr-crumb">' + breadcrumbHtml() + '</div>';
+  if (!node) {
+    if (si) si.textContent = '加载中…';
+    box.innerHTML = '<div class="nr-chlist__scroll">' + scroll + skeletonHtml(6) + '</div>';
+    return;
+  }
+  if (node.error) {
+    if (si) si.textContent = '加载失败';
+    box.innerHTML = '<div class="nr-chlist__scroll">' + scroll + emptyHtml('alert-circle', '目录加载失败', node.error, '<button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="browse-retry">重试</button>', 'nr-empty--small') + '</div>';
+    return;
+  }
+  if (node.is_leaf) {
+    const total = Number(node.count || 0);
+    const pages = Math.max(1, Math.ceil(total / SIDE_PAGE));
     const pg = Math.min(Math.max(0, S.browse.sidePage), pages - 1);
     S.browse.sidePage = pg;
-    scroll += chs.slice(pg * SIDE_PAGE, (pg + 1) * SIDE_PAGE).map(chapItemHtml).join('');
-    scroll += listPagerHtml(pg, pages, chs.length, 'side-page');
-    if (si) si.textContent = node.count + ' 篇 · 已选 ' + selCount + '/' + list.length;
+    const payload = S.lazy.pageMap.get(pathStr + '|' + pg);
+    if (!payload) {
+      ensureChapterPage(S.bid, pathStr, pg);
+      if (si) si.textContent = '加载篇目中…';
+      box.innerHTML = '<div class="nr-chlist__scroll">' + scroll + skeletonHtml(6) + '</div>';
+      return;
+    }
+    if (payload.error) {
+      if (si) si.textContent = '加载失败';
+      box.innerHTML = '<div class="nr-chlist__scroll">' + scroll + emptyHtml('alert-circle', '篇目加载失败', payload.error, '<button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="browse-retry">重试</button>', 'nr-empty--small') + '</div>';
+      return;
+    }
+    const curPg = payload.page != null ? Number(payload.page) : pg;
+    S.browse.sidePage = curPg;
+    const totalShown = payload.total != null ? Number(payload.total) : total;
+    const pagesShown = payload.pages || pages;
+    const items = payload.items || [];
+    scroll += items.map(chapItemHtml).join('');
+    scroll += listPagerHtml(curPg, pagesShown, totalShown, 'side-page');
+    if (si) si.textContent = totalShown + ' 篇 · 已选 ' + selCount + '/' + totalN;
     box.innerHTML = '<div class="nr-chlist__scroll">' + scroll + '</div>' + chapterLegendHtml();
     return;
   }
-  const pages = Math.max(1, Math.ceil(list.length / SIDE_PAGE));
-  const pg = Math.min(Math.max(0, S.browse.sidePage), pages - 1);
-  S.browse.sidePage = pg;
-  let scroll = list.slice(pg * SIDE_PAGE, (pg + 1) * SIDE_PAGE).map(chapItemHtml).join('');
-  scroll += listPagerHtml(pg, pages, list.length, 'side-page');
-  if (si) si.textContent = '已选 ' + selCount + '/' + list.length + ' 章';
-  box.innerHTML = '<div class="nr-chlist__scroll">' + scroll + '</div>' + chapterLegendHtml();
+  const children = node.children || [];
+  scroll += children.map(function (c) {
+    const sub = c.is_leaf ? 0 : Number(c.child_count || 0);
+    return '<button class="nr-catrow" data-action="enter-cat" data-path="' + esc(c.path) + '" title="' + esc(c.name) + '（' + c.count + ' 篇）">' +
+      '<span class="nr-catrow__icon">' + icon('folder', 14) + '</span>' +
+      '<span class="nr-catrow__title">' + esc(c.name) + '</span>' +
+      (sub ? '<span class="nr-catrow__sub">' + sub + '子类</span>' : '') +
+      '<span class="nr-catrow__n">' + c.count + ' 篇</span></button>';
+  }).join('');
+  if (si) si.textContent = Number(node.count || 0) + ' 篇 · ' + children.length + ' 个子类';
+  box.innerHTML = '<div class="nr-chlist__scroll">' + scroll + '</div>';
 }
 
 /* ---------------- 本书内搜索 ---------------- */
@@ -1606,15 +1687,49 @@ async function doBookSearch() {
   const inp = $('bkSearch');
   const q = (inp ? inp.value : '').trim();
   if (!q) { clearBookSearch(); return; }
+  if (S.search.poll) { clearTimeout(S.search.poll); S.search.poll = 0; }
   const token = ++S.search.token;
-  S.search = { open: true, q: q, items: [], total: 0, page: 0, loading: true, error: '', token: token };
+  const bid = S.bid;
+  S.search = { open: true, q: q, items: [], total: 0, page: 0, loading: true, error: '', token: token, task: '', scanned: 0, totalCh: Number(S.book.chapter_count || 0), poll: 0 };
   const bsc = $('bkSearchClear'); if (bsc) bsc.hidden = false;
   renderChapters();
   renderChaptersPanel();
   try {
-    const r = await api('/api/book/' + encodeURIComponent(S.bid) + '/search?q=' + encodeURIComponent(q) + '&limit=200');
+    // 后台线程流式扫描全书；界面只轮询进度，期间翻层/翻页照常响应
+    const r = await api('/api/book/' + encodeURIComponent(bid) + '/search/start', { method: 'POST', body: { q: q, limit: 200 } });
+    if (token !== S.search.token || S.bid !== bid) return;
+    S.search.task = r.task || '';
+    S.search.totalCh = Number(r.total || S.search.totalCh || 0) || 0;
+    pollBookSearch(token, bid, 0);
+  } catch (e) {
     if (token !== S.search.token) return;
-    S.search.items = r.items || []; S.search.total = Number(r.total || 0) || 0; S.search.loading = false;
+    S.search.loading = false; S.search.error = e.message;
+    toast('搜索失败：' + e.message, 'error');
+    renderChapters();
+    renderChaptersPanel();
+  }
+}
+async function pollBookSearch(token, bid, checks) {
+  if (token !== S.search.token || S.bid !== bid) return;
+  const task = S.search.task;
+  if (!task) return;
+  try {
+    const r = await api('/api/book/' + encodeURIComponent(bid) + '/search/status?task=' + encodeURIComponent(task));
+    if (token !== S.search.token || S.bid !== bid) return;
+    if (r.state === 'missing') throw new Error(r.error || '搜索任务已过期');
+    if (r.state === 'running') {
+      S.search.scanned = Number(r.scanned || 0);
+      S.search.totalCh = Number(r.total || S.search.totalCh || 0) || 0;
+      if (checks % 3 === 0) { renderChapters(); renderChaptersPanel(); }
+      S.search.poll = setTimeout(function () { pollBookSearch(token, bid, checks + 1); }, checks < 15 ? 180 : 350);
+      return;
+    }
+    if (r.state === 'error') throw new Error(r.error || '搜索失败');
+    S.search.items = r.items || [];
+    S.search.total = Number(r.total_hits || 0) || 0;
+    S.search.scanned = Number(r.scanned || 0) || S.search.totalCh;
+    S.search.loading = false;
+    rememberChapters(S.search.items);
   } catch (e) {
     if (token !== S.search.token) return;
     S.search.loading = false; S.search.error = e.message;
@@ -1624,7 +1739,8 @@ async function doBookSearch() {
   renderChaptersPanel();
 }
 function clearBookSearch() {
-  S.search = { open: false, q: '', items: [], total: 0, page: 0, loading: false, error: '', token: S.search.token + 1 };
+  if (S.search.poll) { clearTimeout(S.search.poll); S.search.poll = 0; }
+  S.search = { open: false, q: '', items: [], total: 0, page: 0, loading: false, error: '', token: S.search.token + 1, task: '', scanned: 0, totalCh: 0, poll: 0 };
   const bs = $('bkSearch'); if (bs) bs.value = '';
   const bsc = $('bkSearchClear'); if (bsc) bsc.hidden = true;
   renderChapters();
@@ -1632,7 +1748,7 @@ function clearBookSearch() {
 }
 function searchResultItemHtml(it) {
   const c = chapterByIndex(it.index);
-  const cat = (S.book && S.book.tree) ? catPathOf(it.index).join(' / ') : '';
+  const cat = it.cat || '';
   const chars = it.chars != null ? it.chars : (c && c.chars) || 0;
   return '<div class="nr-sres" data-action="read-chapter" data-idx="' + it.index + '" title="' + esc(it.title) + '">' +
     '<div class="nr-sres__head"><span class="nr-sres__idx nr-num">' + it.index + '</span><span class="nr-sres__title">' + hlText(it.title, S.search.q) + '</span>' + (cat ? '<span class="nr-tag">' + esc(cat) + '</span>' : '') + '</div>' +
@@ -1694,14 +1810,16 @@ function selSummaryText() {
 }
 function renderChaptersPanel() {
   const el = $('panelChapters'); if (!el) return;
+  if (S.tab !== 'chapters') return;
   const d = S.book; if (!d) return;
-  const list = d.chapters || [];
   const selTxt = selSummaryText();
   let head = '', body = '', pager = '';
   S.pageIndices = [];
+  const headPanel = '<div class="nr-panel__head"><span class="nr-panel__title">' + icon('list', 13) + '章节目录</span><span class="nr-panel__sub">' + esc(selTxt) + '</span><span class="nr-spacer"></span>' +
+    '<button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="scope-all">全选</button><button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="scope-none">清空</button></div>';
   if (S.search.open) {
     const sr = S.search;
-    const mapped = (sr.items || []).map(function (it) { return chapterByIndex(it.index); }).filter(Boolean);
+    const mapped = (sr.items || []).map(function (it) { return chapterByIndex(it.index) || it; }).filter(Boolean);
     const pages = Math.max(1, Math.ceil(mapped.length / DET_PAGE));
     const pg = Math.min(Math.max(0, sr.page || 0), pages - 1);
     sr.page = pg;
@@ -1709,8 +1827,9 @@ function renderChaptersPanel() {
     S.pageIndices = slice.map(function (c) { return c.index; });
     head = '<div class="nr-panel__head"><span class="nr-panel__title">' + icon('list', 13) + '章节管理</span><span class="nr-panel__sub">' + esc(selTxt) + '</span><span class="nr-spacer"></span>' +
       '<button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="scope-all">全选</button><button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="scope-none">清空</button></div>';
+    const scanTxt = sr.loading ? (' · 正在扫描 ' + fmtNum(sr.scanned || 0) + ' / ' + fmtNum(sr.totalCh || 0) + ' 篇…') : '';
     body = '<div id="chaptersPanelBody" class="nr-panel__body nr-chapbody">' +
-      '<div class="nr-searchbanner">' + icon('search', 12) + '<span>搜索「<b>' + esc(sr.q) + '</b>」' + (sr.loading ? ' · 搜索中…' : ' · 找到 ' + sr.total + ' 篇' + (sr.total > sr.items.length ? '（只显示前 ' + sr.items.length + ' 篇）' : '')) + '</span>' +
+      '<div class="nr-searchbanner">' + icon('search', 12) + '<span>搜索「<b>' + esc(sr.q) + '</b>」' + (sr.loading ? scanTxt : ' · 找到 ' + sr.total + ' 篇' + (sr.total > sr.items.length ? '（只显示前 ' + sr.items.length + ' 篇）' : '')) + '</span>' +
       '<button class="nr-btn nr-btn--ghost nr-btn--sm nr-searchbanner__x" data-action="search-clear">退出搜索</button></div>';
     if (sr.loading) body += skeletonHtml(7);
     else if (sr.error) body += emptyHtml('alert-circle', '搜索失败', sr.error, '<button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="do-search">重试</button>');
@@ -1721,49 +1840,51 @@ function renderChaptersPanel() {
     syncPanelChecks();
     return;
   }
-  const tree = d.tree;
-  if (tree) {
-    let node = treeNode(S.browse.path);
-    if (!node) { S.browse.path = []; node = tree; }
-    head = '<div class="nr-panel__head"><span class="nr-panel__title">' + icon('list', 13) + '章节目录</span><span class="nr-panel__sub">' + esc(selTxt) + '</span><span class="nr-spacer"></span>' +
-      '<button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="scope-all">全选</button><button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="scope-none">清空</button></div>';
-    body = '<div id="chaptersPanelBody" class="nr-panel__body nr-chapbody"><div class="nr-crumb">' + breadcrumbHtml() + '</div>';
-    if ((node.children || []).length) {
-      body += '<div class="nr-catgrid">' + node.children.map(function (c) {
-        const chs = chaptersInNode(c);
-        let sd = 0, yd = 0;
-        for (const x of chs) { if (x.script) sd++; if (x.synth) yd++; }
-        const sub = (c.children || []).length;
-        const path = S.browse.path.concat([c.name]).join('/');
-        const meta = (sub ? sub + ' 个子类 · ' : '') + c.count + ' 篇' + (sd ? ' · 已标注 ' + sd : '') + (yd ? ' · 已合成 ' + yd : '');
-        return '<button class="nr-catcard" data-action="enter-cat" data-path="' + esc(path) + '">' +
-          '<span class="nr-catcard__top"><span class="nr-catcard__icon">' + icon('folder', 15) + '</span><span class="nr-catcard__title">' + esc(c.name) + '</span></span>' +
-          '<span class="nr-catcard__meta"><span class="nr-catcard__sub">' + esc(meta) + '</span><span class="nr-catcard__n">' + c.count + ' 篇</span></span></button>';
-      }).join('') + '</div></div>';
-      el.innerHTML = head + body;
-      return;
-    }
-    const chs = chaptersInNode(node);
-    const pages = Math.max(1, Math.ceil(chs.length / DET_PAGE));
-    const pg = Math.min(Math.max(0, S.browse.detPage), pages - 1);
-    S.browse.detPage = pg;
-    const slice = chs.slice(pg * DET_PAGE, (pg + 1) * DET_PAGE);
-    S.pageIndices = slice.map(function (c) { return c.index; });
-    body += detailTableHtml(slice) + '</div>';
-    pager = detailPagerHtml(pg, pages, chs.length, 'det-page');
-    el.innerHTML = head + body + pager;
-    syncPanelChecks();
+  const pathStr = S.browse.path.join('/');
+  const node = ensureNodeReady(pathStr);
+  head = headPanel;
+  body = '<div id="chaptersPanelBody" class="nr-panel__body nr-chapbody"><div class="nr-crumb">' + breadcrumbHtml() + '</div>';
+  if (!node) { body += skeletonHtml(7) + '</div>'; el.innerHTML = head + body; return; }
+  if (node.error) {
+    body += emptyHtml('alert-circle', '目录加载失败', node.error, '<button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="browse-retry">重试</button>') + '</div>';
+    el.innerHTML = head + body;
     return;
   }
-  const pages = Math.max(1, Math.ceil(list.length / DET_PAGE));
+  if (!node.is_leaf) {
+    const children = node.children || [];
+    body += '<div class="nr-catgrid">' + children.map(function (c) {
+      const sub = c.is_leaf ? 0 : Number(c.child_count || 0);
+      const sd = Number(c.script_done || 0), yd = Number(c.synth_done || 0);
+      const meta = (sub ? sub + ' 个子类 · ' : '') + c.count + ' 篇' + (sd ? ' · 已标注 ' + sd : '') + (yd ? ' · 已合成 ' + yd : '');
+      return '<button class="nr-catcard" data-action="enter-cat" data-path="' + esc(c.path) + '">' +
+        '<span class="nr-catcard__top"><span class="nr-catcard__icon">' + icon('folder', 15) + '</span><span class="nr-catcard__title">' + esc(c.name) + '</span></span>' +
+        '<span class="nr-catcard__meta"><span class="nr-catcard__sub">' + esc(meta) + '</span><span class="nr-catcard__n">' + c.count + ' 篇</span></span></button>';
+    }).join('') + '</div></div>';
+    el.innerHTML = head + body;
+    return;
+  }
+  const total = Number(node.count || 0);
+  const pages = Math.max(1, Math.ceil(total / DET_PAGE));
   const pg = Math.min(Math.max(0, S.browse.detPage), pages - 1);
   S.browse.detPage = pg;
-  const slice = list.slice(pg * DET_PAGE, (pg + 1) * DET_PAGE);
-  S.pageIndices = slice.map(function (c) { return c.index; });
-  head = '<div class="nr-panel__head"><span class="nr-panel__title">' + icon('list', 13) + '章节管理</span><span class="nr-panel__sub">' + esc(selTxt) + '</span><span class="nr-spacer"></span>' +
-    '<button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="scope-all">全选</button><button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="scope-none">清空</button></div>';
-  body = '<div id="chaptersPanelBody" class="nr-panel__body nr-chapbody">' + detailTableHtml(slice) + '</div>';
-  pager = detailPagerHtml(pg, pages, list.length, 'det-page');
+  const payload = S.lazy.pageMap.get(pathStr + '|' + pg);
+  if (!payload) {
+    ensureChapterPage(S.bid, pathStr, pg);
+    body += skeletonHtml(7) + '</div>';
+    el.innerHTML = head + body;
+    return;
+  }
+  if (payload.error) {
+    body += emptyHtml('alert-circle', '篇目加载失败', payload.error, '<button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="browse-retry">重试</button>') + '</div>';
+    el.innerHTML = head + body;
+    return;
+  }
+  const curPg = payload.page != null ? Number(payload.page) : pg;
+  S.browse.detPage = curPg;
+  const items = payload.items || [];
+  S.pageIndices = items.map(function (c) { return c.index; });
+  body += detailTableHtml(items) + '</div>';
+  pager = detailPagerHtml(curPg, payload.pages || pages, payload.total != null ? Number(payload.total) : total, 'det-page');
   el.innerHTML = head + body + pager;
   syncPanelChecks();
 }
@@ -1804,9 +1925,33 @@ function ensureReader() {
     }
     return;
   }
+  // 懒加载书目：打开只展示根目录/首页篇目，不自动读正文；点章节（或开始朗读）才读原文
+  if (S.book.lazy) { renderReaderPlaceholder(); return; }
   const pr = S.book.progress;
   const idx = (pr && idxs.includes(pr.chapter)) ? pr.chapter : idxs[0];
   readChapter(idx);
+}
+function renderReaderPlaceholder() {
+  if (!S.book) return;
+  const head = $('readerHead');
+  if (head) {
+    const total = S.book.chapter_count || allIndices().length;
+    const note = S.book.flat
+      ? '第 1 页已加载，共 ' + total + ' 篇（每页 100 篇）'
+      : '已加载根目录，共 ' + total + ' 篇';
+    head.innerHTML = '<span class="nr-reader-head__title">按目录选择章节</span><span class="nr-reader-head__meta">' + esc(note) + '</span>';
+  }
+  const tool = $('readerTool'); if (tool) tool.hidden = true;
+  const body = $('readerBody');
+  if (body) {
+    applyReaderTheme();
+    const tip = S.book.flat
+      ? '请在左侧列表翻页选择章节，点击章节后才读取并渲染原文；需要继续上次进度可直接点下方播放。'
+      : '请按左侧目录逐层进入分类 / 子类，叶子目录里翻页选择章节，点击章节后才读取并渲染原文；需要继续上次进度可直接点下方播放。';
+    body.innerHTML = '<div class="nr-reader-note">' + esc(tip) + '</div>';
+  }
+  updatePickUI();
+  if (S.ui.inspectorOpen) renderInspector();
 }
 async function readChapter(idx) {
   if (!S.bid || !S.book) return;
@@ -1823,6 +1968,10 @@ async function readChapter(idx) {
   const cached = S.readCache[chapterCacheKey(idx)];
   if (cached) {
     S.readChapter = cached; S.readLoading = false;
+    const oc = S.lazy.chMap.get(idx) || { index: idx };
+    const rl = (cached.script && cached.script.lines) || [];
+    S.lazy.chMap.set(idx, Object.assign({}, oc, { index: idx, title: cached.title || oc.title || '', chars: cached.chars || oc.chars || 0, script: !!cached.script, lines: rl.length }));
+    S.readSig = chapterSig(idx);
     renderReader();
     if (window.innerWidth <= 1100) closeChapterDrawer();
     return;
@@ -1847,6 +1996,10 @@ async function readChapter(idx) {
     S.readLoading = false;
     S.readCache[chapterCacheKey(idx)] = r;
     S.readChapter = r;
+    const oc = S.lazy.chMap.get(idx) || { index: idx };
+    const rl = (r.script && r.script.lines) || [];
+    S.lazy.chMap.set(idx, Object.assign({}, oc, { index: idx, title: r.title || oc.title || '', chars: r.chars || oc.chars || 0, script: !!r.script, lines: rl.length }));
+    S.readSig = chapterSig(idx);
     renderReader();
     if (window.innerWidth <= 1100) closeChapterDrawer();
   } catch (e) {
@@ -1989,13 +2142,20 @@ function clearPick() { S.pick.clear(); S.lastPickKey = null; syncPickDom(); }
 function playPicked() {
   if (jobBlocksPlayback()) { toast('有任务正在运行，等它结束或先停止再朗读', 'warning'); return; }
   if (!S.book || !S.pick.size) { toast('请先在正文里勾选要朗读的条目', 'warning'); return; }
+  const byCh = new Map();
+  S.pick.forEach(function (k) {
+    const parts = String(k).split(':');
+    const ch = Number(parts[0]), li = Number(parts[1]);
+    if (!Number.isFinite(ch) || !Number.isFinite(li)) return;
+    if (!byCh.has(ch)) byCh.set(ch, []);
+    byCh.get(ch).push(li);
+  });
   const queue = [];
-  for (const c of S.book.chapters) {
-    if (!c.script || !c.lines) continue;
-    for (let li = 0; li < c.lines; li++) {
-      if (S.pick.has(lineKey(c.index, li))) queue.push({ ch: c.index, line: li });
-    }
-  }
+  Array.from(byCh.keys()).sort(function (a, b) { return a - b; }).forEach(function (ch) {
+    const c = S.lazy.chMap.get(ch);
+    if (!playable(c)) return;
+    byCh.get(ch).sort(function (a, b) { return a - b; }).forEach(function (li) { queue.push({ ch: ch, line: li }); });
+  });
   if (!queue.length) { toast('所选章节还没有情绪稿，无法朗读', 'warning'); return; }
   startPlay(queue[0].ch, queue[0].line, queue);
 }
@@ -2019,7 +2179,13 @@ function highlightPlaying(force) {
 
 /* ---------------- 章节勾选 ---------------- */
 function isSel(idx) { return S.sel === null ? true : S.sel.has(idx); }
-function allIndices() { return ((S.book && S.book.chapters) || []).map(function (c) { return c.index; }); }
+function allIndices() {
+  const b = S.book;
+  if (!b) return [];
+  if (Array.isArray(b.indices)) return b.indices;
+  if (Array.isArray(b.chapters) && b.chapters.length) return b.chapters.map(function (c) { return c.index; });
+  return [];
+}
 function selIndices() { return allIndices().filter(isSel); }
 function chaptersParam() {
   const all = allIndices(), sel = selIndices();
@@ -2027,13 +2193,13 @@ function chaptersParam() {
   return sel;
 }
 function selKey(bid) { return 'nr_lite_sel_' + bid; }
-function loadSel(bid, chapters) {
+function loadSel(bid, validList) {
   try {
     const raw = localStorage.getItem(selKey(bid));
     if (raw === null) return null;
     const arr = JSON.parse(raw);
     if (!Array.isArray(arr)) return null;
-    const valid = new Set((chapters || []).map(function (c) { return c.index; }));
+    const valid = new Set((validList || []).map(function (c) { return typeof c === 'number' ? c : c.index; }));
     return new Set(arr.map(Number).filter(function (i) { return valid.has(i); }));
   } catch (e) { return null; }
 }
@@ -2107,9 +2273,166 @@ function togglePageAll(checked) {
 /* ---------------- 直接朗读与预取（原逻辑保留） ---------------- */
 const P = {
   job: 0, playing: false, paused: false, chapter: null, line: 0, audio: null, url: null, resolve: null, timer: 0,
-  queue: null, hlKey: '', ahead: loadPrefetchAhead(),
+  queue: null, hlKey: '', ahead: loadPrefetchAhead(), rate: loadPlaybackRate(),
   cache: new Map(), warm: new Set(), ready: new Map(), readyPending: new Map(), inflight: new Map(), ctls: new Set()
 };
+/* ---------------- 播放层速率（仅影响播放，不参与合成，不发送 speech.cpp speed） ---------------- */
+function normalizePlaybackRate(v, fallback) {
+  const fb = Number(fallback);
+  let n = Number(v);
+  if (!Number.isFinite(n)) n = Number.isFinite(fb) ? fb : PLAY_RATE_DEFAULT;
+  n = Math.round(n * 100) / 100;
+  return clampNum(n, PLAY_RATE_MIN, PLAY_RATE_MAX);
+}
+function loadPlaybackRate() {
+  const raw = String(readLS(LS_KEYS.rate, '')).trim();
+  if (!raw) return PLAY_RATE_DEFAULT;
+  const n = Number(raw);
+  return Number.isFinite(n) ? normalizePlaybackRate(n, PLAY_RATE_DEFAULT) : PLAY_RATE_DEFAULT;
+}
+function getDutyState(audio) {
+  let st = DUTY_STATES.get(audio);
+  if (!st) { st = { timer: null, pausedByDuty: false, internalPause: false, internalPlay: false }; DUTY_STATES.set(audio, st); }
+  return st;
+}
+function clearDutyTimer(st) {
+  if (st && st.timer) { clearTimeout(st.timer); st.timer = null; }
+}
+function stopDuty(audio, resumeIfPaused) {
+  const st = DUTY_STATES.get(audio);
+  if (!st) return;
+  clearDutyTimer(st);
+  st.internalPause = false;
+  if (st.pausedByDuty) {
+    st.pausedByDuty = false;
+    if (resumeIfPaused && !audio.ended) {
+      st.internalPlay = true;
+      try { const p = audio.play(); if (p && p.catch) p.catch(function () {}); } catch (e) {}
+      setTimeout(function () { st.internalPlay = false; }, 300);
+    }
+  }
+}
+function scheduleDuty(audio) {
+  if (!audio || audio.ended) return;
+  if (P.rate >= NATIVE_RATE_MIN - 1e-9) { stopDuty(audio, true); return; }
+  const st = getDutyState(audio);
+  if (st.timer || st.pausedByDuty) return;
+  function cycleStep() {
+    st.timer = null;
+    if (audio.ended || P.rate >= NATIVE_RATE_MIN - 1e-9) { st.pausedByDuty = false; return; }
+    if (audio.paused) { st.pausedByDuty = false; return; }
+    // 原生最低 0.0625 倍；按目标速率/0.0625 的占空比播放，保持音高并让平均进度等于目标速率
+    const fraction = clampNum(P.rate / NATIVE_RATE_MIN, 0.001, 1);
+    const cycleMs = 2000;
+    const playMs = Math.max(40, Math.round(cycleMs * fraction));
+    const pauseMs = cycleMs - playMs;
+    if (pauseMs <= 0) return;
+    st.timer = setTimeout(function () {
+      st.timer = null;
+      if (audio.ended || P.rate >= NATIVE_RATE_MIN - 1e-9) { st.pausedByDuty = false; return; }
+      st.internalPause = true;
+      st.pausedByDuty = true;
+      try { audio.pause(); } catch (e) {}
+      if (audio === P.audio) syncPlaybackRateState();
+      st.timer = setTimeout(function () {
+        st.timer = null;
+        st.internalPause = false;
+        if (audio.ended || P.rate >= NATIVE_RATE_MIN - 1e-9) { st.pausedByDuty = false; return; }
+        st.internalPlay = true;
+        st.pausedByDuty = false;
+        try { const p = audio.play(); if (p && p.catch) p.catch(function () {}); } catch (e) {}
+        if (audio === P.audio) syncPlaybackRateState();
+        cycleStep();
+      }, pauseMs);
+    }, playMs);
+  }
+  cycleStep();
+}
+function applyPlaybackRateToAudio(audio, rate) {
+  if (!audio) return;
+  const r = normalizePlaybackRate(rate == null ? P.rate : rate, PLAY_RATE_DEFAULT);
+  const nativeRate = Math.max(NATIVE_RATE_MIN, r);
+  const prev = APPLIED_RATES.get(audio);
+  try {
+    audio.defaultPlaybackRate = nativeRate;
+    audio.playbackRate = nativeRate;
+    // 尽量保持音高不变；Chrome 同时识别标准属性与 webkit 前缀属性
+    audio.preservesPitch = true;
+    if ('webkitPreservesPitch' in audio) audio.webkitPreservesPitch = true;
+  } catch (e) {}
+  APPLIED_RATES.set(audio, r);
+  if (audio.tagName !== 'AUDIO') return;
+  if (r >= NATIVE_RATE_MIN - 1e-9) { stopDuty(audio, true); return; }
+  const st = getDutyState(audio);
+  if (prev === r) {
+    if (!audio.paused && !audio.ended && !st.timer && !st.pausedByDuty) scheduleDuty(audio);
+    return;
+  }
+  // 低速率变化：立刻重排占空比；如果正处在占空暂停段则恢复播放
+  const wasActive = !!(st.timer || st.pausedByDuty);
+  const wasPausedByDuty = st.pausedByDuty;
+  clearDutyTimer(st);
+  if (wasPausedByDuty) {
+    st.pausedByDuty = false;
+    st.internalPlay = true;
+    try { const p = audio.play(); if (p && p.catch) p.catch(function () {}); } catch (e) {}
+    setTimeout(function () { st.internalPlay = false; }, 300);
+  }
+  if (!audio.ended && (wasActive || !audio.paused)) scheduleDuty(audio);
+}
+function applyPlaybackRateToAudios(root) {
+  // 章节朗读的 P.audio 是内存对象，不在 DOM 中，必须显式同步
+  if (P.audio) applyPlaybackRateToAudio(P.audio, P.rate);
+  if (!root) return;
+  if (root.tagName === 'AUDIO') applyPlaybackRateToAudio(root, P.rate);
+  if (root.querySelectorAll) root.querySelectorAll('audio').forEach(function (a) { applyPlaybackRateToAudio(a, P.rate); });
+}
+function syncPlaybackRateUI(forceInput) {
+  const inp = $('playRate');
+  if (inp && (forceInput || document.activeElement !== inp)) inp.value = P.rate.toFixed(2);
+  const dec = $('rateDec'), inc = $('rateInc');
+  if (dec) dec.disabled = P.rate <= PLAY_RATE_MIN + 1e-9;
+  if (inc) inc.disabled = P.rate >= PLAY_RATE_MAX - 1e-9;
+}
+function syncPlaybackRateState() {
+  const bar = $('statusBar'); if (!bar) return;
+  const a = P.audio;
+  const st = a ? DUTY_STATES.get(a) : null;
+  bar.dataset.rate = P.rate.toFixed(2);
+  bar.dataset.audioRate = a ? Number(a.playbackRate).toFixed(2) : '';
+  bar.dataset.nativeAudioRate = a ? String(a.playbackRate) : '';
+  bar.dataset.effectiveRate = a ? (P.rate < NATIVE_RATE_MIN - 1e-9 ? P.rate.toFixed(2) : Number(a.playbackRate).toFixed(2)) : '';
+  bar.dataset.preservesPitch = a ? String(!!a.preservesPitch) : '';
+  bar.dataset.audioPaused = a ? String(!!a.paused) : '';
+  bar.dataset.dutyPaused = a ? String(!!(st && st.pausedByDuty)) : '';
+  bar.dataset.audioTime = a ? Number(a.currentTime || 0).toFixed(3) : '';
+}
+function setPlaybackRate(v, opts) {
+  const rate = normalizePlaybackRate(v, P.rate);
+  P.rate = rate;
+  saveLS(LS_KEYS.rate, rate.toFixed(2));
+  applyPlaybackRateToAudios(document);
+  syncPlaybackRateState();
+  syncPlaybackRateUI(!!(opts && opts.forceInput));
+  return rate;
+}
+function adjustPlaybackRate(delta, forceInput) {
+  return setPlaybackRate(P.rate + (Number(delta) || 0), { forceInput: forceInput !== false });
+}
+function handlePlaybackRateInput(el) {
+  const raw = String(el.value || '').trim();
+  if (!/^\d{1,2}(?:\.\d{0,2})?$/.test(raw) || raw.endsWith('.')) return;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < PLAY_RATE_MIN || n > PLAY_RATE_MAX) return;
+  if (Math.abs(n * 100 - Math.round(n * 100)) > 1e-7) return;
+  setPlaybackRate(n, { forceInput: false });
+}
+function commitPlaybackRateInput(el, forceInput) {
+  const raw = String(el.value || '').trim();
+  let n = raw === '' ? NaN : Number(raw);
+  if (!Number.isFinite(n)) n = P.rate;
+  setPlaybackRate(n, { forceInput: forceInput !== false });
+}
 function loadPrefetchAhead() {
   const raw = readLS(LS_KEYS.prefetch, '');
   const n = parseInt(raw, 10);
@@ -2146,18 +2469,19 @@ function adjustPrefetch(delta) { setPrefetchAhead(P.ahead + delta); }
 const sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
 let _chMapBook = null, _chMap = null;
 function chapterByIndex(idx) {
-  if (_chMapBook !== S.book || !_chMap) {
-    _chMapBook = S.book;
-    _chMap = new Map(((S.book && S.book.chapters) || []).map(function (c) { return [c.index, c]; }));
-  }
-  return _chMap.get(idx) || null;
+  if (!S.lazy) return null;
+  const key = Number(idx);
+  const hit = S.lazy.chMap.get(key);
+  if (hit) return hit;
+  return { index: key, title: '第 ' + key + ' 章', chars: 0, blocks: 0, script: false, lines: 0, synth: false, synth_state: '', fallback_blocks: 0, duration_s: 0 };
 }
 function playable(ch) { return !!(ch && ch.script && (ch.lines || 0) > 0); }
 let _scopeKey = '', _scopeBookRef = null, _scopeList = [], _scopeNext = new Map(), _scopeFirst = null;
 function scopeMemo() {
   const key = S.bid + '#' + S.selVer + '#' + (S.sel === null ? 'all' : 'sel');
   if (_scopeKey === key && _scopeBookRef === S.book) return;
-  const list = (S.book && S.book.chapters) || [];
+  // 可朗读清单由后端按已标注章节生成，前端不必持有全部两万多章对象
+  const list = (S.book && S.book.playable) || [];
   _scopeList = S.sel === null ? list : list.filter(function (c) { return S.sel.has(c.index); });
   _scopeNext = new Map();
   let nextPlayable = null;
@@ -2174,6 +2498,9 @@ function playScope() { scopeMemo(); return _scopeList; }
 function nextPlayChapter(idx) {
   scopeMemo();
   if (_scopeNext.has(idx)) return _scopeNext.get(idx);
+  for (let i = 0; i < _scopeList.length; i++) {
+    if (Number(_scopeList[i].index) > Number(idx)) return _scopeList[i].index;
+  }
   return _scopeFirst;
 }
 function nextPos(chIdx, lineIdx) {
@@ -2371,6 +2698,7 @@ function stopPlay(keepStatus) {
   P.cache.clear(); P.warm.clear(); P.ready.clear(); P.readyPending.clear();
   if (P.resolve) { const r = P.resolve; P.resolve = null; try { r(); } catch (e) {} }
   if (P.audio) { P.audio.onended = null; P.audio.onerror = null; try { P.audio.pause(); } catch (e) {} P.audio.src = ''; P.audio = null; }
+  syncPlaybackRateState();
   if (P.url) { try { URL.revokeObjectURL(P.url); } catch (e) {} P.url = null; }
   P.playing = false; P.paused = false; P.queue = null;
   if (!keepStatus) setPlayStatus('');
@@ -2391,11 +2719,13 @@ async function togglePlay(skipJobCheck) {
   if (P.playing) {
     if (P.paused) {
       P.paused = false;
-      if (P.audio) { try { await P.audio.play(); } catch (e) { toast('播放失败：' + e.message, 'error'); } }
+      if (P.audio) { applyPlaybackRateToAudio(P.audio, P.rate); try { await P.audio.play(); } catch (e) { toast('播放失败：' + e.message, 'error'); } }
     } else {
       P.paused = true;
       if (P.audio) P.audio.pause();
+      if (P.audio) stopDuty(P.audio, false);
     }
+    syncPlaybackRateState();
     setPlayStatus(playStatusText());
     updatePlayInfo();
     return;
@@ -2417,6 +2747,7 @@ async function togglePlay(skipJobCheck) {
     ch = chapterByIndex(nx); line = 0;
   }
   startPlay(ch.index, line);
+  if (S.readIdx !== ch.index) readChapter(ch.index);
 }
 function startPlay(chIdx, lineIdx, queue) {
   stopPlay(true);
@@ -2562,13 +2893,17 @@ async function playLoop(job) {
       P.url = url;
       const audio = new Audio(url);
       P.audio = audio;
+      applyPlaybackRateToAudio(audio, P.rate);
+      syncPlaybackRateState();
       saveProgress(P.chapter, P.line);
       setPlayStatus(playStatusText());
       await new Promise(function (resolve, reject) {
         P.resolve = resolve;
         audio.onended = function () { resolve(); };
         audio.onerror = function () { reject(new Error('音频播放失败')); };
-        audio.play().catch(reject);
+        audio.play().then(function () {
+          if (P.audio === audio) { applyPlaybackRateToAudio(audio, P.rate); syncPlaybackRateState(); }
+        }).catch(reject);
       });
       P.resolve = null;
       if (P.job !== job) return;
@@ -2931,20 +3266,34 @@ function updateTabLogLed(job) {
 
 /* ---------------- 批量制作 ---------------- */
 function batchScopeStats() {
-  const list = ((S.book && S.book.chapters) || []).filter(function (c) { return isSel(c.index); });
-  let chars = 0, scriptHave = 0, scriptTodo = 0, synthHave = 0, synthTodo = 0, estS = 0, estT = 0, estKnown = false;
-  list.forEach(function (c) {
-    chars += Number(c.chars || 0);
-    if (c.script) {
-      scriptHave++;
-      if (c.synth) synthHave++;
-      else if (c.synth_state !== 'lines') { synthTodo++; if (c.est_tts_s != null) { estT += Number(c.est_tts_s) || 0; estKnown = true; } }
-    } else {
-      scriptTodo++;
-      if (c.est_script_s != null) { estS += Number(c.est_script_s) || 0; estKnown = true; }
-    }
-  });
-  return { list: list, chars: chars, scriptHave: scriptHave, scriptTodo: scriptTodo, synthHave: synthHave, synthTodo: synthTodo, estS: estS, estT: estT, estKnown: estKnown };
+  const total = Number((S.book && S.book.chapter_count) || 0);
+  const selCount = selIndices().length;
+  const allSel = S.sel === null || (total > 0 && selCount === total);
+  const sig = S.bid + '#' + S.selVer + '#' + (allSel ? 'all' : selCount);
+  if (!S.lazy.stats || S.lazy.statsSig !== sig) {
+    ensureScopeStats(sig, allSel);
+    return { pending: true, chars: 0, scriptHave: 0, scriptTodo: 0, synthHave: 0, synthTodo: 0, estS: 0, estT: 0, estKnown: false };
+  }
+  const r = S.lazy.stats;
+  return {
+    pending: false, chars: Number(r.chars || 0),
+    scriptHave: Number(r.script_have || 0), scriptTodo: Number(r.script_todo || 0),
+    synthHave: Number(r.synth_have || 0), synthTodo: Number(r.synth_todo || 0),
+    estS: Number(r.est_s || 0), estT: Number(r.est_t || 0), estKnown: !!r.est_known
+  };
+}
+function ensureScopeStats(sig, allSel) {
+  if (!S.bid || !S.book || S.lazy.statsPending === sig) return;
+  const bid = S.bid;
+  S.lazy.statsPending = sig;
+  const body = allSel ? { chapters: null } : { chapters: selIndices() };
+  api('/api/book/' + encodeURIComponent(bid) + '/scope_stats', { method: 'POST', body: body })
+    .then(function (r) {
+      if (S.bid !== bid || S.lazy.statsPending !== sig) return;
+      S.lazy.stats = r; S.lazy.statsSig = sig; S.lazy.statsPending = '';
+      if (S.tab === 'batch') renderBatchParams();
+    })
+    .catch(function () { if (S.bid === bid && S.lazy.statsPending === sig) S.lazy.statsPending = ''; });
 }
 function batchSeedHtml() {
   const info = S.seedInfo && S.seedInfo._bid === S.bid ? S.seedInfo : null;
@@ -3004,10 +3353,11 @@ function renderBatchParams() {
   else if (!selCount) rangeHtml = '<span class="nr-kv__v is-warn" id="batchRangeVal" data-empty="1">未勾选</span>';
   else if (S.sel === null || selCount === total) rangeHtml = '<span class="nr-kv__v" id="batchRangeVal">全部 ' + total + ' 章</span>';
   else rangeHtml = '<span class="nr-kv__v is-ok nr-batch-rangeval" id="batchRangeVal">已选 ' + selCount + '/' + total + ' 章</span>';
-  const charsTxt = selCount ? fmtChars(st.chars) : '0 字';
-  const doneSuffix = '已标 ' + st.scriptHave + ' 章 · 已合成 ' + st.synthHave + ' 章';
+  const charsTxt = selCount ? (st.pending ? '统计中…' : fmtChars(st.chars)) : '0 字';
+  const doneSuffix = st.pending ? '正在统计所选章节…' : ('已标 ' + st.scriptHave + ' 章 · 已合成 ' + st.synthHave + ' 章');
   let estTxt, estCls = '';
-  if (selCount && !st.scriptTodo && !st.synthTodo) { estTxt = '无需处理'; estCls = 'is-ok'; }
+  if (st.pending) { estTxt = '统计中…'; }
+  else if (selCount && !st.scriptTodo && !st.synthTodo) { estTxt = '无需处理'; estCls = 'is-ok'; }
   else if (!st.estKnown) { estTxt = '—'; }
   else estTxt = '标注 ~' + fmtDur(st.estS) + ' · 语音 ~' + fmtDur(st.estT);
   const fmts = S.batch.formats || [];
@@ -3510,7 +3860,7 @@ function updateSeedModalDynamic() {
   const errEl = $('seedAuditionErr');
   if (errEl) { errEl.hidden = !S.seed.auditionError; errEl.innerHTML = S.seed.auditionError ? icon('alert-circle', 13) + '<span>' + esc(S.seed.auditionError) + '</span>' : ''; }
   const statusEl = $('seedStatusWrap'); if (statusEl) statusEl.innerHTML = seedStatusHtml();
-  const resEl = $('seedResults'); if (resEl) resEl.innerHTML = seedResultsHtml();
+  const resEl = $('seedResults'); if (resEl) { resEl.innerHTML = seedResultsHtml(); applyPlaybackRateToAudios(resEl); }
   const foot = $('seedFootMeta'); if (foot) foot.innerHTML = seedFootHtml();
 }
 function renderSeedModal() {
@@ -5405,11 +5755,29 @@ function renderBook() {
 async function refreshBook(silent) {
   if (!S.bid || S.detailBusy) return;
   S.detailBusy = true;
+  const bid = S.bid;
   try {
-    const d = await api('/api/book/' + encodeURIComponent(S.bid));
+    const d = await api('/api/book/' + encodeURIComponent(bid));
+    if (S.bid !== bid) return;
     const localPr = P.playing && S.book ? S.book.progress : null;
     S.book = d;
     if (localPr) S.book.progress = localPr;
+    // 刷新轻量状态：记住新的可朗读清单/断点章，已加载页和分类进度按需重取（保留现有树结构避免闪烁）
+    rememberChapters(d.playable);
+    if (d.progress_chapter) rememberChapters([d.progress_chapter]);
+    const root = S.lazy.nodeMap.get('');
+    const rootKids = d.flat ? [] : (((d.tree_root && d.tree_root.children) || []).slice());
+    if (root) {
+      root.count = Number(d.chapter_count || root.count || 0);
+      root.is_leaf = !!d.flat;
+      root.children = root.is_leaf ? [] : rootKids.map(function (c) { return Object.assign({}, S.lazy.nodeMap.get(c.path) || {}, c); });
+      S.lazy.nodeMap.set('', root);
+    }
+    rootKids.forEach(function (c) { S.lazy.nodeMap.set(c.path, Object.assign({}, S.lazy.nodeMap.get(c.path) || {}, c)); });
+    S.lazy.nodeMap.forEach(function (n, p) { if (p && !n.is_leaf && Array.isArray(n.children)) n._stale = true; });
+    S.lazy.pageMap.clear();
+    S.lazy.inflight.clear();
+    S.lazy.stats = null; S.lazy.statsSig = '';
     S.lastDetailPull = Date.now();
     if (S.tab === 'read' || S.tab === 'chapters') renderBook();
     else if (S.tab === 'batch') renderBatchParams();
@@ -5524,6 +5892,7 @@ async function handleAction(action, el, ev) {
     case 'do-search': doBookSearch(); break;
     case 'browse-to': browseTo(el.dataset.path || ''); break;
     case 'enter-cat': enterCat(el.dataset.path || ''); break;
+    case 'browse-retry': retryBrowsePage(); break;
     case 'side-page': sidePageMove(parseInt(el.dataset.delta, 10) || 0); break;
     case 'det-page': detPageMove(parseInt(el.dataset.delta, 10) || 0); break;
     case 'search-page': searchPageMove(parseInt(el.dataset.delta, 10) || 0); break;
@@ -5553,6 +5922,8 @@ async function handleAction(action, el, ev) {
     case 'locate': locateCurrent(); break;
     case 'prefetch-dec': adjustPrefetch(-1); break;
     case 'prefetch-inc': adjustPrefetch(1); break;
+    case 'rate-dec': adjustPlaybackRate(-PLAY_RATE_STEP, true); break;
+    case 'rate-inc': adjustPlaybackRate(PLAY_RATE_STEP, true); break;
     case 'batch-action': await batchAction(el.dataset.kind); break;
     case 'job-pause': await jobAction('pause'); break;
     case 'job-resume': await jobAction('resume'); break;
@@ -5605,6 +5976,7 @@ function locateCurrent() {
 function handleChange(ev) {
   const t = ev.target;
   if (!t) return;
+  if (t.id === 'playRate') { commitPlaybackRateInput(t, true); return; }
   if (t.id === 'logAutoSwitch') { setLogAuto(t.checked); return; }
   if (t.id === 'libCat') { S.lib.cat = t.value; S.lib.offset = 0; refreshBooks(false, false); return; }
   if (t.id === 'libSort') { S.lib.sort = t.value; S.lib.offset = 0; refreshBooks(false, false); return; }
@@ -5649,6 +6021,7 @@ function handleChange(ev) {
 function handleInput(ev) {
   const t = ev.target;
   if (!t) return;
+  if (t.id === 'playRate') { handlePlaybackRateInput(t); return; }
   if (t.id === 'globalQ' || t.id === 'libQ') {
     toggleClearBtn(t, $(t.id === 'globalQ' ? 'globalQClear' : 'libQClear'));
     const q = t.value;
@@ -5710,6 +6083,7 @@ function handleInput(ev) {
 }
 function handleBlur(ev) {
   const t = ev.target;
+  if (t && t.id === 'playRate') { commitPlaybackRateInput(t, true); return; }
   if (t && t.id === 'prefetchAhead') setPrefetchAhead(t.value);
   else if (t && t.id === 'batchPrefetch') setPrefetchAhead(t.value);
   else if (t && t.id === 'seedCount') {
@@ -5747,6 +6121,13 @@ function handleKeydown(ev) {
         if (b) { ev.preventDefault(); b.click(); return; }
       }
     }
+  }
+  // 播放速率输入：方向键按 0.01 步进，Enter 提交，Esc 还原
+  if (active && active.id === 'playRate') {
+    if (key === 'ArrowUp') { ev.preventDefault(); adjustPlaybackRate(PLAY_RATE_STEP, true); return; }
+    if (key === 'ArrowDown') { ev.preventDefault(); adjustPlaybackRate(-PLAY_RATE_STEP, true); return; }
+    if (key === 'Enter') { ev.preventDefault(); commitPlaybackRateInput(active, true); active.blur(); return; }
+    if (key === 'Escape') { ev.preventDefault(); syncPlaybackRateUI(true); active.blur(); return; }
   }
   // Esc 优先级
   if (key === 'Escape') {
@@ -5850,6 +6231,45 @@ function initSeedAudioExclusive() {
     if (t && t.matches && t.matches('audio[data-qseed-audio]')) pauseAllQseedAudio(t);
   }, true);
 }
+function initPlaybackRateSync() {
+  document.addEventListener('play', function (ev) {
+    const t = ev.target;
+    if (!t || t.tagName !== 'AUDIO') return;
+    const st = DUTY_STATES.get(t);
+    if (st && st.internalPlay) { st.internalPlay = false; return; }
+    applyPlaybackRateToAudio(t, P.rate);
+    if (P.rate < NATIVE_RATE_MIN - 1e-9) scheduleDuty(t);
+  }, true);
+  document.addEventListener('pause', function (ev) {
+    const t = ev.target;
+    if (!t || t.tagName !== 'AUDIO') return;
+    const st = DUTY_STATES.get(t);
+    if (!st) return;
+    if (st.internalPause) { st.internalPause = false; return; }
+    stopDuty(t, false);
+  }, true);
+  document.addEventListener('ended', function (ev) {
+    const t = ev.target;
+    if (t && t.tagName === 'AUDIO') stopDuty(t, false);
+  }, true);
+  document.addEventListener('loadedmetadata', function (ev) {
+    const t = ev.target;
+    if (t && t.tagName === 'AUDIO') applyPlaybackRateToAudio(t, P.rate);
+  }, true);
+  if (window.MutationObserver && document.body) {
+    const mo = new MutationObserver(function (muts) {
+      let found = false;
+      for (const m of muts) {
+        for (const n of m.addedNodes) {
+          if (n.nodeType === 1 && (n.tagName === 'AUDIO' || (n.querySelector && n.querySelector('audio')))) { found = true; break; }
+        }
+        if (found) break;
+      }
+      if (found) applyPlaybackRateToAudios(document);
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+  }
+}
 function initEvents() {
   document.addEventListener('click', function (ev) {
     const t = ev.target;
@@ -5893,6 +6313,7 @@ function initEvents() {
   initJobPointerGuard();
   initImportDnD();
   initSeedAudioExclusive();
+  initPlaybackRateSync();
 }
 async function init() {
   hydrateIcons();
@@ -5915,6 +6336,7 @@ async function init() {
   Object.keys(panels).forEach(function (k) { if (panels[k]) panels[k].hidden = k !== S.tab; });
   applyInspectorUI();
   syncPrefetchUI();
+  syncPlaybackRateUI(true);
   // 首次并行加载
   refreshBooks(false, true);
   refreshSynthLibrary(false);
@@ -5936,6 +6358,23 @@ async function init() {
   renderStatusBar();
   renderLogTabs();
 }
-window.__nr = { version: '2.0', getState: function () { return S; }, refreshOverview: function () { return pollOnce(); } };
+window.__nr = {
+  version: '2.0',
+  getState: function () { return S; },
+  getPlaybackState: function () {
+    const a = P.audio;
+    return {
+      rate: P.rate,
+      audioRate: a ? a.playbackRate : null,
+      defaultAudioRate: a ? a.defaultPlaybackRate : null,
+      preservesPitch: a ? !!a.preservesPitch : null,
+      playing: P.playing,
+      paused: P.paused,
+      chapter: P.chapter,
+      line: P.line
+    };
+  },
+  refreshOverview: function () { return pollOnce(); }
+};
 init();
 })();

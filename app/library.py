@@ -1,16 +1,20 @@
 """书库扫描 + 每本书的工作目录（解析结果 / 情绪稿 / 合成 / 输出）管理。"""
+import bisect
 import hashlib
 import json
 import logging
 import os
 import re
+import secrets
+import shutil
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 from . import config
 from .annotate import load_script
-from .parsers import SUPPORTED, PARSER_VER, parse_book
+from .parsers import SUPPORTED, PARSER_VER, CHM_NAV_VER, parse_book
 from .segmenter import build_blocks
 from .synth import chapter_lines_status, chapter_wav_path, load_marker
 from .tts import get_adapter
@@ -21,8 +25,19 @@ _blocks_cache: dict = {"key": None, "map": {}}
 _scan_cache: dict = {"at": 0.0, "items": []}
 _scan_lock = threading.Lock()
 _bg_started = False
-_lite_cache: dict = {"key": None, "data": [], "idx": {}}
-_src_cache: dict = {"key": None, "map": {}}
+_src_cache: dict[str, tuple] = {}
+_meta_cache: dict[str, tuple] = {}
+_idx_cache: dict[str, dict] = {}       # bid -> {"key":(mtime_ns,size), "lite":[...], "by_idx":{...}, "indices":[...]}
+_status_sets_cache: dict[str, tuple] = {}
+_summary_cache: dict[str, tuple] = {}
+_page_cache: dict[str, tuple] = {}     # bid -> (key, map)
+_search_tasks: dict[str, dict] = {}
+_search_lock = threading.Lock()
+_shard_lock = threading.Lock()
+_shard_build_lock = threading.Lock()
+_shard_mem: "OrderedDict[tuple, tuple]" = OrderedDict()
+SHARD_SIZE = 100
+_INDEX_VER = 1
 
 
 _TITLE_MARK = re.compile(r"第(?:\s*[0-9０-９零一二三四五六七八九十百千万两叁贰壹肆伍陆柒捌玖拾佰仟])+\s*[章回节卷集部篇话]")
@@ -124,8 +139,9 @@ def _group_leaf_folder(name: str, path: str, idxs: list[int], title_of) -> dict:
     return out
 
 
-def build_tree(chapters: list[dict]) -> dict | None:
-    """按 cat 的文件夹层级建目录树，并在每个文件夹内按标题前缀把同一部小说的章节收进独立子目录。
+def build_tree(chapters: list[dict], group: bool = True) -> dict | None:
+    """按 cat 的文件夹层级建目录树。group=True 时文件夹内再按标题前缀把同一部小说的章节收进独立子目录；
+    group=False（标准 CHM .hhc）时严格照源目录树，叶子就是源文件夹本身。
     节点：{name, path, count, ranges, children}；ranges 是该节点自己的章节号连续区间，children 是子目录（小说/子文件夹/散篇）。"""
     if not any(c.get("cat") for c in chapters):
         return None
@@ -159,7 +175,9 @@ def build_tree(chapters: list[dict]) -> dict | None:
                 kids.append(_leaf(nm, f"{path}/{nm}" if path else nm, own))
             total = sum(c["count"] for c in kids)
             return {"name": f["name"], "path": path, "count": total, "ranges": [], "children": kids}
-        return _group_leaf_folder(f["name"], path, sorted(f["idx"]), lambda i: title_map.get(i, ""))
+        if group:
+            return _group_leaf_folder(f["name"], path, sorted(f["idx"]), lambda i: title_map.get(i, ""))
+        return _leaf(f["name"], path, sorted(f["idx"]))
 
     root_node = build("")
     if not root_node["children"]:
@@ -167,45 +185,115 @@ def build_tree(chapters: list[dict]) -> dict | None:
     return root_node
 
 
-def chapters_lite(bid: str) -> list[dict]:
-    """章节轻量元数据（index/title/chars，不含正文），按 chapters.json 的 mtime+size 缓存：
-    打开大书（色库全书 23248 章、421MB）不用每次重读整份 JSON，点开书秒回。"""
+def iter_chapters_file(path: Path):
+    """流式逐个解析 chapters.json 数组元素：441MB/307MB 大书不整体读入内存。
+    复杂度 O(文件字节)；单个对象 raw_decode，循环内由调用方按需 sleep(0) 让出线程，供搜索/建索引使用。"""
+    dec = json.JSONDecoder()
+    with open(path, "r", encoding="utf-8") as f:
+        buf = ""
+        pos = 0
+        eof = False
+        while True:
+            while True:
+                while pos < len(buf) and buf[pos] in " \t\r\n,[":
+                    pos += 1
+                if pos < len(buf):
+                    break
+                if eof:
+                    return
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    eof = True
+                    return
+                buf = buf[pos:] + chunk
+                pos = 0
+            if buf[pos] == "]":
+                return
+            while True:
+                try:
+                    obj, end = dec.raw_decode(buf, pos)
+                    break
+                except json.JSONDecodeError:
+                    if eof:
+                        return
+                    chunk = f.read(1 << 20)
+                    if not chunk:
+                        eof = True
+                        return
+                    buf = buf[pos:] + chunk
+                    pos = 0
+            pos = end
+            if isinstance(obj, dict):
+                yield obj
+
+
+def _load_chapter_index(bid: str) -> dict:
+    """章节紧凑索引：chapters_index.json 只存 [章号, 标题, 字数]，打开书不再反序列化整本 chapters.json。
+    索引文件按 chapters.json 的 mtime+size 失效，缺失时自动流式生成并原子替换。"""
     p = work_dir(bid) / "chapters.json"
     try:
         st = p.stat()
         key = (bid, st.st_mtime_ns, st.st_size)
     except OSError:
-        return []
-    if _lite_cache["key"] == key:
-        return _lite_cache["data"]
-    data = [{"index": int(c["index"]), "title": c.get("title") or f"第{c['index']}章", "chars": len(c.get("text") or "")}
-            for c in load_chapters(bid)]
-    _lite_cache["key"] = key
-    _lite_cache["data"] = data
-    _lite_cache["idx"] = {e["index"]: e for e in data}
-    return data
+        return {"key": None, "lite": [], "by_idx": {}, "indices": []}
+    hit = _idx_cache.get(bid)
+    if hit and hit["key"] == key:
+        return hit
+    ip = work_dir(bid) / "chapters_index.json"
+    rows = None
+    try:
+        if ip.exists() and ip.stat().st_mtime_ns >= st.st_mtime_ns and ip.stat().st_size > 2:
+            data = json.loads(ip.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("ver") == _INDEX_VER and isinstance(data.get("rows"), list):
+                rows = data["rows"]
+    except Exception:
+        rows = None
+    if rows is None:
+        rows = []
+        for c in iter_chapters_file(p):
+            try:
+                idx = int(c.get("index") if c.get("index") is not None else len(rows) + 1)
+            except (TypeError, ValueError):
+                idx = len(rows) + 1
+            rows.append([idx, str(c.get("title") or ""), len(c.get("text") or "")])
+        tmp = ip.with_name(f"chapters_index.json.{os.getpid()}.tmp")
+        try:
+            tmp.write_text(json.dumps({"ver": _INDEX_VER, "rows": rows}, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, ip)
+        except OSError:
+            log.warning(f"写章节索引失败 | {bid}")
+    rows = sorted(rows, key=lambda r: int(r[0]))
+    lite = [{"index": int(r[0]), "title": (r[1] or f"第{int(r[0])}章"), "chars": int(r[2] or 0)} for r in rows]
+    entry = {"key": key, "lite": lite, "by_idx": {e["index"]: e for e in lite}, "indices": [e["index"] for e in lite]}
+    _idx_cache[bid] = entry
+    return entry
+
+
+def chapters_lite(bid: str) -> list[dict]:
+    """章节轻量元数据（index/title/chars，不含正文）。"""
+    return _load_chapter_index(bid)["lite"]
 
 
 def chapter_lite(bid: str, idx: int) -> dict | None:
-    chapters_lite(bid)
-    return _lite_cache["idx"].get(int(idx)) if _lite_cache["key"] and _lite_cache["key"][0] == bid else None
+    return _load_chapter_index(bid)["by_idx"].get(int(idx))
 
 
 def chapter_source(bid: str, idx: int) -> str | None:
     """CHM 解析时落的 chapter_src.json：章节号 → 解包后的 txt 页文件路径（读单章只读这一页）。"""
     p = work_dir(bid) / "chapter_src.json"
     try:
-        key = (bid, p.stat().st_mtime_ns)
+        key = p.stat().st_mtime_ns
     except OSError:
         return None
-    if _src_cache["key"] != key:
+    hit = _src_cache.get(bid)
+    if not hit or hit[0] != key:
         try:
             m = json.loads(p.read_text(encoding="utf-8"))
         except Exception:
             m = {}
-        _src_cache["key"] = key
-        _src_cache["map"] = m if isinstance(m, dict) else {}
-    return _src_cache["map"].get(str(int(idx)))
+        hit = (key, m if isinstance(m, dict) else {})
+        _src_cache[bid] = hit
+    return hit[1].get(str(int(idx)))
 
 
 def _indexed_files(d: Path) -> dict[int, str]:
@@ -248,16 +336,26 @@ def book_id_for(path: str | Path) -> str:
     return f"{sanitize_name(p.stem)}_{h}"
 
 
+_safe_bid_memo: dict[str, bool] = {}
+_novel_dir_cache: dict[str, tuple] = {}
+
+
 def is_safe_bid(bid: str) -> bool:
     """书号只允许是 WORK_DIR 下的一级子目录名：挡住 ..、斜杠、盘符等路径穿越。"""
     if not bid or not isinstance(bid, str):
         return False
     if any(ch in bid for ch in '/\\:\x00\r\n') or ".." in bid or bid in (".", ".."):
         return False
+    hit = _safe_bid_memo.get(bid)
+    if hit is not None:
+        return hit
     try:
-        return (config.WORK_DIR / bid).resolve().parent == config.WORK_DIR.resolve()
+        ok = (config.WORK_DIR / bid).resolve().parent == config.WORK_DIR.resolve()
     except OSError:
-        return False
+        ok = False
+    if ok:
+        _safe_bid_memo[bid] = True
+    return ok
 
 
 def work_dir(bid: str) -> Path:
@@ -456,12 +554,22 @@ def search(q: str = "", offset: int = 0, limit: int = 60, category: str = "", so
 
 def get_meta(bid: str) -> dict | None:
     p = work_dir(bid) / "meta.json"
-    if not p.exists():
-        return None
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        st = p.stat()
+        key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    hit = _meta_cache.get(bid)
+    if hit and hit[0] == key:
+        return hit[1]
+    try:
+        meta = json.loads(p.read_text(encoding="utf-8"))
     except Exception:
         return None
+    if not isinstance(meta, dict):
+        return None
+    _meta_cache[bid] = (key, meta)
+    return meta
 
 
 def load_chapters(bid: str) -> list[dict]:
@@ -518,16 +626,18 @@ def prepare_book(path: str | Path) -> dict:
     wd.mkdir(parents=True, exist_ok=True)
     meta = get_meta(bid)
     if meta and (wd / "chapters.json").exists():
-        # 旧版解析器生成的章节未清推广链接：还没标注过的书自动重解析一次；已标注的保持原样不动
-        need_migrate = int(meta.get("parser_ver") or 0) < PARSER_VER and not _has_scripts(wd)
+        # 旧版解析器生成的章节未清推广链接 / CHM 目录名是模板代码：还没标注过的书自动重解析一次；已标注的保持原样不动
+        old_ver = int(meta.get("parser_ver") or 0) < PARSER_VER
+        old_chm_nav = (meta.get("ext") == ".chm" and int(meta.get("chm_nav_ver") or 0) < CHM_NAV_VER)
+        need_migrate = (old_ver or old_chm_nav) and not _has_scripts(wd)
         if not need_migrate:
             return meta
-        log.info(f"旧版章节自动重解析（清理推广行） | {bid}")
+        log.info(f"旧版章节自动重解析（清理推广行/CHM目录名与标题） | {bid}")
     parsed = parse_book(p)
     chapters = parsed["chapters"]
     if not chapters:
         raise ValueError("没有解析出任何正文")
-    tree = build_tree(chapters)
+    tree = build_tree(chapters, group=bool(parsed.get("tree_group", True)))
     src_map: dict[str, str] = {}
     for c in chapters:
         src = c.pop("src", None)
@@ -547,6 +657,8 @@ def prepare_book(path: str | Path) -> dict:
         "chapter_count": len(chapters), "chars": total_chars,
         "parser_ver": PARSER_VER, "created": old_meta.get("created") or time.time(),
     }
+    if parsed["ext"] == ".chm":
+        meta["chm_nav_ver"] = CHM_NAV_VER
     if tree:
         meta["tree"] = tree
     (wd / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -613,7 +725,15 @@ def _output_stem(bid: str, title: str | None = None, chapters: list[dict] | None
 def novel_out_dir(bid: str) -> Path:
     """每本小说在 out\\已合成语音\\ 下独占一个目录；同名书追加短书号避免写到一起。"""
     meta = get_meta(bid) or {}
-    title = safe_title(meta.get("title") or "") or bid
+    title0 = safe_title(meta.get("title") or "") or bid
+    title = title0
+    try:
+        wkey = (config.WORK_DIR.stat().st_mtime_ns, (config.WORK_DIR / bid / "meta.json").stat().st_mtime_ns)
+    except OSError:
+        wkey = (0, 0)
+    hit = _novel_dir_cache.get(bid)
+    if hit and hit[0] == (title0, wkey):
+        return hit[1]
     same: list[str] = []
     try:
         for d in config.WORK_DIR.iterdir():
@@ -626,7 +746,9 @@ def novel_out_dir(bid: str) -> Path:
     if len(same) > 1 and bid in same:
         # 取书号末尾 4 位，保证同名书目录稳定且互不覆盖
         title = f"{title}_{bid.rsplit('_', 1)[-1][-4:]}"
-    return config.SYNTH_OUT_DIR / title
+    res = config.SYNTH_OUT_DIR / title
+    _novel_dir_cache[bid] = ((title0, wkey), res)
+    return res
 
 
 def output_file(bid: str, ext: str, title: str | None = None, chapters: list[dict] | None = None) -> Path:
@@ -879,7 +1001,8 @@ def save_progress(bid: str, chapter: int, line: int) -> dict:
     return d
 
 
-def book_detail(bid: str) -> dict:
+def book_detail_full(bid: str) -> dict:
+    """旧版一次性返回全部章节详情（小书兼容/对照用，网页已改用 book_detail 轻量 + 分页接口）。"""
     meta = get_meta(bid)
     if not meta:
         raise FileNotFoundError(f"未找到这本书的工作目录: {bid}")
@@ -952,3 +1075,681 @@ def book_detail(bid: str) -> dict:
         "progress": load_progress(bid),
         "outputs": outputs_for(bid),
     }
+
+
+# ---------------- 大书分级懒加载：节点按需取子类 / 叶子分页取篇目 / 单章分片读正文 ----------------
+def _expand_ranges(ranges: list) -> list[int]:
+    out: list[int] = []
+    for a, b in ranges or []:
+        out.extend(range(int(a), int(b) + 1))
+    return out
+
+
+def _node_ranges(node: dict) -> list[list[int]]:
+    """节点子树覆盖的全部章节号连续区间（递归合并后按起点排序）。"""
+    out: list[list[int]] = []
+    for r in node.get("ranges") or []:
+        try:
+            out.append([int(r[0]), int(r[1])])
+        except (TypeError, IndexError, ValueError):
+            continue
+    for c in node.get("children") or []:
+        out.extend(_node_ranges(c))
+    out.sort(key=lambda x: x[0])
+    # 合并相邻/重叠区间，减少后续二分次数
+    merged: list[list[int]] = []
+    for a, b in out:
+        if merged and a <= merged[-1][1] + 1:
+            if b > merged[-1][1]:
+                merged[-1][1] = b
+        else:
+            merged.append([a, b])
+    return merged
+
+
+def _idx_in_ranges(idx: int, ranges: list) -> bool:
+    return any(a <= idx <= b for a, b in ranges)
+
+
+def _pos_in_ranges(idx: int, ranges: list) -> int:
+    pos = 0
+    for a, b in ranges:
+        if idx < a:
+            return pos
+        if a <= idx <= b:
+            return pos + (idx - a)
+        pos += b - a + 1
+    return pos
+
+
+def _count_in_ranges(sorted_idxs: list[int], ranges: list) -> int:
+    if not sorted_idxs or not ranges:
+        return 0
+    total = 0
+    for a, b in ranges:
+        total += bisect.bisect_right(sorted_idxs, b) - bisect.bisect_left(sorted_idxs, a)
+    return total
+
+
+def _find_node(root: dict, path: str) -> dict | None:
+    path = (path or "").strip("/")
+    if not path:
+        return root
+    node = root
+    for part in path.split("/"):
+        nxt = None
+        for c in node.get("children") or []:
+            if c.get("name") == part:
+                nxt = c
+                break
+        if nxt is None:
+            return None
+        node = nxt
+    return node
+
+
+def _child_list(kids: list, script_files: dict, synth_ok: set) -> list[dict]:
+    script_sorted = sorted(int(x) for x in script_files)
+    synth_sorted = sorted(int(x) for x in synth_ok)
+    out: list[dict] = []
+    for c in kids:
+        ranges = _node_ranges(c)
+        sub = c.get("children") or []
+        out.append({
+            "name": c.get("name") or "",
+            "path": c.get("path") or (c.get("name") or ""),
+            "count": int(c.get("count") or 0),
+            "is_leaf": not sub,
+            "child_count": len(sub),
+            "script_done": _count_in_ranges(script_sorted, ranges),
+            "synth_done": _count_in_ranges(synth_sorted, ranges),
+        })
+    return out
+
+
+def _status_sets(bid: str, wd: Path | None = None):
+    """标注章节集合 / 有效合成章节集合；按 script、synth 目录 mtime 缓存，避免每次请求都扫目录。"""
+    wd = wd or work_dir(bid)
+
+    def dsig(sub: str) -> tuple:
+        try:
+            st = (wd / sub).stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (0, 0)
+
+    key = (bid, dsig("script"), dsig("synth"))
+    hit = _status_sets_cache.get(bid)
+    if hit and hit[0] == key:
+        return hit[1], hit[2]
+    script_files = _indexed_files(wd / "script")
+    synth_files = _indexed_files(wd / "synth")
+    synth_ok = {idx for idx in synth_files if load_marker(wd, idx)}
+    _status_sets_cache[bid] = (key, script_files, synth_ok)
+    return script_files, synth_ok
+
+
+def _assemble_item(idx: int, title: str, chars: int, doc: dict | None, mk: dict | None,
+                   wd: Path, voice: str, engine: str, blocks: int = 0) -> dict:
+    """按旧版 book_detail 的字段拼一章状态（前端行、播放器、批量统计共用）。"""
+    n_lines = len(doc["lines"]) if doc else 0
+    if mk:
+        synth_state = "chapter"
+        lines_ready, lines_total = n_lines, n_lines
+        dur = float(mk.get("duration_s") or 0)
+        has_audio = True
+    else:
+        lines_ready, lines_total = chapter_lines_status(wd, idx, doc, voice, engine) if doc and n_lines else (0, 0)
+        if lines_total and lines_ready == lines_total:
+            synth_state = "lines"
+            has_audio = True
+        elif lines_ready:
+            synth_state = "partial"
+            has_audio = False
+        else:
+            synth_state = ""
+            has_audio = False
+        dur = 0.0
+    return {
+        "index": int(idx), "title": title, "chars": int(chars),
+        "blocks": int(blocks or 0),
+        "est_script_s": round(int(chars) / 11),
+        "est_audio_s": round(int(chars) / 4.5),
+        "est_tts_s": round(int(chars) / 11),
+        "script": bool(doc), "lines": n_lines,
+        "fallback_blocks": (doc or {}).get("fallback_blocks", 0),
+        "synth": bool(has_audio), "synth_state": synth_state,
+        "synth_lines_ready": lines_ready, "synth_lines_total": lines_total,
+        "duration_s": round(dur, 1),
+    }
+
+
+def _make_chapter_item(bid: str, idx: int, title: str, chars: int,
+                       script_files: dict, synth_ok: set, voice: str, engine: str, blocks: int = 0) -> dict:
+    wd = work_dir(bid)
+    doc = load_script(wd, idx) if int(idx) in script_files else None
+    mk = load_marker(wd, idx) if int(idx) in synth_ok else None
+    return _assemble_item(idx, title, chars, doc, mk, wd, voice, engine, blocks)
+
+
+def _summary_and_playable(bid: str, entry: dict, voice: str, engine: str):
+    """顶部统计 + 可朗读章节清单。只遍历有情绪稿/合成标记的章节，不碰其余两万多章；
+    结果按索引键、目录 mtime、音色/引擎缓存，任务完成后目录变化自动失效。"""
+    wd = work_dir(bid)
+
+    def dsig(sub: str) -> int:
+        try:
+            return (wd / sub).stat().st_mtime_ns
+        except OSError:
+            return 0
+
+    script_files, synth_ok = _status_sets(bid, wd)
+    sig_obj = [entry.get("key"), len(script_files), len(synth_ok), dsig("script"), dsig("synth"),
+               dsig("wav"), dsig("live"), voice, engine]
+    key = hashlib.sha1(json.dumps(sig_obj, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+    hit = _summary_cache.get(bid)
+    if hit and hit[0] == key:
+        return hit[1]
+    # 进程重启后也直接复用上次算好的统计/可朗读清单，代价只是目录 mtime 变化才重算
+    cp = wd / ".summary_cache.json"
+    try:
+        if cp.exists():
+            raw = json.loads(cp.read_text(encoding="utf-8"))
+            if raw.get("sig") == key and isinstance(raw.get("summary"), dict) and isinstance(raw.get("playable"), list):
+                res = (raw["summary"], raw["playable"])
+                _summary_cache[bid] = (key, res)
+                return res
+    except Exception:
+        pass
+    lite = entry["lite"]
+    by_idx = entry["by_idx"]
+    total_chars = sum(int(e["chars"]) for e in lite)
+    script_done = synth_done = pending_join = total_lines = 0
+    script_chars = synth_chars = 0
+    total_dur = 0.0
+    playable: list[dict] = []
+    for idx in sorted(set(script_files) | set(synth_ok)):
+        e = by_idx.get(idx)
+        chars = int(e["chars"]) if e else 0
+        title = e["title"] if e else f"第{idx}章"
+        doc = load_script(wd, idx) if idx in script_files else None
+        mk = load_marker(wd, idx) if idx in synth_ok else None
+        if not doc and not mk:
+            continue
+        item = _assemble_item(idx, title, chars, doc, mk, wd, voice, engine)
+        if doc:
+            script_done += 1
+            total_lines += item["lines"]
+            script_chars += chars
+        if item["synth"]:
+            synth_done += 1
+            synth_chars += chars
+            total_dur += float(item["duration_s"] or 0)
+        if item["synth_state"] == "lines":
+            pending_join += 1
+        if doc and item["lines"] > 0:
+            playable.append(item)
+    summary = {
+        "chapters": len(lite), "script_done": script_done, "synth_done": synth_done,
+        "pending_join": pending_join, "lines": total_lines,
+        "duration_s": round(total_dur, 1), "chars": total_chars,
+        "script_chars": script_chars, "synth_chars": synth_chars,
+        "est_script_s": round((total_chars - script_chars) / 11),
+        "est_tts_s": round((script_chars - synth_chars) / 11),
+    }
+    res = (summary, playable)
+    _summary_cache[bid] = (key, res)
+    try:
+        tmp = cp.with_name(f".summary_cache.json.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"sig": key, "summary": summary, "playable": playable}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, cp)
+    except OSError:
+        pass
+    return res
+
+
+def book_detail(bid: str) -> dict:
+    """打开书只返回轻量信息：元数据、紧凑章号索引、根目录直属分类、顶部统计。
+    不读 chapters.json 正文、不枚举全部章节详情，也不把整棵树的后代节点一次塞给前端。"""
+    meta = get_meta(bid)
+    if not meta:
+        raise FileNotFoundError(f"未找到这本书的工作目录: {bid}")
+    wd = work_dir(bid)
+    entry = _load_chapter_index(bid)
+    lite = entry["lite"]
+    n = len(lite)
+    voice = book_voice(bid)
+    engine = get_adapter().name
+    summary, playable = _summary_and_playable(bid, entry, voice, engine)
+    script_files, synth_ok = _status_sets(bid, wd)
+    tree = meta.get("tree")
+    tree_root = None
+    if tree:
+        tree_root = {
+            "name": tree.get("name") or "全部", "path": "",
+            "count": int(tree.get("count") or n), "is_leaf": False,
+            "children": _child_list(tree.get("children") or [], script_files, synth_ok),
+        }
+    progress = load_progress(bid)
+    prog_item = None
+    if progress and int(progress.get("chapter") or 0) in entry["by_idx"]:
+        idx = int(progress["chapter"])
+        e = entry["by_idx"][idx]
+        prog_item = _make_chapter_item(bid, idx, e["title"], int(e["chars"]), script_files, synth_ok, voice, engine)
+    meta_out = {k: v for k, v in meta.items() if k != "tree"}
+    return {
+        "meta": meta_out, "lazy": True, "flat": not bool(tree), "tree_root": tree_root,
+        "chapter_count": n, "indices": entry["indices"], "chapters": [],
+        "summary": summary, "voice": voice, "progress": progress,
+        "progress_chapter": prog_item, "outputs": outputs_for(bid),
+        "playable": playable,
+    }
+
+
+def tree_children(bid: str, path: str = "") -> dict:
+    """只返回 path 节点的直属子分类（不预展开后代）；叶子节点返回 is_leaf=True。"""
+    meta = get_meta(bid)
+    if not meta:
+        raise FileNotFoundError(f"未找到这本书的工作目录: {bid}")
+    entry = _load_chapter_index(bid)
+    tree = meta.get("tree")
+    script_files, synth_ok = _status_sets(bid)
+    path = (path or "").strip("/")
+    script_sorted = sorted(int(x) for x in script_files)
+    synth_sorted = sorted(int(x) for x in synth_ok)
+    if not tree:
+        if path:
+            raise KeyError(path)
+        return {"name": "全部", "path": "", "count": len(entry["lite"]), "is_leaf": True, "children": [],
+                "script_done": len(script_sorted), "synth_done": len(synth_sorted), "flat": True}
+    node = _find_node(tree, path)
+    if node is None:
+        raise KeyError(path)
+    kids = node.get("children") or []
+    ranges = _node_ranges(node)
+    return {
+        "name": node.get("name") or "全部", "path": path,
+        "count": int(node.get("count") or 0), "is_leaf": not kids,
+        "children": _child_list(kids, script_files, synth_ok),
+        "script_done": _count_in_ranges(script_sorted, ranges),
+        "synth_done": _count_in_ranges(synth_sorted, ranges),
+        "flat": False,
+    }
+
+
+def chapter_page(bid: str, path: str = "", page: int = 0, size: int = 100) -> dict:
+    """叶子节点按页取篇目及逐章状态（只计算当前页 100 条，不遍历整树/整本）。"""
+    meta = get_meta(bid)
+    if not meta:
+        raise FileNotFoundError(f"未找到这本书的工作目录: {bid}")
+    entry = _load_chapter_index(bid)
+    lite = entry["lite"]
+    by_idx = entry["by_idx"]
+    tree = meta.get("tree")
+    path = (path or "").strip("/")
+    if tree:
+        node = _find_node(tree, path)
+        if node is None:
+            raise KeyError(path)
+        if node.get("children"):
+            raise ValueError("该节点还有子分类，请先进入子分类")
+        idx_list = _expand_ranges(_node_ranges(node))
+    else:
+        if path:
+            raise KeyError(path)
+        idx_list = entry["indices"]
+    try:
+        size = max(1, min(int(size or 100), 500))
+    except (TypeError, ValueError):
+        size = 100
+    total = len(idx_list)
+    pages = max(1, (total + size - 1) // size)
+    try:
+        page = max(0, min(int(page or 0), pages - 1))
+    except (TypeError, ValueError):
+        page = 0
+    slice_idxs = idx_list[page * size:(page + 1) * size]
+    script_files, synth_ok = _status_sets(bid)
+    voice = book_voice(bid)
+    engine = get_adapter().name
+    small = len(lite) <= 3000
+    items: list[dict] = []
+    for idx in slice_idxs:
+        e = by_idx.get(idx) or {"title": f"第{idx}章", "chars": 0}
+        blocks = 0
+        if small:
+            cont = chapter_content(bid, idx)
+            if cont and cont.get("text"):
+                blocks = len(build_blocks(cont["text"]))
+        items.append(_make_chapter_item(bid, int(idx), e["title"], int(e["chars"]),
+                                        script_files, synth_ok, voice, engine, blocks))
+    return {"path": path, "page": page, "size": size, "total": total, "pages": pages, "items": items}
+
+
+def locate_chapter(bid: str, idx: int) -> dict:
+    """章号 → 所在叶子分类路径 + 在叶子内的顺序位置（用于搜索/阅读后同步目录定位）。"""
+    idx = int(idx)
+    meta = get_meta(bid)
+    if not meta:
+        raise FileNotFoundError(f"未找到这本书的工作目录: {bid}")
+    entry = _load_chapter_index(bid)
+    tree = meta.get("tree")
+    if not tree:
+        indices = entry["indices"]
+        pos = bisect.bisect_left(indices, idx)
+        if pos >= len(indices) or indices[pos] != idx:
+            return {"found": False, "path": [], "pos": 0, "count": len(indices), "leaf_name": "全部"}
+        return {"found": True, "path": [], "pos": pos, "count": len(indices), "leaf_name": "全部"}
+    node = tree
+    if not _idx_in_ranges(idx, _node_ranges(node)):
+        return {"found": False, "path": [], "pos": 0, "count": 0, "leaf_name": ""}
+    path: list[str] = []
+    while True:
+        kids = node.get("children") or []
+        if not kids:
+            break
+        found = None
+        for c in kids:
+            if _idx_in_ranges(idx, _node_ranges(c)):
+                found = c
+                break
+        if found is None:
+            return {"found": False, "path": path, "pos": 0, "count": 0, "leaf_name": ""}
+        path.append(found.get("name") or "")
+        node = found
+    ranges = _node_ranges(node)
+    return {"found": True, "path": path, "pos": _pos_in_ranges(idx, ranges),
+            "count": int(node.get("count") or 0), "leaf_name": node.get("name") or ""}
+
+
+def playable_list(bid: str) -> dict:
+    meta = get_meta(bid)
+    if not meta:
+        raise FileNotFoundError(f"未找到这本书的工作目录: {bid}")
+    entry = _load_chapter_index(bid)
+    voice = book_voice(bid)
+    engine = get_adapter().name
+    _, playable = _summary_and_playable(bid, entry, voice, engine)
+    return {"items": playable, "total": len(playable)}
+
+
+def scope_stats(bid: str, chapters: list | None = None) -> dict:
+    """批量参数页的范围统计。chapters=None 表示整本（直接用缓存 summary，O(1)）；否则只算勾选章节。"""
+    meta = get_meta(bid)
+    if not meta:
+        raise FileNotFoundError(f"未找到这本书的工作目录: {bid}")
+    entry = _load_chapter_index(bid)
+    by_idx = entry["by_idx"]
+    if chapters is None:
+        voice = book_voice(bid)
+        engine = get_adapter().name
+        summary, _ = _summary_and_playable(bid, entry, voice, engine)
+        n = int(summary["chapters"])
+        return {
+            "count": n, "chars": int(summary["chars"]),
+            "script_have": int(summary["script_done"]), "script_todo": max(0, n - int(summary["script_done"])),
+            "synth_have": int(summary["synth_done"]),
+            "synth_todo": max(0, int(summary["script_done"]) - int(summary["synth_done"])),
+            "est_s": summary["est_script_s"], "est_t": summary["est_tts_s"], "est_known": n > 0,
+        }
+    ids = []
+    seen = set()
+    for x in chapters or []:
+        try:
+            v = int(x)
+        except (TypeError, ValueError):
+            continue
+        if v not in seen:
+            seen.add(v)
+            ids.append(v)
+    script_files, synth_ok = _status_sets(bid)
+    voice = book_voice(bid)
+    engine = get_adapter().name
+    wd = work_dir(bid)
+    chars = script_have = script_todo = synth_have = synth_todo = 0
+    est_s = est_t = 0.0
+    est_known = False
+    cnt = 0
+    for idx in ids:
+        e = by_idx.get(idx)
+        if not e:
+            continue
+        cnt += 1
+        c_chars = int(e["chars"])
+        chars += c_chars
+        doc = load_script(wd, idx) if idx in script_files else None
+        mk = load_marker(wd, idx) if idx in synth_ok else None
+        item = _assemble_item(idx, e["title"], c_chars, doc, mk, wd, voice, engine, 0)
+        if item["script"]:
+            script_have += 1
+            if item["synth"]:
+                synth_have += 1
+            elif item["synth_state"] != "lines":
+                synth_todo += 1
+                est_t += float(item["est_tts_s"] or 0)
+                est_known = True
+        else:
+            script_todo += 1
+            est_s += float(item["est_script_s"] or 0)
+            est_known = True
+    return {"count": cnt, "chars": chars, "script_have": script_have, "script_todo": script_todo,
+            "synth_have": synth_have, "synth_todo": synth_todo,
+            "est_s": round(est_s, 1), "est_t": round(est_t, 1), "est_known": est_known}
+
+
+# ---------------- 非 CHM 正文按 100 章一片缓存，点开单章毫秒级 ----------------
+def _ensure_shards(bid: str) -> bool:
+    """把 chapters.json 按每 100 章切成 pages/p00000.json 分片（一次生成，原子替换）。"""
+    wd = work_dir(bid)
+    src = wd / "chapters.json"
+    try:
+        st = src.stat()
+        stamp = {"mtime_ns": st.st_mtime_ns, "size": st.st_size}
+    except OSError:
+        return False
+    d = wd / "pages"
+    sp = d / ".stamp"
+    try:
+        if sp.exists():
+            cur = json.loads(sp.read_text(encoding="utf-8"))
+            if cur.get("mtime_ns") == stamp["mtime_ns"] and cur.get("size") == stamp["size"]:
+                return True
+    except Exception:
+        pass
+    with _shard_build_lock:
+        try:
+            if sp.exists():
+                cur = json.loads(sp.read_text(encoding="utf-8"))
+                if cur.get("mtime_ns") == stamp["mtime_ns"] and cur.get("size") == stamp["size"]:
+                    return True
+        except Exception:
+            pass
+        tmp = wd / f"pages.tmp{os.getpid()}"
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir(parents=True, exist_ok=True)
+        cur_no = None
+        cur: dict = {}
+
+        def flush(no, data):
+            if no is None or not data:
+                return
+            (tmp / f"p{no:05d}.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+        try:
+            for c in iter_chapters_file(src):
+                try:
+                    idx = int(c.get("index") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if idx <= 0:
+                    continue
+                no = idx // SHARD_SIZE
+                if no != cur_no:
+                    flush(cur_no, cur)
+                    cur_no = no
+                    cur = {}
+                cur[str(idx)] = {"title": str(c.get("title") or ""), "text": str(c.get("text") or "")}
+            flush(cur_no, cur)
+            (tmp / ".stamp").write_text(json.dumps(stamp), encoding="utf-8")
+            old = wd / "pages.old"
+            shutil.rmtree(old, ignore_errors=True)
+            if d.exists():
+                os.replace(d, old)
+            os.replace(tmp, d)
+            shutil.rmtree(old, ignore_errors=True)
+        except Exception:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        with _shard_lock:
+            for k in [k for k in _shard_mem if k[0] == bid]:
+                _shard_mem.pop(k, None)
+        return True
+
+
+def _read_shard(bid: str, no: int) -> dict:
+    p = work_dir(bid) / "pages" / f"p{no:05d}.json"
+    try:
+        mtime = p.stat().st_mtime_ns
+    except OSError:
+        return {}
+    key = (bid, no, mtime)
+    with _shard_lock:
+        hit = _shard_mem.get(key)
+        if hit:
+            _shard_mem.move_to_end(key)
+            return hit[1]
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    with _shard_lock:
+        _shard_mem[key] = (key, data)
+        while len(_shard_mem) > 8:
+            _shard_mem.popitem(last=False)
+    return data
+
+
+def chapter_content(bid: str, idx: int) -> dict | None:
+    """读单章正文：CHM 有解包页直接读那一页；其余走 100 章一片的 pages 分片。"""
+    idx = int(idx)
+    src = chapter_source(bid, idx)
+    if src:
+        try:
+            from .parsers import chm as chm_parser
+            _, text = chm_parser.read_page(src)
+        except Exception:
+            text = ""
+        if text.strip():
+            e = chapter_lite(bid, idx) or {}
+            return {"title": e.get("title") or f"第{idx}章", "text": text, "chars": len(text)}
+    if not _ensure_shards(bid):
+        return None
+    data = _read_shard(bid, idx // SHARD_SIZE).get(str(idx))
+    if not isinstance(data, dict):
+        return None
+    text = str(data.get("text") or "")
+    title = str(data.get("title") or "")
+    if not title:
+        e = chapter_lite(bid, idx) or {}
+        title = e.get("title") or f"第{idx}章"
+    return {"title": title, "text": text, "chars": len(text)}
+
+
+# ---------------- 全书搜索：后台线程流式扫描，按任务轮询进度 ----------------
+def _search_worker(task: dict) -> None:
+    bid = task["bid"]
+    q = task["q"]
+    ql = q.lower()
+    need_lower = any("a" <= ch <= "z" for ch in ql)
+    limit = task["limit"]
+    try:
+        wd = work_dir(bid)
+        script_files, synth_ok = _status_sets(bid, wd)
+        voice = book_voice(bid)
+        engine = get_adapter().name
+        items: list[dict] = []
+        hits = 0
+        scanned = 0
+        for n, c in enumerate(iter_chapters_file(wd / "chapters.json"), 1):
+            scanned = n
+            title = str(c.get("title") or "")
+            text = str(c.get("text") or "")
+            t_hit = (ql in title.lower()) if need_lower else (q in title)
+            hay = text.lower() if need_lower else text
+            pos = hay.find(ql)
+            if not t_hit and pos < 0:
+                if n % 400 == 0:
+                    _task_update(task, scanned=n)
+                    time.sleep(0)
+                continue
+            hits += 1
+            if len(items) < limit:
+                if pos >= 0:
+                    a = max(0, pos - 36)
+                    b = min(len(text), pos + len(q) + 50)
+                    sn = re.sub(r"\s+", " ", text[a:b]).strip()
+                    if a > 0:
+                        sn = "…" + sn
+                    if b < len(text):
+                        sn += "…"
+                else:
+                    sn = re.sub(r"\s+", " ", text[:90]).strip()
+                try:
+                    idx = int(c.get("index") or n)
+                except (TypeError, ValueError):
+                    idx = n
+                item = _make_chapter_item(bid, idx, title, len(text), script_files, synth_ok, voice, engine)
+                item["hit"] = "title" if t_hit else "text"
+                item["snippet"] = sn
+                try:
+                    loc = locate_chapter(bid, idx)
+                    item["cat"] = " / ".join(loc.get("path") or [])
+                except Exception:
+                    item["cat"] = ""
+                items.append(item)
+            if n % 400 == 0:
+                _task_update(task, scanned=n, total_hits=hits, items=list(items))
+                time.sleep(0)
+        _task_update(task, state="done", scanned=scanned, total_hits=hits, items=list(items))
+    except Exception as e:
+        log.exception(f"全书搜索失败 | {bid} | {q}")
+        _task_update(task, state="error", error=f"{type(e).__name__}: {e}")
+
+
+def _task_update(task: dict, **kw) -> None:
+    with _search_lock:
+        task.update(kw)
+
+
+def search_start(bid: str, q: str, limit: int = 200) -> dict:
+    if not get_meta(bid):
+        raise FileNotFoundError(f"未找到这本书的工作目录: {bid}")
+    q = (q or "").strip()
+    task_id = secrets.token_hex(8)
+    entry = _load_chapter_index(bid)
+    task = {
+        "id": task_id, "bid": bid, "q": q, "state": "running" if q else "done",
+        "scanned": 0, "total": len(entry["lite"]), "items": [], "total_hits": 0,
+        "error": "", "started": time.time(), "limit": max(1, min(int(limit or 200), 500)),
+    }
+    with _search_lock:
+        now = time.time()
+        for k in [k for k, v in _search_tasks.items() if now - float(v.get("started") or 0) > 600]:
+            _search_tasks.pop(k, None)
+        _search_tasks[task_id] = task
+    if q:
+        threading.Thread(target=_search_worker, args=(task,), daemon=True, name="book-search").start()
+    return {"task": task_id, "q": q, "total": task["total"]}
+
+
+def search_status(bid: str, task_id: str) -> dict:
+    with _search_lock:
+        t = _search_tasks.get(task_id)
+        if not t or t.get("bid") != bid:
+            return {"state": "missing", "error": "搜索任务不存在或已过期"}
+        snap = {k: t.get(k) for k in ("state", "scanned", "total", "total_hits", "q", "error")}
+        snap["items"] = list(t.get("items") or [])
+    snap["truncated"] = int(snap.get("total_hits") or 0) > len(snap["items"])
+    return snap
