@@ -97,9 +97,6 @@ const LS_KEYS = {
   tab: 'nr_lite_tab', sidebar: 'nr_lite_sidebar', theme: 'nr_lite_reader_theme', synthOpen: 'nr_lite_synth_open'
 };
 const TABS = ['read', 'chapters', 'batch', 'logs'];
-const LOG_SOURCES = [
-  { key: 'job', zh: '任务' }, { key: 'app', zh: '应用' }, { key: 'tts', zh: '语音服务' }
-];
 const SIDE_PAGE = 100, DET_PAGE = 100;
 const PREFETCH_DEFAULT = 3, PREFETCH_MIN = 1, PREFETCH_MAX = 99999, HOT_KEEP = 3;
 const PLAY_RATE_MIN = 0.01, PLAY_RATE_MAX = 3.00, PLAY_RATE_DEFAULT = 1.00, PLAY_RATE_STEP = 0.01;
@@ -114,7 +111,8 @@ const S = {
   lib: { q: '', cat: '', sort: 'name', offset: 0, limit: 60, total: 0, items: [], categories: [], loaded: false, loading: false, error: '', lastAt: 0 },
   synth: { items: [], total: 0, expanded: {}, chaptersOpen: {}, loaded: false, loading: false, error: '', lastAt: 0 },
   ui: { sidebarCollapsed: false, explorerTab: 'books', inspectorOpen: false, readerTheme: 'dark', explorerDrawer: false, chapterDrawer: false, popover: '' },
-  logSrc: '', logAuto: true, logAtTop: true, logToken: 0, logPullAt: 0, logLoading: false, logError: '', logPath: '', logPathReal: '', logTextRaw: '', logRenderedText: null, logLastSrc: '', logReqToken: 0,
+  logAuto: true, logAtTop: true, logPullAt: 0, logLoading: false, logError: '', logPath: '', logPathReal: '', logTextRaw: '', logRenderedText: null, logReqToken: 0,
+  logSwitches: null, logSwitchMeta: [],
   sel: null, selBid: null, selVer: 0, lastSelIdx: null,
   browse: { path: [], sidePage: 0, detPage: 0 },
   lazy: { chMap: new Map(), nodeMap: new Map(), pageMap: new Map(), inflight: new Map(), stats: null, statsSig: '', statsPending: '' },
@@ -1364,7 +1362,7 @@ async function openBook(bid) {
   try {
     const d = await api('/api/book/' + encodeURIComponent(bid));
     setBook(bid, d);
-    if (S.tab === 'logs') loadLog(S.logSrc || 'job', false);
+    if (S.tab === 'logs') loadLog(false);
     return true;
   } catch (e) {
     toast(e.message, 'error');
@@ -2994,7 +2992,9 @@ async function playLoop(job) {
 }
 function jobBlocksPlayback(job) {
   const j = job === undefined ? (S.ov && S.ov.job) : job;
-  return !!(j && j.status === 'running' && j.kind !== 'tts');
+  if (!j || j.status !== 'running') return false;
+  // 一键朗读在语音合成阶段可边生成边播放；程序切段、封装等阶段仍禁止启动播放。
+  return !(j.kind === 'tts' || j.phase === '② 语音合成');
 }
 /* ---------------- 任务 / 任务条 / 任务控制台 ---------------- */
 function jobKey(job) {
@@ -3214,8 +3214,6 @@ function renderJob(job) {
     const st = jobStatusInfo(job);
     const pct = jobPct(job);
     const msg = job.message || job.phase || '—';
-    const logs = (job.logs || []).slice(-40).reverse().map(zhAppLogLine);
-    const logText = logs.length ? logs.join('\n') : '';
     const stepTitle = job.phase || '—';
     const kv = [];
     kv.push(['当前步骤', stepTitle]);
@@ -3239,21 +3237,14 @@ function renderJob(job) {
       (job.error ? '<div class="nr-inlineerr" role="alert">' + icon('alert-circle', 13) + '<span class="nr-selectable">' + esc(job.error) + '</span></div>' : '') +
       jobResultHtml(job) +
       jobParamsHtml(job) +
-      '<div class="nr-section__title">任务日志 <span class="nr-hint">最新在上</span><span class="nr-hint">第 ' + logs.length + ' 行</span></div>' +
-      (logText ? '<pre class="nr-joblog">' + esc(logText) + '</pre>' : '<div class="nr-joblog__empty">（暂无任务日志）</div>') +
       '</div>';
   }
   const boxState = S.jobConsole;
   if (boxState.sig === html) return;
   if (boxState.pointerDown) { boxState.pending = true; boxState.pendingJob = job; return; }
-  const oldLog = box.querySelector('.nr-joblog');
-  const oldScroll = oldLog ? oldLog.scrollTop : 0;
-  const oldAtTop = !oldLog || oldLog.scrollTop <= 4;
   boxState.sig = html; boxState.pending = false;
   box.innerHTML = html;
   applyPct(box);
-  const newLog = box.querySelector('.nr-joblog');
-  if (newLog) newLog.scrollTop = oldAtTop ? 0 : oldScroll;
 }
 let jobBarSig = '';
 function updateJobBar(job) {
@@ -3422,7 +3413,12 @@ function renderBatchParams() {
   if (!total) rangeHtml = '<span class="nr-kv__v is-warn" id="batchRangeVal">没有章节</span>';
   else if (!selCount) rangeHtml = '<span class="nr-kv__v is-warn" id="batchRangeVal" data-empty="1">未勾选</span>';
   else if (S.sel === null || selCount === total) rangeHtml = '<span class="nr-kv__v" id="batchRangeVal">全部 ' + total + ' 章</span>';
-  else rangeHtml = '<span class="nr-kv__v is-ok nr-batch-rangeval" id="batchRangeVal">已选 ' + selCount + '/' + total + ' 章</span>';
+  else {
+    const selected = selIndices().map(function (idx) { return chapterByIndex(idx); }).filter(Boolean);
+    const names = selected.map(function (c) { return '第' + c.index + '章《' + c.title + '》'; });
+    const shown = names.slice(0, 3).join('、') + (names.length > 3 ? ' 等' + names.length + '章' : '');
+    rangeHtml = '<span class="nr-kv__v is-ok nr-batch-rangeval" id="batchRangeVal" title="' + esc(names.join('\n')) + '">已选 ' + selCount + '/' + total + ' 章' + (shown ? '：' + esc(shown) : '') + '</span>';
+  }
   const charsTxt = selCount ? (st.pending ? '统计中…' : fmtChars(st.chars)) : '0 字';
   const doneSuffix = st.pending ? '正在统计所选章节…' : ('已标 ' + st.scriptHave + ' 章 · 已合成 ' + st.synthHave + ' 章');
   let estTxt, estCls = '';
@@ -5462,7 +5458,7 @@ function renderGseedModal() {
       '<div class="nr-seedgroup"><div class="nr-seedgroup__title">' + icon('headphones', 13) + '⑤ GPT 试听结果（按与所选参考样本的相似度排序）</div>' +
         '<div id="gseedRefInfo" class="nr-seedgroup__hint"></div>' +
         '<div id="gseedResults" class="nr-qseedresults"></div>' +
-        '<div class="nr-seedgroup__hint">每个种子都以请求级 seed 真实调用 GPT-SoVITS api.py 重新推理（logs\\sovits-api.log 可查 [seed] 与 POST / 200），文件保存在 work\\&lt;书号&gt;\\gptseed\\jobs\\&lt;任务号&gt;\\gs_&lt;种子&gt;.wav，不复用旧音频；结果只保存在 GPT 单独目录。</div>' +
+        '<div class="nr-seedgroup__hint">每个种子都以请求级 seed 真实调用 GPT-SoVITS api.py 重新推理（运行日志可查 [seed] 与 POST / 200），文件保存在 work\\&lt;书号&gt;\\gptseed\\jobs\\&lt;任务号&gt;\\gs_&lt;种子&gt;.wav，不复用旧音频；结果只保存在 GPT 单独目录。</div>' +
       '</div>' +
     '</div>' +
     '<div class="nr-dialog__foot"><span id="gseedFootMeta" class="nr-seedfootbar"></span><span class="nr-spacer"></span><button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="close-gseed">关闭</button></div>' +
@@ -5628,6 +5624,7 @@ async function saveGseedRef(rel) {
     toast('GPT 参考样本已同步为本书音色：' + ((g.ref && g.ref.ref_audio_rel) || rel), 'success');
     await refreshBook(true);
     renderBatchParams();
+    if (S.gseed.open) await loadGseedState(++S.gseed.token);
   } catch (e) {
     g.refSaving = false;
     g.ref = oldRef || g.ref;
@@ -5970,18 +5967,42 @@ async function openImportPath() {
   }
 }
 
-/* ---------------- 运行日志 ---------------- */
-function renderLogTabs() {
-  const el = $('logTabs'); if (!el) return;
-  const html = LOG_SOURCES.map(function (s) {
-    const on = S.logSrc === s.key;
-    return '<button class="nr-logtab" role="tab" data-action="log-source" data-src="' + s.key + '" aria-selected="' + (on ? 'true' : 'false') + '" title="' + s.zh + '日志">' + s.zh + '</button>';
-  }).join('');
-  if (el.innerHTML !== html) el.innerHTML = html;
+/* ---------------- 运行日志（单一日志文件、单一窗口） ---------------- */
+function renderLogSwitches() {
+  const el = $('logSwitches'); if (!el) return;
+  const meta = S.logSwitchMeta || [], sw = S.logSwitches || {};
+  if (!meta.length) { el.innerHTML = '<span class="nr-logswitches__title">日志开关</span><span class="nr-logswitches__hint">读取中…</span>'; return; }
+  el.innerHTML = '<span class="nr-logswitches__title" data-tip="逐类开关：勾选立即生效并保存，重启后沿用；警告和错误始终显示">日志开关</span>' +
+    meta.map(function (m) {
+      return '<label class="nr-check nr-logswitches__item" data-tip="' + esc(m.desc || '') + '"><input type="checkbox" data-change="log-switch" data-cat="' + esc(m.id) + '"' + (sw[m.id] ? ' checked' : '') + '><span>' + esc(m.label) + '</span></label>';
+    }).join('');
+}
+async function loadLogSwitches() {
+  try {
+    const r = await api('/api/logs/switches');
+    S.logSwitches = r.switches || {};
+    S.logSwitchMeta = r.meta || [];
+    renderLogSwitches();
+  } catch (e) { renderLogSwitches(); }
+}
+async function setLogSwitch(cat, on) {
+  if (!cat) return;
+  try {
+    const body = {}; body[cat] = !!on;
+    const r = await api('/api/logs/switches', { method: 'POST', body: { switches: body } });
+    S.logSwitches = r.switches || S.logSwitches || {};
+    if (r.meta) S.logSwitchMeta = r.meta;
+    renderLogSwitches();
+    const m = (S.logSwitchMeta || []).find(function (x) { return x.id === cat; });
+    toast((on ? '已开启：' : '已关闭：') + (m ? m.label : cat), 'info', 1800);
+    loadLog(false);
+  } catch (e) {
+    renderLogSwitches();
+    toast('切换日志开关失败：' + e.message, 'error');
+  }
 }
 function logRefreshStateInfo() {
-  if (!S.logSrc) return { led: 'off', pulse: false, text: '—', title: '尚未选择日志源' };
-  const title = '每 ≥1.5 秒刷新；需同时满足：在本页签、有日志源、面板可见、窗口可见、在顶部、自动滚动开启';
+  const title = '每 ≥1.5 秒刷新；需同时满足：在本页签、面板可见、窗口可见、在顶部、自动滚动开启';
   if (viewingLogs()) return { led: 'ok', pulse: false, text: '自动刷新中', title: title };
   if (S.logAuto === false) return { led: 'off', pulse: false, text: '自动滚动已关闭', title: title };
   if (document.visibilityState !== 'visible') return { led: 'off', pulse: false, text: '窗口后台已暂停', title: title };
@@ -5993,8 +6014,8 @@ function updateLogScrollUi() {
   const lt = $('logText'); const atTop = !lt || lt.scrollTop <= 4;
   S.logAtTop = atTop;
   const b1 = $('btnLogLatest'), b2 = $('logLatest');
-  if (b1) { b1.disabled = atTop || !S.logSrc; b1.title = atTop ? '已在最新位置' : '回到最新（顶部）'; }
-  if (b2) b2.hidden = atTop || !S.logSrc;
+  if (b1) { b1.disabled = atTop; b1.title = atTop ? '已在最新位置' : '回到最新（顶部）'; }
+  if (b2) b2.hidden = atTop;
 }
 function renderLogShellState() {
   const im = $('logRefreshState');
@@ -6009,17 +6030,17 @@ function renderLogShellState() {
   const cp = $('btnCopyLogPath');
   if (cp) {
     cp.disabled = !S.logPathReal;
-    cp.title = S.logPathReal ? '复制日志路径' : '任务日志没有可复制的文件路径';
+    cp.title = S.logPathReal ? '复制日志路径' : '日志路径未知';
     cp.dataset.tip = cp.title;
   }
   const err = $('logError'); if (err) {
-    if (S.logError && S.logError.src === S.logSrc) {
+    if (S.logError) {
       err.hidden = false;
       err.innerHTML = icon('alert-triangle', 24) + '<div class="nr-empty__title">日志加载失败</div><div class="nr-empty__desc">' + esc(S.logError.msg) + '</div><button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="log-refresh">重试</button>';
     } else err.hidden = true;
   }
   const load = $('logLoading'); if (load) load.hidden = !S.logLoading;
-  const lt = $('logText'); if (lt) lt.hidden = !!(S.logError && S.logError.src === S.logSrc) || !!S.logLoading;
+  const lt = $('logText'); if (lt) lt.hidden = !!S.logError || !!S.logLoading;
   updateLogScrollUi();
 }
 function classifyLogLine(line) {
@@ -6054,71 +6075,38 @@ function setLogPlaceholder(emptyText) {
   el.innerHTML = '<span class="nr-log__line nr-log__line--empty">' + esc(emptyText) + '</span>';
   el.scrollTop = 0;
 }
-async function loadLog(src, silent) {
-  if (!src) src = 'job';
-  S.logSrc = src;
+async function loadLog(silent) {
   S.logPullAt = Date.now();
-  renderLogTabs();
-  const token = ++S.logReqToken;
-  if (src === 'job') {
-    S.logLoading = false; S.logError = ''; S.logPathReal = '';
-    const j = S.ov && S.ov.job;
-    const info = j ? ('任务日志 · 最新在上 · 当前任务 ' + (j.kind_label || j.kind || '') + '（' + (j.status || '') + '）') : '任务日志 · 最新在上';
-    S.logPath = info;
-    S.logPathReal = '';
-    const logs = j && j.logs && j.logs.length ? j.logs.slice(-40).reverse().map(zhAppLogLine) : [];
-    const jobSig = 'job|' + info + '|' + logs.join('\n');
-    S.logLastSrc = src;
-    // 轮询每次都会调用 loadLog('job', true)：内容和路径都没变时直接返回，避免每 1.2 秒重绘页签和外壳
-    if (S.logJobSig === jobSig && S.logRenderedText === (logs.length ? ('t:' + logs.join('\n')) : 'e:（当前没有任务日志）')) { S.logPath = info; S.logPathReal = ''; return; }
-    S.logJobSig = jobSig;
-    if (logs.length) setLogContent(logs.join('\n'), ''); else setLogPlaceholder('（当前没有任务日志）');
-    renderLogShellState();
-    return;
-  }
   S.logError = '';
-  if (!silent) S.logLoading = true;
+  const token = ++S.logReqToken;
   if (!silent) {
+    S.logLoading = true;
     S.logPath = '读取中…';
     S.logPathReal = '';
-    if (S.logLastSrc !== src) { S.logRenderedText = ''; S.logTextRaw = ''; const el = $('logText'); if (el) el.innerHTML = ''; }
+    loadLogSwitches();
   }
   renderLogShellState();
   try {
-    const r = await api('/api/logs/source?src=' + encodeURIComponent(src) + '&lines=300');
-    if (token !== S.logReqToken || S.logSrc !== src) return;
-    const isEngine = (src === 'llm' || src === 'tts');
-    let txt = r.text || '';
-    // 引擎日志翻成中文再显示（服务端已翻过的中文行不会被再次匹配，原样通过）
-    if (isEngine && !r.zh) txt = txt ? txt.split('\n').map(zhEngineLine).join('\n') : '';
-    else if (src === 'app') txt = txt ? txt.split('\n').map(zhAppLogLine).join('\n') : '';
+    const r = await api('/api/logs?lines=300');
+    if (token !== S.logReqToken) return;
+    const txt = r.text ? r.text.split('\n').map(zhAppLogLine).join('\n') : '';
     S.logLoading = false; S.logError = '';
     S.logPathReal = r.path || '';
-    S.logPath = (r.path || '日志路径未知') + (isEngine ? '（引擎日志已自动译成中文；原始英文仍在日志文件）' : (src === 'app' ? '（原始日志）' : ''));
+    S.logPath = r.path || '日志路径未知';
     S.logTextRaw = txt;
-    S.logLastSrc = src;
     if (txt) setLogContent(txt, ''); else setLogPlaceholder('（暂无日志）');
     renderLogShellState();
   } catch (e) {
-    if (token !== S.logReqToken || S.logSrc !== src) return;
+    if (token !== S.logReqToken) return;
     S.logLoading = false;
     if (silent) { renderLogShellState(); return; }
-    S.logError = { src: src, msg: e.message };
+    S.logError = { msg: e.message };
     renderLogShellState();
   }
 }
-function switchLogSource(src) {
-  if (LOG_SOURCES.every(function (s) { return s.key !== src; })) return;
-  if (S.logSrc === src && S.logLastSrc === src && !S.logError) { loadLog(src, false); return; }
-  S.logSrc = src; S.logError = ''; S.logLoading = false;
-  S.logPath = ''; S.logPathReal = ''; S.logRenderedText = ''; S.logTextRaw = ''; S.logLastSrc = '';
-  const el = $('logText'); if (el) el.innerHTML = '';
-  renderLogTabs();
-  loadLog(src, false);
-}
 function viewingLogs() {
   const panel = $('panelLogs'), el = $('logText');
-  if (S.tab !== 'logs' || !S.logSrc) return false;
+  if (S.tab !== 'logs') return false;
   if (!panel || panel.hidden || panel.style.display === 'none' || !panel.clientHeight) return false;
   if (document.visibilityState !== 'visible') return false;
   if (S.logAuto === false) return false;
@@ -6127,7 +6115,7 @@ function viewingLogs() {
 function setLogAuto(checked) {
   S.logAuto = !!checked;
   renderLogShellState();
-  if (S.logAuto && viewingLogs()) loadLog(S.logSrc, true);
+  if (S.logAuto && viewingLogs()) loadLog(true);
 }
 
 /* ---------------- 检查器 ---------------- */
@@ -6226,7 +6214,7 @@ function refreshVisiblePanel() {
   if (S.tab === 'read') renderBook();
   else if (S.tab === 'chapters') { renderChaptersPanel(); }
   else if (S.tab === 'batch') { renderBatchParams(); renderJob(S.ov && S.ov.job); }
-  else if (S.tab === 'logs') { renderLogTabs(); }
+  else if (S.tab === 'logs') { loadLog(false); }
 }
 function switchTab(tab, opts) {
   tab = sanitizeTab(tab);
@@ -6240,7 +6228,7 @@ function switchTab(tab, opts) {
     if (tab === 'read') { renderBook(); }
     else if (tab === 'chapters') { renderChaptersPanel(); renderChapters(); }
     else if (tab === 'batch') { renderBatchParams(); renderJob(S.ov && S.ov.job); }
-    else if (tab === 'logs') { if (!S.logSrc) S.logSrc = 'job'; renderLogTabs(); loadLog(S.logSrc, false); }
+    else if (tab === 'logs') { loadLog(false); }
   }
   updateJobBar(S.ov && S.ov.job);
   if (opts && opts.focusSel) { const f = document.querySelector(opts.focusSel); if (f) try { f.focus(); } catch (e) {} }
@@ -6388,7 +6376,7 @@ async function pollOnce() {
           refreshBook(true);
           refreshSynthLibrary(false);
           refreshBooks(false);
-          if (S.tab === 'logs' && S.logSrc === 'job') loadLog('job', true);
+          if (S.tab === 'logs') loadLog(true);
           updateJobBar(job);
           if (st === 'done') toast('任务完成：' + (job.kind_label || ''), 'success');
           if (st === 'error') toast('任务出错：' + (job.error || ''), 'error');
@@ -6400,11 +6388,9 @@ async function pollOnce() {
       } else {
         if (S.prevJobStatus != null && S.book) { updatePlayInfo(); }
         S.prevJobStatus = null;
-        if (S.logSrc === 'job' && S.tab === 'logs' && !S.logLoading) loadLog('job', true);
       }
-      if (viewingLogs() && Date.now() - (S.logPullAt || 0) >= 1500) loadLog(S.logSrc, true);
+      if (viewingLogs() && Date.now() - (S.logPullAt || 0) >= 1500) loadLog(true);
       renderLogShellState();
-      if (S.bid && S.ov && S.tab === 'logs' && S.logSrc === 'job') { /* job 日志在 body 区轮询时按需刷新 */ }
     }
   } catch (e) { /* 网页服务暂时不可达：下一轮再试 */ }
   finally {
@@ -6463,7 +6449,7 @@ async function handleAction(action, el, ev) {
     case 'restart-backend': await restartBackend(); break;
     case 'svc-close': closeSvcPopover(); break;
     case 'svc-action': { const act = el.dataset.act; if (act) await svcAction(S.svcPop.which, act); break; }
-    case 'svc-log': { const which = el.dataset.which || el.dataset.svc || S.svcPop.which; closeSvcPopover(); if (S.book) switchTab('logs'); S.logSrc = which === 'tts' ? 'tts' : 'llm'; S.logError = ''; S.logPath = ''; S.logPathReal = ''; S.logRenderedText = ''; S.logLastSrc = ''; renderLogTabs(); loadLog(S.logSrc, false); break; }
+    case 'svc-log': { closeSvcPopover(); if (S.book) switchTab('logs'); else { S.logError = ''; loadLog(false); } break; }
     case 'switch-explorer': switchExplorerTab(el.dataset.tab); break;
     case 'global-clear': { const q = $('globalQ'); if (q) q.value = ''; applyLibQuery('', true); break; }
     case 'lib-clear': { const q = $('libQ'); if (q) q.value = ''; applyLibQuery('', true); break; }
@@ -6522,10 +6508,9 @@ async function handleAction(action, el, ev) {
     case 'job-pause': await jobAction('pause'); break;
     case 'job-resume': await jobAction('resume'); break;
     case 'job-stop': await jobAction('stop'); break;
-    case 'view-job-logs': switchTab('logs'); S.logSrc = 'job'; S.logError = ''; S.logPathReal = ''; S.logRenderedText = ''; loadLog('job', false); break;
-    case 'log-source': switchLogSource(el.dataset.src); break;
-    case 'log-refresh': loadLog(S.logSrc || 'job', false); break;
-    case 'log-latest': { const lt = $('logText'); if (lt) lt.scrollTop = 0; S.logAtTop = true; updateLogScrollUi(); renderLogShellState(); if (S.logSrc) loadLog(S.logSrc, true); break; }
+    case 'view-job-logs': if (S.tab === 'logs') loadLog(false); else switchTab('logs'); break;
+    case 'log-refresh': loadLog(false); break;
+    case 'log-latest': { const lt = $('logText'); if (lt) lt.scrollTop = 0; S.logAtTop = true; updateLogScrollUi(); renderLogShellState(); loadLog(true); break; }
     case 'log-copy-path': if (S.logPathReal) doCopy(S.logPathReal, '已复制日志路径'); break;
     case 'close-edit': requestCloseEdit(); break;
     case 'save-edit': saveEdit(); break;
@@ -6578,6 +6563,7 @@ function handleChange(ev) {
   if (!t) return;
   if (t.id === 'playRate') { commitPlaybackRateInput(t, true); return; }
   if (t.id === 'logAutoSwitch') { setLogAuto(t.checked); return; }
+  if (t.dataset && t.dataset.change === 'log-switch') { setLogSwitch(t.dataset.cat, t.checked); return; }
   if (t.id === 'libCat') { S.lib.cat = t.value; S.lib.offset = 0; refreshBooks(false, false); return; }
   if (t.id === 'libSort') { S.lib.sort = t.value; S.lib.offset = 0; refreshBooks(false, false); return; }
   if (!t.dataset) return;
@@ -6975,16 +6961,13 @@ async function init() {
     if (!ok) { removeLS(LS_KEYS.bid); S.bid = null; S.book = null; const ev = $('emptyView'), main = $('main'); if (ev) ev.hidden = false; if (main) main.hidden = true; }
   }
   if (S.book) {
-    if (S.tab === 'logs') { if (!S.logSrc) S.logSrc = 'job'; renderLogTabs(); loadLog(S.logSrc, false); }
+    if (S.tab === 'logs') loadLog(false);
     else if (S.tab === 'batch') { renderBatchParams(); renderJob(S.ov && S.ov.job); }
     else if (S.tab === 'chapters') { renderChaptersPanel(); }
   } else if (S.tab === 'logs') {
-    if (!S.logSrc) S.logSrc = 'job';
-    renderLogTabs();
-    loadLog(S.logSrc, false);
+    loadLog(false);
   }
   renderStatusBar();
-  renderLogTabs();
 }
 window.__nr = {
   version: '2.0',

@@ -9,6 +9,7 @@ __pycache__/
 work/
 out/
 logs/
+样本/
 books/
 models/
 vendor/

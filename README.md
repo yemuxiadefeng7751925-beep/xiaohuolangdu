@@ -64,14 +64,14 @@ I:\novel_reader_lite\
 │  ├─ audio.py         WAV 统一 24k/mono/s16、拼接、淡出
 │  ├─ mux.py           ffmpeg 封装 M4B（章节标记）/ MP3
 │  ├─ library.py       书库扫描、工作目录、成品命名、每本书音色
-│  ├─ logging_setup.py logs\app-日期.log、logs\error.log
+│  ├─ logging_setup.py 统一日志：logs\novel-启动时间.log（启动轮换，最多 10 份）
 │  └─ static\index.html 中文网页界面
 ├─ .venv\              独立 Python 3.11 环境（fastapi/uvicorn/requests/lxml/python-multipart）
 ├─ .cache\             pip/temp 缓存 + CHM 解包缓存（.cache\chm\，不写 C 盘）
 ├─ work\<书名>_<hash>\ meta.json / chapters.json / voice.json / progress.json / script\ch0001.json / wav\*.wav / live\*.wav / synth\ch0001.wav|.json
 ├─ out\                成品 M4B / MP3
 ├─ books\              上传的书
-├─ logs\               应用与模型日志
+├─ logs\               统一运行日志（所有模块与子进程输出同一个文件）
 ├─ 启动网页.bat / 启动网页.vbs / 停止网页.bat
 └─ requirements.txt
 ```
@@ -142,19 +142,26 @@ I:\novel_reader_lite\
 | POST | `/api/book/{bid}/{script\|tts\|mux\|auto}` | 启动任务（`chapters` 传章节号数组只处理勾选的章节，`null`/省略 = 全部） |
 | POST | `/api/book/{bid}/voice` | 改本书音色（网页已不显示，默认 Serena） |
 | POST | `/api/job/{pause\|resume\|stop}` | 任务控制 |
-| GET | `/api/logs/source?src=app\|llm\|tts` | 日志尾部 |
+| GET | `/api/logs?lines=300&level=all` | 当前启动的统一日志尾部（最新在上，引擎来源行展示时中文化） |
+| GET/POST | `/api/logs/switches` | 日志分类开关：读/改各类日志开关，立即生效并持久化到 `.cache\log_switches.json` |
 | GET | `/api/book/{bid}/output/{m4b\|mp3}` | 下载成品 |
 
 ## 日志管理（`logs\`）
 
-| 文件 | 写入方式 | 清理/轮转 |
-|---|---|---|
-| `app-YYYY-MM-DD.log` | 应用 INFO+ 日志，`DailyFileHandler` 按天切（跨零点自动换新文件） | 保留 `LOG_KEEP_DAYS` 天（默认 14），启动时和跨天时删超期日日志 |
-| `error.log` | 应用 ERROR+ 堆栈 | `RotatingFileHandler`，2MB 一份，保留 3 份（`.1` `.2`） |
-| `llm-server.log`、`speechcpp-serve.log` | 标注模型 / 语音服务的 stdout+stderr，追加写 | 每次服务启动前检查，超过 `LOG_MAX_MB`（默认 5MB）就轮转成 `.log.1`（只留 1 份旧的） |
-| `web.out.log`、`web.err.log` | pythonw 无控制台时重定向的 stdout/stderr，追加写 | 每次启动网页服务前检查，超过 `LOG_MAX_MB` 同样轮转成 `.1` |
+所有模块、uvicorn、标准输出/错误，以及标注模型 / 语音服务子进程的 stdout+stderr，统一经 `app/logging_setup.py` 写入同一个日志文件。
 
-环境变量可改：`LOG_KEEP_DAYS`（默认 14）、`LOG_MAX_MB`（默认 5）。网页日志接口返回的行序是**最新在最上面**（`tail_logs` 和 `/api/logs/source` 的模型日志都做了倒序）。
+| 项目 | 规则 |
+|---|---|
+| 文件名 | `logs\novel-YYYYMMDD-HHMMSS-序号.log`，每次启动后端新建一份（启动轮换） |
+| 保留份数 | 最多 `LOG_KEEP_FILES` 份（默认 10，含当前），超出时自动删除最旧的 |
+| 行格式 | `时间 \| 级别 \| 中文来源 \| 内容`；来源如 网页服务 / 任务 / 语音服务 / 标注模型 / 合成 / 封装 |
+| 子进程输出 | 父进程管道逐行读取后经统一日志模块写入，带来源标签 标注模型 / 语音服务 |
+| 网页显示 | 只保留一个【运行日志】窗口，读取当前启动的日志文件，最新在上；任务控制台只显示当前进度摘要，不再重复显示日志 |
+| 日志开关 | 【运行日志】面板顶部逐类勾选，立即生效并保存，重启后沿用：常规日志(开)、引擎输出(开)、网页访问(关)、状态轮询(关)、音频就绪等待(关)、引擎进度条(关)。告警/错误/异常始终落盘，不受开关影响 |
+| 访问日志级别 | `uvicorn.run(..., log_level=None)` 由日志开关统一控制 `uvicorn.access` 级别；不要改回 `log_level="info"`，否则启动时会把访问日志级别重设回 INFO |
+| 历史日志 | 旧 `app-*.log`、`error.log`、`web.*.log`、`llm-server.log`、`speechcpp-serve.log`、`sovits-api.log` 不迁移、不合并、不再写入 |
+
+环境变量可改：`LOG_KEEP_FILES`（默认 10）、`LOG_FILE_PREFIX`（默认 `novel`）、`LOG_SWITCH_FILE`（默认 `.cache\log_switches.json`）。
 
 ## 可借鉴的开源项目（调研结论：没有同架构可直接替换的，只借交互/机制）
 

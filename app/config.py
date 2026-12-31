@@ -349,9 +349,11 @@ WEB_PORT = int(_env("WEB_PORT", "8503"))
 UI_ALIVE_FILE = Path(_env("UI_ALIVE_FILE", str(ROOT / ".cache" / "ui_alive.json")))
 UI_ALIVE_FRESH = float(_env("UI_ALIVE_FRESH", "90"))
 
-# ---------------- 日志清理 ----------------
-LOG_KEEP_DAYS = int(_env("LOG_KEEP_DAYS", "14"))   # app-日期.log 保留天数，超期在启动/跨天时删除
-LOG_MAX_MB = float(_env("LOG_MAX_MB", "5"))        # 单个服务日志超过这么大，在启动/服务重启前轮转成 .1（保留 1 份）
+# ---------------- 日志 ----------------
+LOG_KEEP_FILES = int(_env("LOG_KEEP_FILES", "10"))   # 统一日志每次启动新开一份，最多保留 LOG_KEEP_FILES 份（含当前）
+LOG_FILE_PREFIX = _env("LOG_FILE_PREFIX", "novel")   # 日志文件名前缀：logs/novel-YYYYMMDD-HHMMSS.log
+# 网页【日志开关】逐类开关状态，重启后沿用
+LOG_SWITCH_FILE = Path(_env("LOG_SWITCH_FILE", str(ROOT / ".cache" / "log_switches.json")))
 
 
 def ensure_dirs() -> None:

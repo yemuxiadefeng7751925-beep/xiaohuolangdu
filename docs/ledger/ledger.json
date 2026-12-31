@@ -2253,6 +2253,114 @@
           "path": "tools/verify_progseg.py"
         }
       ]
+    },
+    {
+      "id": "LOG-001",
+      "title": "网页逐类日志开关：统一管理高频噪音，运行期可单独打开排查",
+      "kind": "decision",
+      "status": "verified",
+      "scope": [
+        "日志开关",
+        "访问日志",
+        "状态轮询",
+        "进度条",
+        "日志降噪",
+        "uvicorn"
+      ],
+      "first_seen": "2026-12-31",
+      "last_verified": "2026-12-31",
+      "summary": "新增统一日志分类开关：6 类日志（常规/引擎输出/网页访问/状态轮询/音频就绪等待/引擎进度条）在网页【运行日志】顶部逐类勾选，默认只关闭高频噪音；开关经 /api/logs/switches 立即生效并持久化到 .cache/log_switches.json，重启沿用；WARNING 及以上始终落盘。uvicorn 启动改为 log_level=None，避免启动时把 uvicorn.access 重设回 INFO。",
+      "verified_facts": [
+        "app/logging_setup.py 新增 LOG_CATEGORIES / get_switches / set_switches / log_switch_meta / _classify；_SourceFilter 按类别与开关决定落盘，progress 开关打开时保留原始进度行，关闭时与正文同行只写去掉进度条后的正文；audit/engine/core 类别关闭时告警与错误仍保留。",
+        "访问类（access/poll/audio_wait）全部关闭时 uvicorn.access 级别压到 WARNING，源头不生成访问记录；任一打开即设为 INFO 并由过滤器逐条分流。",
+        "app/server.py 新增 GET/POST /api/logs/switches；启动参数改为 uvicorn.run(..., log_level=None, log_config=None)，避免 uvicorn.configure_logging 覆盖日志开关设置的级别。",
+        "app/modelctl.py 子进程输出不再预先 _strip_noise，改为原样交给统一日志过滤器，由开关决定落盘。",
+        "网页【运行日志】面板顶部新增日志开关条（index.html/ui.js/ui.css），勾选即 POST 保存并刷新日志。",
+        "独立进程验证：默认仅常规/引擎输出落盘；poll/audio_wait/access/progress 打开后对应行出现；core/engine 关闭时 INFO 被隐藏而 WARNING 保留；混合进度行关闭进度时只保留正文；开关文件原子写入可重新读取；uvicorn.Config(log_level=None).configure_logging() 后 uvicorn.access 仍保持 WARNING。"
+      ],
+      "pitfalls": [
+        {
+          "symptom": "重启后端后 /api/overview 200 访问日志仍刷屏，过滤器与 logger 级别设置看似无效",
+          "cause": "uvicorn.run 传入 log_level=\"info\"，uvicorn.Config.configure_logging 在启动时把 uvicorn.access 级别重设为 INFO，覆盖 logging_setup.setup 中的设置",
+          "avoid": "uvicorn.run 使用 log_level=None，由 logging_setup 的日志开关统一管理 uvicorn.access 级别；不要只靠过滤器"
+        },
+        {
+          "symptom": "子进程进度条日志在开关打开后仍看不到",
+          "cause": "modelctl._pump_output 先用 _strip_noise 丢弃进度行再写日志，过滤器收不到原文",
+          "avoid": "子进程输出原样交给 logger，由 _SourceFilter 按开关分类落盘"
+        }
+      ],
+      "do_not_redo": [
+        "不要把 uvicorn.run 改回 log_level=\"info\"",
+        "不要用永久删除日志行的方式降噪；必须保留逐类开关",
+        "不要让开关隐藏 WARNING/ERROR/CRITICAL"
+      ],
+      "attempts": [
+        {
+          "date": "2026-12-31",
+          "intent": "实现网页逐类日志开关，解决重启后访问日志继续刷屏与排查时看不到被过滤日志的问题",
+          "actual": "logging_setup.py 增加分类开关与持久化；server.py 增加接口并改 log_level=None；modelctl.py 输出交给过滤器；index.html/ui.js/ui.css 增加开关条；README 同步",
+          "outcome": "py_compile 通过；独立进程验证分类过滤、持久化、接口往返与 uvicorn 级别不被覆盖均通过",
+          "verdict": "kept"
+        }
+      ],
+      "changed_files": [
+        "app/logging_setup.py",
+        "app/config.py",
+        "app/server.py",
+        "app/modelctl.py",
+        "app/static/index.html",
+        "app/static/ui.js",
+        "app/static/ui.css",
+        "README.md",
+        "docs/ledger/ledger.json",
+        "docs/ledger/LEDGER.md"
+      ],
+      "backups": [],
+      "verification": [
+        {
+          "date": "2026-12-31",
+          "method": ".venv/Scripts/python.exe -m py_compile app/logging_setup.py app/server.py app/modelctl.py app/config.py",
+          "result": "py_compile ok",
+          "status": "verified"
+        },
+        {
+          "date": "2026-12-31",
+          "method": "独立进程脚本：默认/逐类开启/关闭、混合进度行、409、/health、持久化、uvicorn configure_logging(log_level=None)",
+          "result": "全部断言通过",
+          "status": "verified"
+        },
+        {
+          "date": "2026-12-31",
+          "method": "直接调用 /api/logs/switches 处理函数（GET/POST/缺少参数 400）",
+          "result": "通过",
+          "status": "verified"
+        }
+      ],
+      "unresolved": [
+        {
+          "item": "网页端开关条交互与重启后端后 /api/overview 不再刷屏",
+          "impact": "需真实浏览器复现确认界面与运行期行为",
+          "next_step": "用户在网页重启后端，勾选/取消日志开关并观察日志区变化"
+        }
+      ],
+      "tags": [
+        "日志开关",
+        "日志降噪",
+        "uvicorn",
+        "状态轮询",
+        "进度条"
+      ],
+      "links": [
+        {
+          "label": "统一日志与开关",
+          "path": "app/logging_setup.py"
+        },
+        {
+          "label": "日志接口与启动参数",
+          "path": "app/server.py"
+        }
+      ]
     }
   ]
 }

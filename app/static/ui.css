@@ -516,6 +516,11 @@ table.nr-grid td.nr-cell-state{display:table-cell}
 .nr-logstate .nr-led--warn{animation:nr-pulse 1.4s ease-in-out infinite}
 .nr-logpath{height:28px;flex:none;display:flex;align-items:center;gap:4px;padding:0 8px;background:var(--bg-inset);border-bottom:1px solid var(--line);color:var(--text-dim);font-size:11px;min-width:0}
 .nr-logpath__text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}
+.nr-logswitches{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;padding:5px 8px;background:var(--bg-inset);border-bottom:1px solid var(--line);font-size:11px;color:var(--text-dim)}
+.nr-logswitches__title{font-weight:600;color:var(--text-dim)}
+.nr-logswitches__hint{color:var(--text-dim)}
+.nr-logswitches__item{font-size:11px;color:var(--text-dim)}
+.nr-logswitches__item:hover{color:var(--text-hi)}
 .nr-logwrap{flex:1;min-height:0;position:relative;background:var(--bg-void);overflow:hidden}
 .nr-log{position:absolute;inset:0;margin:0;padding:8px 12px 32px 46px;overflow:auto;font-family:var(--font-ui);font-size:12px;line-height:1.65;color:var(--text);white-space:pre-wrap;word-break:break-all;counter-reset:nrlog;tab-size:2}
 .nr-log__line{display:block;position:relative;min-height:18px;padding:0 4px 0 6px}

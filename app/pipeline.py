@@ -3,7 +3,6 @@
 import logging
 import threading
 import time
-from collections import deque
 from pathlib import Path
 
 from . import annotate, config, library, modelctl, mux, synth
@@ -162,14 +161,13 @@ class Job:
         self.started = time.time()
         self.ended: float | None = None
         self.result: dict | None = None
-        self.logs: deque[str] = deque(maxlen=160)
         self.steps: list[dict] = []
         if kind == "auto":
             self.steps = [{"id": sid, "label": lab, "state": "pending", "detail": ""}
                           for sid, lab in AUTO_STEPS]
 
     def say(self, msg: str) -> None:
-        self.logs.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
+        """任务进度只经统一日志模块落盘（网页【运行日志】查看），任务控制台仅显示当前摘要。"""
         self.message = msg
         log.info(f"{self.book_id} | {msg}")
 
@@ -193,7 +191,7 @@ class Job:
             "elapsed_s": round((self.ended or time.time()) - self.started),
             "paused": self.ctl.pause.is_set(), "stopping": self.ctl.stop.is_set(),
             "started": self.started, "ended": self.ended, "result": self.result,
-            "steps": [dict(s) for s in self.steps], "logs": list(self.logs)[-40:],
+            "steps": [dict(s) for s in self.steps],
             "params": {k: v for k, v in self.params.items() if k in ("chapters", "force", "formats", "force_tts", "tts_model")},
         }
 
@@ -449,8 +447,7 @@ class Runner:
                     raise RuntimeError(msg)
                 ok, info = adapter.health()
                 if not ok:
-                    log_name = "sovits-api.log" if config.tts_engine() == "sovits" else "speechcpp-serve.log"
-                    raise RuntimeError(f"语音服务进程已启动但接口未就绪，请查看 {log_name}")
+                    raise RuntimeError("语音服务进程已启动但接口未就绪，请查看【运行日志】")
                 job.say("语音服务就绪")
             if config.tts_engine() == "sovits":
                 job.say(f"语音引擎：{adapter.label}｜权重 {Path(str(config.SOVITS_VITS_MODEL)).name}")

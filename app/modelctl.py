@@ -15,17 +15,18 @@ import ctypes
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
 
-from . import config
-from .logging_setup import rotate_if_big
+from . import config, logging_setup
 
 log = logging.getLogger("nr.modelctl")
 
@@ -200,33 +201,12 @@ def _kill_pid(pid: int) -> None:
     _img_cache.pop(pid, None)
 
 
-def _read_tail(path: Path, n: int = 220) -> str:
-    try:
-        with path.open("rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            f.seek(max(0, size - 9000))
-            data = f.read().decode("utf-8", "replace")
-        return data[-n:].strip()
-    except Exception:
-        return ""
-
-
-def _log_lines(path: Path, n: int = 14) -> list[str]:
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        return [l for l in lines if l.strip()][-n:]
-    except Exception:
-        return []
-
-
 # ---------------- 服务基类 ----------------
 class _Service:
     name = ""
     label = ""
     port = 0
     exe_name = ""          # 用于判断外部占用进程能否被我们结束
-    log_file = ""
     health_timeout = 1.5
 
     def __init__(self):
@@ -235,6 +215,7 @@ class _Service:
         self.owned = False          # 是否由本进程启动
         self.error = ""
         self._lock = threading.RLock()
+        self._tail: deque[str] = deque(maxlen=200)   # 本服务最近输出（同时已写入统一日志）
 
     # 子类实现
     def _health_url(self) -> str: raise NotImplementedError
@@ -243,13 +224,51 @@ class _Service:
     def _model_info(self) -> dict: return {}
 
     def log_path(self) -> Path:
-        return config.LOGS_DIR / self.log_file
+        """统一日志文件路径（所有服务日志都汇入同一个文件）。"""
+        return logging_setup.current_log_path()
+
+    def tail_lines(self, n: int = 14) -> list[str]:
+        return [ln for ln in list(self._tail) if ln.strip()][-n:]
+
+    def tail_text(self, n: int = 220) -> str:
+        return "\n".join(list(self._tail))[-n:].strip()
+
+    def _pump_output(self, proc: subprocess.Popen, logger_name: str) -> None:
+        """逐块读取子进程 stdout+stderr（含 \\r 进度行），按行经统一日志模块写入同一个日志文件。"""
+        logger = logging.getLogger(logger_name)
+        stream = proc.stdout
+        buf = b""
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                parts = re.split(rb"[\r\n]+", buf)
+                buf = parts.pop()
+                for raw in parts:
+                    line = raw.decode("utf-8", "replace").strip()
+                    if line:
+                        self._tail.append(line)
+                        # 原样交给统一日志过滤器：是否落盘由网页【日志开关】逐类决定
+                        logger.info(line)
+            tail = buf.decode("utf-8", "replace").strip()
+            if tail:
+                self._tail.append(tail)
+                logger.info(tail)
+        except Exception as e:
+            log.warning(f"读取 {self.label} 输出失败：{type(e).__name__}: {e}")
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
 
     def _reap(self):
         if self.proc and self.proc.poll() is not None:
             rc = self.proc.returncode
             if rc not in (0, None) and not self.error:
-                self.error = f"进程退出码 {rc}：{_read_tail(self.log_path())}"
+                self.error = f"进程退出码 {rc}：{self.tail_text()}"
             self.proc = None
             self.owned = False
 
@@ -285,7 +304,7 @@ class _Service:
                 "pid": pid or None, "owned": bool(self.owned and self.proc),
                 "started_at": self.started_at, "uptime_s": round(time.time() - self.started_at) if (self.started_at and state != "stopped") else None,
                 "error": self.error if state == "error" else "",
-                "detail": detail, "log_tail": _log_lines(self.log_path(), 14),
+                "detail": detail, "log_tail": self.tail_lines(14),
                 "log_path": str(self.log_path()),
             }
             info.update(self._model_info())
@@ -340,21 +359,18 @@ class _Service:
             model_arg = self._model_arg(cmd)
             if not Path(model_arg).exists():
                 return False, f"找不到模型文件：{model_arg}"
-            lp = self.log_path()
-            lp.parent.mkdir(parents=True, exist_ok=True)
-            rotate_if_big(lp, int(config.LOG_MAX_MB * 1024 * 1024))   # 服务日志超过上限：启动前轮转成 .1，只留 1 份
-            with lp.open("a", encoding="utf-8") as f:
-                f.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} start | {' '.join(cmd)} =====\n")
-            logf = lp.open("ab")
+            self._tail.clear()
+            engine_logger = "nr.engine.llm" if self.name == "llm" else "nr.engine.tts"
+            logging.getLogger(engine_logger).info(f"===== {time.strftime('%Y-%m-%d %H:%M:%S')} 启动 {self.label} | {' '.join(cmd)} =====")
             try:
-                self.proc = subprocess.Popen(cmd, cwd=str(cwd), stdout=logf, stderr=subprocess.STDOUT,
-                                             stdin=subprocess.DEVNULL,
+                self.proc = subprocess.Popen(cmd, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                             stdin=subprocess.DEVNULL, bufsize=0,
                                              creationflags=CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
             except Exception as e:
                 self.error = f"启动失败：{type(e).__name__}: {e}"
                 return False, self.error
-            finally:
-                logf.close()
+            threading.Thread(target=self._pump_output, args=(self.proc, engine_logger), daemon=True,
+                             name=f"engine-log-{self.name}").start()
             _job().add(self.proc.pid, int(self.proc._handle))  # 主进程退出时由系统连带结束它
             self.owned = True
             self.started_at = time.time()
@@ -379,7 +395,7 @@ class _Service:
             if self.owned:
                 # 我们起的进程中途退出
                 self.owned = False
-                self.error = f"进程提前退出：{_read_tail(self.log_path())}"
+                self.error = f"进程提前退出：{self.tail_text()}"
                 return False, f"{self.label} 启动失败：{self.error}"
             # 外部启动的服务（LocModel / 命令行）：按端口 pid 判断是否还在加载
             pid = _port_pid(self.port)
@@ -388,8 +404,8 @@ class _Service:
                     tick(time.time() - t0)
                 time.sleep(0.6)
                 continue
-            return False, f"{self.label} 启动失败：{self.error or _read_tail(self.log_path()) or '进程已退出'}"
-        return False, f"{self.label} 加载超时（{timeout}s）。日志：{_read_tail(self.log_path())}"
+            return False, f"{self.label} 启动失败：{self.error or self.tail_text() or '进程已退出'}"
+        return False, f"{self.label} 加载超时（{timeout}s）。日志：{self.tail_text()}"
 
 
 # ---------------- 标注模型：下拉选择 + 按模型自动配置 ----------------
@@ -516,7 +532,6 @@ class LLMService(_Service):
     label = "情绪标注模型"
     port = LLM_PORT
     exe_name = "llama-server.exe"
-    log_file = "llm-server.log"
     health_timeout = 1.5
 
     def __init__(self):
@@ -660,10 +675,6 @@ class TTSService(_Service):
     @property
     def exe_name(self) -> str:
         return "python.exe" if self._is_sovits else "speech.exe"
-
-    @property
-    def log_file(self) -> str:
-        return "sovits-api.log" if self._is_sovits else "speechcpp-serve.log"
 
     def __init__(self):
         super().__init__()

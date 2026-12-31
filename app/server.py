@@ -21,25 +21,17 @@ from fastapi.staticfiles import StaticFiles
 from . import annotate, config, gptseed, library, modelctl, pipeline, progseg, quickseed, sampleprofile, synth
 from .parsers import chm as chm_parser
 from .jsonrepair import normalize_entries
-from .logging_setup import rotate_if_big, setup as setup_logging, tail_logs
-from .logzh import translate_line
+from .logging_setup import (setup as setup_logging, tail_logs, current_log_path, redirect_std_streams,
+                            get_switches, set_switches, log_switch_meta)
 from .tts import get_adapter
 from .audio import normalize_wav, wav_duration
 from .textutil import clean_tts_segment, has_speakable, strip_for_tts
 from . import voiceguard
 
-# pythonw（无控制台）启动时 sys.stdout / sys.stderr 是 None：重定向到日志文件，行为与有控制台一致
-if sys.stdout is None or sys.stderr is None:
-    config.LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    _maxb = int(config.LOG_MAX_MB * 1024 * 1024)
-    if sys.stdout is None:
-        rotate_if_big(config.LOGS_DIR / "web.out.log", _maxb)   # 打开前轮转：文件被占住后 Windows 改不了名
-        sys.stdout = open(config.LOGS_DIR / "web.out.log", "a", encoding="utf-8", buffering=1, errors="replace")
-    if sys.stderr is None:
-        rotate_if_big(config.LOGS_DIR / "web.err.log", _maxb)
-        sys.stderr = open(config.LOGS_DIR / "web.err.log", "a", encoding="utf-8", buffering=1, errors="replace")
-
+# 统一日志：所有模块、uvicorn 和子进程输出都写入同一个 logs\novel-时间.log；
+# 无控制台（pythonw）和有控制台一样，stdout/stderr 都经日志模块落盘
 setup_logging()
+redirect_std_streams()
 logger = logging.getLogger("nr.web")
 library.start_background_scan()
 
@@ -1573,24 +1565,29 @@ def api_restart_backend():
 # ---------------- 日志 / 输出 ----------------
 @app.get("/api/logs")
 def api_logs(lines: int = 300, level: str = "all"):
-    return {"text": tail_logs(lines, level), "dir": str(config.LOGS_DIR)}
+    p = current_log_path()
+    return {"text": tail_logs(lines, level), "path": str(p), "dir": str(config.LOGS_DIR)}
 
 
-@app.get("/api/logs/source")
-def api_logs_source(src: str = "app", lines: int = 200):
-    lines = max(10, min(lines, 2000))
-    if src == "app":
-        return {"text": tail_logs(lines, "all"), "path": str(config.LOGS_DIR)}
-    if src in modelctl.BOTH:
-        p = modelctl.BOTH[src].log_path()
-        try:
-            all_lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-            # 最新在最上面；模型/语音引擎的英文日志在展示层译成中文（日志文件本身保留原文）
-            t = "\n".join(translate_line(ln) for ln in reversed(all_lines[-lines:]))
-        except Exception:
-            t = "（还没有日志）"
-        return {"text": t or "（还没有日志）", "path": str(p), "zh": True}
-    return _err("未知日志源（app / llm / tts）")
+@app.get("/api/logs/switches")
+def api_log_switches():
+    return {"switches": get_switches(), "meta": log_switch_meta()}
+
+
+@app.post("/api/logs/switches")
+async def api_set_log_switches(request: Request):
+    """逐类开关日志：立即生效并持久化，重启后沿用；告警与错误不受开关影响。"""
+    body = await request.json() if await request.body() else {}
+    changes = body.get("switches") if isinstance(body, dict) else None
+    if not isinstance(changes, dict):
+        return _err("缺少 switches 参数")
+    before = get_switches()
+    sw = set_switches(changes)
+    labels = {m["id"]: m["label"] for m in log_switch_meta()}
+    diff = [f"{labels.get(cid, cid)}={'开' if sw[cid] else '关'}" for cid in sw if before.get(cid) != sw[cid]]
+    if diff:
+        logger.info("日志开关更新 | " + " | ".join(diff))
+    return {"switches": sw, "meta": log_switch_meta()}
 
 
 @app.get("/api/book/{bid}/output/{fmt}")
@@ -1616,5 +1613,7 @@ if __name__ == "__main__":
         else:
             threading.Timer(1.5, lambda: webbrowser.open(f"http://{config.WEB_HOST}:{config.WEB_PORT}")).start()
     _start_page_watchdog()
-    logger.info(f"Web 服务启动 | http://{config.WEB_HOST}:{config.WEB_PORT} | 日志 {config.LOGS_DIR}")
-    uvicorn.run(app, host=config.WEB_HOST, port=config.WEB_PORT, log_level="info")
+    logger.info(f"Web 服务启动 | http://{config.WEB_HOST}:{config.WEB_PORT} | 日志 {current_log_path()}")
+    # log_level=None：日志级别由 logging_setup + 网页日志开关统一管理；
+    # 传 "info" 会让 uvicorn 启动时把 uvicorn.access 重设回 INFO，冲掉开关设置
+    uvicorn.run(app, host=config.WEB_HOST, port=config.WEB_PORT, log_level=None, log_config=None)
