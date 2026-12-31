@@ -13,7 +13,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 from . import config
-from .annotate import load_script, script_dir as script_dir_for
+from .annotate import gpt_chapter_blocks, load_script, script_dir as script_dir_for
 from .parsers import SUPPORTED, PARSER_VER, CHM_NAV_VER, parse_book
 from .segmenter import build_blocks
 from .synth import chapter_lines_status, chapter_wav_path, load_marker
@@ -30,6 +30,7 @@ _meta_cache: dict[str, tuple] = {}
 _idx_cache: dict[str, dict] = {}       # bid -> {"key":(mtime_ns,size), "lite":[...], "by_idx":{...}, "indices":[...]}
 _status_sets_cache: dict[str, tuple] = {}
 _summary_cache: dict[str, tuple] = {}
+SUMMARY_CACHE_VER = 2   # 统一旧稿门禁后升版，丢弃含旧 gpt_seg/marker 统计的历史缓存
 _page_cache: dict[str, tuple] = {}     # bid -> (key, map)
 _search_tasks: dict[str, dict] = {}
 _search_lock = threading.Lock()
@@ -313,14 +314,22 @@ def _indexed_files(d: Path) -> dict[int, str]:
     return out
 
 
+def _chapter_blocks_n(text: str, title: str = "") -> int:
+    """分块数：GPT 模式按自然段落的 800 字输入块计，9B 模式按原 1000 字块计。"""
+    if config.tts_engine() == "sovits":
+        return len(gpt_chapter_blocks({"text": text, "title": title}))
+    return len(build_blocks(text))
+
+
 def _blocks_map(bid: str, chapters: list[dict]) -> dict[int, int]:
     p = work_dir(bid) / "chapters.json"
     try:
-        key = (bid, p.stat().st_mtime)
+        key = (bid, p.stat().st_mtime, config.tts_engine())
     except OSError:
-        key = (bid, 0)
+        key = (bid, 0, config.tts_engine())
     if _blocks_cache["key"] != key:
-        _blocks_cache["map"] = {int(c["index"]): len(build_blocks(c["text"])) for c in chapters}
+        _blocks_cache["map"] = {int(c["index"]): _chapter_blocks_n(c["text"], str(c.get("title") or ""))
+                                for c in chapters}
         _blocks_cache["key"] = key
     return _blocks_cache["map"]
 
@@ -1253,7 +1262,7 @@ def _summary_and_playable(bid: str, entry: dict, voice: str, engine: str):
 
     script_files, synth_ok = _status_sets(bid, wd)
     sdir = script_dir_for(wd).name
-    sig_obj = [entry.get("key"), len(script_files), len(synth_ok), dsig(sdir), dsig("synth"),
+    sig_obj = [SUMMARY_CACHE_VER, entry.get("key"), len(script_files), len(synth_ok), dsig(sdir), dsig("synth"),
                dsig("wav"), dsig("live"), voice, engine]
     key = hashlib.sha1(json.dumps(sig_obj, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
     hit = _summary_cache.get(bid)
@@ -1429,7 +1438,7 @@ def chapter_page(bid: str, path: str = "", page: int = 0, size: int = 100) -> di
         if small:
             cont = chapter_content(bid, idx)
             if cont and cont.get("text"):
-                blocks = len(build_blocks(cont["text"]))
+                blocks = _chapter_blocks_n(cont["text"], str(e.get("title") or ""))
         items.append(_make_chapter_item(bid, int(idx), e["title"], int(e["chars"]),
                                         script_files, synth_ok, voice, engine, blocks))
     return {"path": path, "page": page, "size": size, "total": total, "pages": pages, "items": items}

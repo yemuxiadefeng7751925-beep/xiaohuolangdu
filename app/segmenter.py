@@ -87,3 +87,24 @@ def build_blocks(text: str, target: int | None = None, hard_max: int | None = No
             units.append(p)
     chunks = _partition_units(units, minimum, target, hard_max)
     return [{"i": i, "text": c} for i, c in enumerate(chunks)]
+
+
+def partition_paragraphs(text: str, target: int, hard_max: int, minimum: int) -> list[str]:
+    """只按自然段落边界分组：相邻完整段落用 DP 组合到 target 附近、不超过 hard_max。
+    绝不从句中或段中切断；单个自然段本身超过 hard_max 时整段独立成组，保持段落完整。"""
+    paras = [p.strip() for p in re.split(r"\n+", text or "") if p.strip()]
+    if not paras:
+        return []
+    return _partition_units(paras, minimum, target, hard_max)
+
+
+def build_gpt_blocks(text: str, target: int | None = None, hard_max: int | None = None,
+                     minimum: int | None = None) -> list[dict]:
+    """GPT 切段输入块：按自然段落边界组织，默认目标/上限 800 字（原 1000 字挡位降到 800）。"""
+    chunks = partition_paragraphs(
+        text,
+        target or config.GPT_BLOCK_TARGET,
+        hard_max or config.GPT_BLOCK_MAX,
+        minimum or config.GPT_BLOCK_MIN,
+    )
+    return [{"i": i, "text": c} for i, c in enumerate(chunks)]

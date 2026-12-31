@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import shutil
+import subprocess
 import urllib.parse
 import sys
 import threading
@@ -17,7 +18,7 @@ from fastapi import FastAPI, File, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import annotate, config, gptseed, library, modelctl, pipeline, quickseed, sampleprofile, synth
+from . import annotate, config, gptseed, library, modelctl, pipeline, progseg, quickseed, sampleprofile, synth
 from .parsers import chm as chm_parser
 from .jsonrepair import normalize_entries
 from .logging_setup import rotate_if_big, setup as setup_logging, tail_logs
@@ -316,7 +317,7 @@ def api_overview():
         "tts_engine": config.tts_engine(),
         "tts_engine_choices": [
             {"id": "qwen3", "label": "Qwen3-TTS 1.7B 预置音色"},
-            {"id": "sovits", "label": "GPT 模式 · GPT-SoVITS 样本克隆"},
+            {"id": "sovits", "label": "GPT-SoVITS 样本克隆（程序切段）"},
         ],
         "clone_voices": config.clone_voice_options(),
         "clone_config": {
@@ -1216,17 +1217,22 @@ async def api_chapter_save(bid: str, idx: int, request: Request):
         return _err("lines 必须是数组")
     wd = library.work_dir(bid)
     old = annotate.load_script(wd, idx) or {"index": idx, "title": "", "chars": 0}
-    if config.tts_engine() == "sovits":
-        # GPT 模式只保留大模型切好的独立条目：不合并成 800~1000 字长条，
-        # 不套用 9B 情绪标注清洗，不添加默认情绪。
-        new_lines = [{"text": str(it.get("text") or "").strip(), "emotion": ""}
-                     for it in lines
-                     if isinstance(it, dict) and str(it.get("text") or "").strip()]
-    else:
-        new_lines = normalize_entries(lines)
+    # 程序切段只保留独立条目：不合并成长条，不套用旧标注清洗，不添加默认情绪。
+    new_lines = [{"text": str(it.get("text") or "").strip(), "emotion": ""}
+                 for it in lines
+                 if isinstance(it, dict) and str(it.get("text") or "").strip()]
     old["lines"] = new_lines
+    old["mode"] = "program_seg"
+    old["seg_ver"] = progseg.SEG_VER
+    old["seg_min"] = config.GPT_SEG_MIN
+    old["seg_max"] = config.GPT_SEG_MAX
+    old["block_target"] = config.GPT_BLOCK_TARGET
+    old["block_max"] = config.GPT_BLOCK_MAX
+    joined = "".join(str(it.get("text") or "") for it in new_lines)
+    old["src_sha1"] = progseg.content_sha1(joined)
+    old["seg_fp"] = progseg.seg_fingerprint(joined)
     old["edited"] = True
-    annotate.atomic_write_json(annotate.script_path(wd, idx), old)
+    annotate.atomic_write_json(annotate.script_path(wd, idx, gpt=True), old)
     synth.invalidate_chapter(wd, idx)  # 改稿后旧音频对不上新文本：作废该章合成标记
     return {"ok": True, "lines": len(new_lines)}
 
@@ -1245,8 +1251,8 @@ def api_line_audio(bid: str, idx: int, li: int):
     job_blocks_play = job_running and getattr(j, "kind", "") != "tts"
     wd = library.work_dir(bid)
     doc = annotate.load_script(wd, idx)
-    if not doc:
-        return _err("本章还没有情绪稿：先点【只标注情绪】或【批量生成有声书】", 409)
+    if not doc or not (doc.get("lines") or []):
+        return _err("本章还没有有效切段稿：先点【仅程序切段】或【批量生成有声书】", 409)
     lines = doc.get("lines") or []
     if li < 0 or li >= len(lines):
         return _err(f"条目超出范围（0~{len(lines) - 1}）", 404)
@@ -1258,7 +1264,7 @@ def api_line_audio(bid: str, idx: int, li: int):
         # 全部已合成好时纯听书 = 0 显存占用、服务重启后也不用重新加载模型。
         ready = synth.line_ready(wd, idx, li, line, voice, adapter.name)
         if job_blocks_play and not ready:
-            # 标注/封装/一键任务运行时，缺缓存的条目不抢 GPU；只合成语音(tts)任务允许边合成边直接朗读，由 synth 的段级锁串行化。
+            # 切段/封装/一键任务运行时，缺缓存的条目不抢 GPU；只合成语音(tts)任务允许边合成边直接朗读，由 synth 的段级锁串行化。
             return _err("有任务正在运行，等它结束或先停止任务再朗读", 409)
         if not ready:
             ok, h = adapter.health()
@@ -1309,8 +1315,8 @@ def api_chapter_ready(bid: str, idx: int):
         return _err("找不到这本书（先打开书）", 404)
     wd = library.work_dir(bid)
     doc = annotate.load_script(wd, idx)
-    if not doc:
-        return _err("本章还没有情绪稿：先点【只标注情绪】或【批量生成有声书】", 409)
+    if not doc or not (doc.get("lines") or []):
+        return _err("本章还没有有效切段稿：先点【仅程序切段】或【批量生成有声书】", 409)
     lines = doc.get("lines") or []
     adapter = get_adapter()
     voice = library.book_voice(bid)
@@ -1542,6 +1548,26 @@ def api_resume():
 @app.post("/api/job/stop")
 def api_stop():
     return {"ok": pipeline.runner.stop()}
+
+
+@app.post("/api/system/restart")
+def api_restart_backend():
+    """重启当前网页后端进程；前端收到响应后自动刷新页面。"""
+    if (pipeline.runner.snapshot() or {}).get("status") == "running":
+        return _err("有任务在运行，等任务结束后再重启后端")
+    project_dir = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    env["NO_BROWSER"] = "1"
+    subprocess.Popen(
+        [sys.executable, "-m", "app.server"],
+        cwd=str(project_dir),
+        env=env,
+        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0),
+        close_fds=True,
+    )
+    logger.info("收到后端重启请求 | 正在启动新进程并退出当前进程")
+    threading.Timer(0.6, os._exit, args=(0,)).start()
+    return {"ok": True, "message": "后端正在重启，页面将自动刷新"}
 
 
 # ---------------- 日志 / 输出 ----------------

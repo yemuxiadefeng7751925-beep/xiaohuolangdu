@@ -258,19 +258,42 @@ def split_gpt_clauses(text: str) -> list[str]:
     return out
 
 
+def _nws_len(text: str) -> int:
+    return sum(1 for ch in (text or "") if not ch.isspace())
+
+
+def _hard_split_nws(text: str, limit: int) -> list[str]:
+    """按非空白字符数硬切，保留原始空白字符不丢不改字。"""
+    out: list[str] = []
+    start = 0
+    cnt = 0
+    for i, ch in enumerate(text):
+        if ch.isspace():
+            continue
+        if cnt >= limit:
+            out.append(text[start:i])
+            start = i
+            cnt = 0
+        cnt += 1
+    if start < len(text):
+        out.append(text[start:])
+    return [x for x in out if x]
+
+
 def split_gpt_natural(text: str, max_len: int) -> list[str]:
-    """GPT 适配器 170 字硬上限兜底：按统一自然停顿标点切块，单块超限才硬切。
-    未触发硬切时各块按原顺序拼接等于原文（仅去掉首尾空白），不改字、不删字。"""
+    """GPT 适配器 170 字硬上限兜底：按统一自然停顿标点切块，单块按非空白字符数超限才硬切。
+    未触发硬切时各块按原顺序拼接等于原文（仅去掉首尾空白），不改字、不删字。
+    长度口径与程序切段一致：只统计非空白字符，行内空白不占额度、不触发二次拆段。"""
     raw = (text or "").strip()
     if not raw:
         return []
     limit = max(1, int(max_len))
-    if len(raw) <= limit:
+    if _nws_len(raw) <= limit:
         return [raw]
     chunks: list[str] = []
     buf = ""
     for p in split_gpt_clauses(raw):
-        if buf and len(buf) + len(p) > limit:
+        if buf and _nws_len(buf) + _nws_len(p) > limit:
             chunks.append(buf)
             buf = p
         else:
@@ -279,14 +302,10 @@ def split_gpt_natural(text: str, max_len: int) -> list[str]:
         chunks.append(buf)
     out: list[str] = []
     for c in chunks:
-        if len(c) <= limit:
+        if _nws_len(c) <= limit:
             out.append(c)
         else:
-            while len(c) > limit:
-                out.append(c[:limit])
-                c = c[limit:]
-            if c:
-                out.append(c)
+            out.extend(_hard_split_nws(c, limit))
     return out
 
 

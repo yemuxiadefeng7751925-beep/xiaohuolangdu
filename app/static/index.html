@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>小说朗读 · 工作台</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/static/ui.css?v=20261231h4">
+<link rel="stylesheet" href="/static/ui.css?v=20261231h12">
 </head>
 <body>
 <div id="appShell" class="nr-app">
@@ -15,8 +15,8 @@
       <div class="nr-brand" aria-label="小说朗读"><span class="nr-brand__mark"><span data-icon="headphones" data-icon-size="14"></span></span><span class="nr-brand__text">小说朗读</span></div>
       <button id="curBookBtn" class="nr-curbook" data-action="toggle-book-pop" aria-haspopup="true" aria-expanded="false" data-tip="切换当前书目"><span id="curBookLabel" class="nr-curbook__label is-empty">未打开书目</span><span data-icon="chevron-down" data-icon-size="12"></span></button>
       <span class="nr-cmdbar__spacer"></span>
-      <button id="svcBtnLlm" class="nr-svcbtn is-llm" data-action="open-svc" data-svc="llm" aria-haspopup="true" aria-expanded="false" data-tip="标注模型服务"><span class="nr-led nr-led--off"></span><span class="nr-svcbtn__name">LLM</span><span class="nr-svcbtn__state">检测中</span></button>
       <button id="svcBtnTts" class="nr-svcbtn is-tts" data-action="open-svc" data-svc="tts" aria-haspopup="true" aria-expanded="false" data-tip="语音服务"><span class="nr-led nr-led--off"></span><span class="nr-svcbtn__name">TTS</span><span class="nr-svcbtn__state">检测中</span></button>
+      <button id="btnRestartBackend" class="nr-btn nr-btn--secondary nr-btn--sm nr-cmdbar__restart" data-action="restart-backend" aria-label="重启后端并刷新网页" data-tip="重启后端并刷新网页"><span data-icon="rotate-ccw" data-icon-size="14"></span>重启后端</button>
     </div>
     <div class="nr-cmdbar__row nr-cmdbar__row--bottom">
       <div class="nr-cmdsearch" id="cmdSearch">
@@ -80,7 +80,7 @@
         <div class="nr-empty nr-empty--large">
           <span class="nr-empty__icon"><span data-icon="book" data-icon-size="22"></span></span>
           <div class="nr-empty__title">还没有打开书目</div>
-          <div class="nr-empty__desc">从左侧书库选择一本小说，或导入 TXT / EPUB / CHM 文件；导入后可标注情绪、合成语音并封装为 M4B / MP3。</div>
+          <div class="nr-empty__desc">从左侧书库选择一本小说，或导入 TXT / EPUB / CHM 文件；导入后可程序切段、合成语音并封装为 M4B / MP3。</div>
           <div class="nr-empty__acts">
             <button class="nr-btn nr-btn--primary" data-action="open-import"><span data-icon="upload" data-icon-size="14"></span>导入书籍</button>
             <button class="nr-btn nr-btn--secondary" data-action="focus-lib-search"><span data-icon="search" data-icon-size="14"></span>在书库中搜索</button>
@@ -203,7 +203,6 @@
       <button id="taskSummary" class="nr-status__taskbtn is-idle" data-action="goto-batch" aria-label="查看任务"><span class="nr-led nr-led--off"></span><span class="nr-status__tasktxt">任务 空闲</span></button>
     </div>
     <div class="nr-status__seg nr-status__lights">
-      <button id="sbLlm" class="nr-sblight" data-action="open-svc" data-svc="llm"><span class="nr-led nr-led--off"></span><span>LLM</span><span class="nr-sblight__state"></span></button>
       <button id="sbTts" class="nr-sblight" data-action="open-svc" data-svc="tts"><span class="nr-led nr-led--off"></span><span>TTS</span><span class="nr-sblight__state"></span></button>
       <span id="sbHeartbeat" class="nr-heartbeat"><span class="nr-led nr-led--off"></span><span>连接中</span></span>
     </div>
@@ -224,6 +223,6 @@
 <div id="toastStack" class="nr-toaststack" aria-live="polite"></div>
 <div id="tooltip" class="nr-tooltip" role="tooltip" hidden></div>
 <datalist id="emoList"></datalist>
-<script src="/static/ui.js?v=20261231h15" defer></script>
+<script src="/static/ui.js?v=20261231h25" defer></script>
 </body>
 </html>

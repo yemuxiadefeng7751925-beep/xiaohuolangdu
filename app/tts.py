@@ -329,8 +329,8 @@ class GPTSoVITSAdapter:
 
     @staticmethod
     def _split_text(text: str) -> list[str]:
-        """GPT 模式 170 字硬上限兜底：与生成侧共用 GPT 自然停顿标点集切块，超限才硬切。
-        正常条目由大模型直接切成 120~150 字，远低于 170，不会在适配器发生二次切割。"""
+        """程序切段是唯一切段路径：单条已按非空白字符数 ≤160 切好，整条送合成；
+        这里仅用同一非空白口径做 170 字硬上限兜底，空白不占额度、不会触发二次拆段。"""
         return split_gpt_natural(text, max(60, config.SOVITS_MAX_CHARS))
 
     def synth(self, text: str, voice: str, emotion: str, seed: int | None = None,

@@ -98,7 +98,7 @@ const LS_KEYS = {
 };
 const TABS = ['read', 'chapters', 'batch', 'logs'];
 const LOG_SOURCES = [
-  { key: 'job', zh: '任务' }, { key: 'app', zh: '应用' }, { key: 'llm', zh: '标注模型' }, { key: 'tts', zh: '语音服务' }
+  { key: 'job', zh: '任务' }, { key: 'app', zh: '应用' }, { key: 'tts', zh: '语音服务' }
 ];
 const SIDE_PAGE = 100, DET_PAGE = 100;
 const PREFETCH_DEFAULT = 3, PREFETCH_MIN = 1, PREFETCH_MAX = 99999, HOT_KEEP = 3;
@@ -471,10 +471,10 @@ function zhAppLogLine(line) {
       const script = body.match(/'script':\s*\{([^}]*)\}/);
       if (script) {
         const b = script[1];
-        if (/'skipped':\s*True/.test(b)) parts.push('情绪标注：已跳过');
+        if (/'skipped':\s*True/.test(b)) parts.push('程序切段：已跳过');
         else {
           const g = function (k) { return (b.match(new RegExp("'" + k + "':\\s*([\\d.]+)")) || [])[1] || '0'; };
-          parts.push('情绪标注：' + g('chapters_done') + ' 章 / ' + g('blocks') + ' 块 / ' + g('chars') + ' 字 / 用时 ' + fmtDur(Number(g('seconds'))));
+          parts.push('程序切段：' + g('chapters_done') + ' 章 / ' + g('blocks') + ' 块 / ' + g('chars') + ' 字 / 用时 ' + fmtDur(Number(g('seconds'))));
         }
       }
       const tts = body.match(/'tts':\s*\{([^}]*)\}/);
@@ -648,7 +648,7 @@ function renderCommandBar(ov) {
   const shortName = llmShortName(active || chosen.ent) || '未选择';
   let llmState = svcModelState(llm.state);
   if (llm.restart_required) llmState += '·需重启';
-  const llmTip = '标注模型服务\n当前运行：' + (llmRun ? ((active && active.label) || (active && active.name) || '—') : '未启动') +
+  const llmTip = '模型服务\n当前运行：' + (llmRun ? ((active && active.label) || (active && active.name) || '—') : '未启动') +
     '\n已选模型：' + ((chosen.ent && (chosen.ent.label || chosen.ent.name)) || chosen.chosen || '—') +
     (chosen.ent && chosen.ent.mode_label ? '｜' + chosen.ent.mode_label : '') +
     (llm.restart_required ? '\n已选模型与运行模型不一致，需重启服务后生效' : '') +
@@ -660,7 +660,7 @@ function renderCommandBar(ov) {
   if (elLlm) {
     elLlm.setAttribute('aria-label', llmTip.replace(/\n/g, '，'));
     elLlm.dataset.tip = llmTip;
-    // GPT 模式下顶部只展示当前实际使用的 GPT-SoVITS 语音引擎，隐藏 9B 标注模型入口
+    // 程序切段为唯一切段路径：顶部只展示语音服务入口
     elLlm.hidden = gptMode;
     elLlm.style.display = gptMode ? 'none' : '';
     if (gptMode) elLlm.setAttribute('aria-hidden', 'true'); else elLlm.removeAttribute('aria-hidden');
@@ -782,7 +782,7 @@ function updateSvcPopover() {
   const svc = (ov.services || {})[which] || { state: 'stopped' };
   const job = ov.job; const jobRunning = !!(job && job.status === 'running');
   const isLlm = which === 'llm';
-  const title = isLlm ? '标注模型 · LLM' : (ov.tts_engine === 'sovits' ? '语音服务 · GPT-SoVITS' : '语音服务 · TTS');
+  const title = isLlm ? '模型服务' : (ov.tts_engine === 'sovits' ? '语音服务 · GPT-SoVITS' : '语音服务 · TTS');
   $('svcPopTitle').textContent = title;
   setLed($('svcPopLed'), STATE_LED[svc.state] || 'off', svc.state === 'starting' || svc.state === 'loading');
   const tw = $('svcPopTaskWarn');
@@ -810,7 +810,7 @@ function updateSvcPopover() {
     const models = svc.models || [];
     const optSig = models.map(function (m) { return m.path; }).join('|');
     let selectHtml = '<label for="svcLlmModelSel">已选模型（切换后保存）</label><select id="svcLlmModelSel" class="nr-select" data-sig="' + esc(optSig) + '"' + (jobRunning ? ' disabled' : '') + '>' +
-      (models.length ? models.map(function (m) { return '<option value="' + esc(m.path) + '">' + esc(m.label || m.name) + (m.size_mb ? ' · ' + m.size_mb + 'MB' : '') + '</option>'; }).join('') : '<option value="">（未扫描到标注模型）</option>') + '</select>';
+      (models.length ? models.map(function (m) { return '<option value="' + esc(m.path) + '">' + esc(m.label || m.name) + (m.size_mb ? ' · ' + m.size_mb + 'MB' : '') + '</option>'; }).join('') : '<option value="">（未扫描到可用模型）</option>') + '</select>';
     modelRowHtml = selectHtml;
   } else {
     const file = ttsModelFile() || svc.model || '';
@@ -840,7 +840,7 @@ function updateSvcPopover() {
     }
     const selNow = $('svcLlmModelSel');
     if (selNow) {
-      selNow.setAttribute('aria-label', '已选标注模型');
+      selNow.setAttribute('aria-label', '已选模型');
       const chosen = llmChosenEntry(svc, ov).chosen;
       if (chosen && models.some(function (m) { return m.path === chosen; })) selNow.value = chosen;
       selNow.disabled = jobRunning;
@@ -891,9 +891,9 @@ async function svcAction(which, act) {
     if (which === 'llm' && act === 'start') {
       const sel = $('svcLlmModelSel');
       const txt = sel && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex].textContent : '';
-      toast('已启动标注模型：' + txt, 'success');
+      toast('已启动模型服务：' + txt, 'success');
     } else if (which === 'llm') {
-      toast('已停止标注模型', 'success');
+      toast('已停止模型服务', 'success');
     } else if (act === 'start') {
       toast('已启动语音服务', 'success');
     } else {
@@ -911,10 +911,10 @@ async function changeLlmModel(path) {
   try {
     const r = await api('/api/service/llm/model', { method: 'POST', body: { model: path } });
     const label = (r.model && (r.model.label || r.model.name)) || path;
-    if (r.restart_required) toast('已选择：' + label + '；需重启标注模型服务后生效（请先停止再启动）', 'warning');
+    if (r.restart_required) toast('已选择：' + label + '；需重启服务后生效（请先停止再启动）', 'warning');
     else toast('已选择：' + label + '（点击“启动”后生效）', 'success');
   } catch (e) {
-    toast('切换标注模型失败：' + e.message, 'error');
+    toast('切换服务失败：' + e.message, 'error');
     const old = S.ov && S.ov.services && S.ov.services.llm && (S.ov.services.llm.selected_model || '');
     const sel = $('svcLlmModelSel'); if (sel && old) sel.value = old;
   }
@@ -1301,7 +1301,7 @@ function renderSynthDir() {
       let chHtml = '';
       if (chs.length) {
         const list = chOpen ? '<ol class="nr-folder__list">' + chs.map(function (c) {
-          return '<li><span>' + esc(c.title || ('第 ' + c.index + ' 章')) + '</span><span>' + esc(c.duration_s ? fmtDur(c.duration_s) : '') + '</span></li>';
+          return '<li><button class="nr-folder__chapter" data-action="open-synth-chapter" data-id="' + esc(id) + '" data-idx="' + Number(c.index) + '" title="打开章节"><span>' + esc(c.title || ('第 ' + c.index + ' 章')) + '</span><span>' + esc(c.duration_s ? fmtDur(c.duration_s) : '') + '</span></button></li>';
         }).join('') + '</ol>' : '';
         const more = totalCh > chs.length ? '<div class="nr-folder__more">仅列前 ' + chs.length + ' 章，共 ' + totalCh + ' 章；完整列表在书目录的播放列表里。</div>' : '';
         chHtml = '<button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="toggle-synth-chapters" data-id="' + esc(id) + '">' + icon(chOpen ? 'chevron-down' : 'chevron-right', 11) + '章节明细（' + chs.length + '）</button>' + list + more;
@@ -1336,6 +1336,12 @@ async function refreshSynthLibrary(showTip) {
     renderSynthDir(); renderExplorerTabs();
     if (showTip) toast('刷新已合成目录失败：' + e.message, 'error');
   }
+}
+async function openSynthChapter(id, idx) {
+  const opened = S.bid === id || await openBook(id);
+  if (!opened) return;
+  switchTab('read');
+  await readChapter(idx);
 }
 async function continueListening(id) {
   const item = (S.synth.items || []).find(function (x) { return x.id === id; });
@@ -1438,7 +1444,7 @@ function renderBookHeader() {
   const stats = [];
   stats.push('<span class="nr-bk-stat"><span class="nr-bk-stat__k">章节</span><span class="nr-bk-stat__v nr-num">' + totalCh + '</span></span>');
   stats.push('<span class="nr-bk-stat"><span class="nr-bk-stat__k">字数</span><span class="nr-bk-stat__v nr-num">' + esc(fmtChars(s.chars) || '0 字') + '</span></span>');
-  stats.push('<span class="nr-bk-stat"><span class="nr-bk-stat__k">情绪稿</span><span class="nr-bk-stat__v nr-num">' + scriptDone + '/' + totalCh + '</span><span class="nr-progress" data-pct="' + scriptPct + '" title="情绪稿进度 ' + scriptPct + '%"><i></i></span></span>');
+  stats.push('<span class="nr-bk-stat"><span class="nr-bk-stat__k">切段稿</span><span class="nr-bk-stat__v nr-num">' + scriptDone + '/' + totalCh + '</span><span class="nr-progress" data-pct="' + scriptPct + '" title="切段稿进度 ' + scriptPct + '%"><i></i></span></span>');
   stats.push('<span class="nr-bk-stat"><span class="nr-bk-stat__k">语音</span><span class="nr-bk-stat__v nr-num">' + synthDone + '/' + totalCh + '</span><span class="nr-progress nr-progress--ok" data-pct="' + synthPct + '" title="语音合成进度 ' + synthPct + '%"><i></i></span></span>');
   if (Number(s.pending_join || 0) > 0) stats.push('<span class="nr-bk-stat is-warn"><span class="nr-bk-stat__k">待拼接</span><span class="nr-bk-stat__v nr-num">' + s.pending_join + ' 章</span></span>');
   stats.push('<span class="nr-bk-stat nr-bk-stat--opt"><span class="nr-bk-stat__k">条目</span><span class="nr-bk-stat__v nr-num">' + Number(s.lines || 0) + '</span></span>');
@@ -1629,13 +1635,13 @@ function chapItemHtml(c) {
     '<input type="checkbox" data-change="toggle-one" data-idx="' + c.index + '"' + (isSel(c.index) ? ' checked' : '') + ' aria-label="加入批量范围 第' + c.index + '章" title="加入批量生成范围">' +
     '<span class="nr-chap__idx nr-num">' + c.index + '</span>' +
     '<span class="nr-chap__title">' + esc(c.title) + '</span>' +
-    '<span class="nr-chap__leds" title="绿=已标注 / 青=已合成 / 黄=任务中">' +
-      '<span class="nr-led nr-led--sm ' + (c.script ? 'nr-led--ok' : 'nr-led--off') + '" title="' + (c.script ? '已标注' : '未标注') + '"></span>' +
+    '<span class="nr-chap__leds" title="绿=已切段 / 青=已合成 / 黄=任务中">' +
+      '<span class="nr-led nr-led--sm ' + (c.script ? 'nr-led--ok' : 'nr-led--off') + '" title="' + (c.script ? '已切段' : '未切段') + '"></span>' +
       '<span class="nr-led nr-led--sm ' + (run ? 'nr-led--warn nr-led--pulse' : (c.synth ? 'nr-led--done' : 'nr-led--off')) + '" title="' + (run ? '任务中' : (c.synth ? '已合成' : '未合成')) + '"></span>' +
     '</span></div>';
 }
 function chapterLegendHtml() {
-  return '<div class="nr-legend"><span><span class="nr-led nr-led--sm nr-led--ok"></span>已标注</span><span><span class="nr-led nr-led--sm nr-led--done"></span>已合成</span><span><span class="nr-led nr-led--sm nr-led--warn nr-led--pulse"></span>任务中</span></div>';
+  return '<div class="nr-legend"><span><span class="nr-led nr-led--sm nr-led--ok"></span>已切段</span><span><span class="nr-led nr-led--sm nr-led--done"></span>已合成</span><span><span class="nr-led nr-led--sm nr-led--warn nr-led--pulse"></span>任务中</span></div>';
 }
 function listPagerHtml(page, pages, total, action) {
   if (pages <= 1) return '';
@@ -1825,12 +1831,12 @@ function chapterRowHtml(c) {
     synthCell = '<span class="nr-cell-state__inner"><span class="nr-led nr-led--sm nr-led--off"></span>未合成</span>';
   }
   const stateCell = c.script
-    ? '<span class="nr-cell-state__inner"><span class="nr-led nr-led--sm nr-led--ok"></span>已标注</span>'
-    : '<span class="nr-cell-state__inner"><span class="nr-led nr-led--sm nr-led--off"></span>未标注</span>';
+    ? '<span class="nr-cell-state__inner"><span class="nr-led nr-led--sm nr-led--ok"></span>已切段</span>'
+    : '<span class="nr-cell-state__inner"><span class="nr-led nr-led--sm nr-led--off"></span>未切段</span>';
   const linesCell = c.script ? (Number(c.lines || 0) + (c.fallback_blocks ? ' <small class="nr-cell-sub">（兜底' + c.fallback_blocks + '块）</small>' : '')) : '—';
   const dur = c.duration_s ? fmtDur(c.duration_s) : (c.synth_state === 'lines' ? '待拼接' : '—');
-  const acts = (c.script ? '<button class="nr-iconbtn nr-iconbtn--sm" data-action="open-edit" data-idx="' + c.index + '" aria-label="编辑情绪稿" data-tip="编辑情绪稿">' + icon('edit', 13) + '</button>' : '') +
-    '<button class="nr-iconbtn nr-iconbtn--sm" data-action="redo-script" data-idx="' + c.index + '" aria-label="重新标注本章" data-tip="重新标注本章">' + icon('rotate-ccw', 13) + '</button>' +
+  const acts = (c.script ? '<button class="nr-iconbtn nr-iconbtn--sm" data-action="open-edit" data-idx="' + c.index + '" aria-label="编辑切段稿" data-tip="编辑切段稿">' + icon('edit', 13) + '</button>' : '') +
+    '<button class="nr-iconbtn nr-iconbtn--sm" data-action="redo-script" data-idx="' + c.index + '" aria-label="重新切段本章" data-tip="重新切段本章">' + icon('rotate-ccw', 13) + '</button>' +
     '<button class="nr-iconbtn nr-iconbtn--sm" data-action="redo-tts" data-idx="' + c.index + '" aria-label="重新合成本章" data-tip="重新合成本章">' + icon('waveform', 13) + '</button>';
   return '<tr class="nr-drow' + (run ? ' is-reading' : '') + (c.index === S.readIdx ? ' is-active' : '') + (picked ? '' : ' is-unpicked') + '" data-idx="' + c.index + '" data-action="open-chapter-row" tabindex="0" aria-selected="' + (c.index === S.readIdx ? 'true' : 'false') + '">' +
     '<td class="nr-cell-check"><input type="checkbox" data-change="toggle-one" data-idx="' + c.index + '"' + (picked ? ' checked' : '') + ' aria-label="选择第' + c.index + '章"></td>' +
@@ -1847,7 +1853,7 @@ function chapterRowHtml(c) {
 function detailTableHtml(slice) {
   return '<div class="nr-gridwrap"><table class="nr-grid">' +
     '<colgroup><col class="nr-col-c-check"><col class="nr-col-c-num"><col><col class="nr-col-c-chars"><col class="nr-col-c-blocks"><col class="nr-col-c-lines"><col class="nr-col-c-state"><col class="nr-col-c-synth"><col class="nr-col-c-dur"><col class="nr-col-c-acts"></colgroup>' +
-    '<thead><tr><th class="nr-cell-check"><input type="checkbox" id="chkAll" class="nr-grid__chk" data-change="chk-page-all" title="全选当前页" aria-label="全选当前页"></th><th class="nr-cell-num">章号</th><th>章节名</th><th class="nr-cell-num">字数</th><th class="nr-cell-num">块</th><th class="nr-cell-num">条目</th><th>情绪标注</th><th>语音合成</th><th class="nr-cell-num">时长</th><th>操作</th></tr></thead>' +
+    '<thead><tr><th class="nr-cell-check"><input type="checkbox" id="chkAll" class="nr-grid__chk" data-change="chk-page-all" title="全选当前页" aria-label="全选当前页"></th><th class="nr-cell-num">章号</th><th>章节名</th><th class="nr-cell-num">字数</th><th class="nr-cell-num">块</th><th class="nr-cell-num">条目</th><th>程序切段</th><th>语音合成</th><th class="nr-cell-num">时长</th><th>操作</th></tr></thead>' +
     '<tbody>' + (slice.map(chapterRowHtml).join('') || '<tr><td colspan="10" class="nr-gridempty">没有章节</td></tr>') + '</tbody></table></div>';
 }
 function detailPagerHtml(page, pages, total, action) {
@@ -1907,7 +1913,7 @@ function renderChaptersPanel() {
     body += '<div class="nr-catgrid">' + children.map(function (c) {
       const sub = c.is_leaf ? 0 : Number(c.child_count || 0);
       const sd = Number(c.script_done || 0), yd = Number(c.synth_done || 0);
-      const meta = (sub ? sub + ' 个子类 · ' : '') + c.count + ' 篇' + (sd ? ' · 已标注 ' + sd : '') + (yd ? ' · 已合成 ' + yd : '');
+      const meta = (sub ? sub + ' 个子类 · ' : '') + c.count + ' 篇' + (sd ? ' · 已切段 ' + sd : '') + (yd ? ' · 已合成 ' + yd : '');
       return '<button class="nr-catcard" data-action="enter-cat" data-path="' + esc(c.path) + '">' +
         '<span class="nr-catcard__top"><span class="nr-catcard__icon">' + icon('folder', 15) + '</span><span class="nr-catcard__title">' + esc(c.name) + '</span></span>' +
         '<span class="nr-catcard__meta"><span class="nr-catcard__sub">' + esc(meta) + '</span><span class="nr-catcard__n">' + c.count + ' 篇</span></span></button>';
@@ -2087,7 +2093,7 @@ function renderReaderHead(idx, ch, r) {
     if (r.script && lines.length) {
       stat = lines.length + ' 条 · ' + ((running && ch && !ch.synth) ? '合成中' : chapterSynthShort(ch));
     } else {
-      stat = '未标注';
+      stat = '未切段';
     }
   }
   const paper = S.ui.readerTheme === 'paper';
@@ -2097,8 +2103,8 @@ function renderReaderHead(idx, ch, r) {
     '<span class="nr-reader-head__meta">' + chars + ' 字' + (stat ? ' · ' + esc(stat) : '') + '</span>' +
     '<span class="nr-spacer"></span>' +
     '<span class="nr-reader-head__acts">' +
-      ((r && !r.script) || (!r && !S.readLoading && S.readError) ? '<button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="mark-chapter" data-idx="' + idx + '">' + icon('zap', 12) + '标注本章</button>' : '') +
-      (r && r.script ? '<button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="open-edit" data-idx="' + idx + '">' + icon('edit', 12) + '编辑情绪稿</button>' : '') +
+      ((r && !r.script) || (!r && !S.readLoading && S.readError) ? '<button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="mark-chapter" data-idx="' + idx + '">' + icon('zap', 12) + '切段本章</button>' : '') +
+      (r && r.script ? '<button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="open-edit" data-idx="' + idx + '">' + icon('edit', 12) + '编辑切段稿</button>' : '') +
       '<button class="nr-iconbtn nr-iconbtn--sm nr-only-narrow" data-action="toggle-chapter-drawer" aria-label="章节目录" data-tip="章节目录">' + icon('list', 14) + '</button>' +
       '<button id="btnInspectorToggle" class="nr-iconbtn nr-iconbtn--sm" data-action="toggle-inspector" aria-pressed="' + (S.ui.inspectorOpen ? 'true' : 'false') + '" aria-label="播放检查器" data-tip="播放检查器">' + icon('panel-right', 14) + '</button>' +
       '<button class="nr-iconbtn nr-iconbtn--sm" data-action="toggle-theme" aria-label="' + (paper ? '切换为深色阅读' : '切换为纸面阅读') + '" data-tip="' + (paper ? '切换为深色阅读' : '切换为纸面阅读') + '">' + icon(paper ? 'moon' : 'sun', 14) + '</button>' +
@@ -2122,7 +2128,7 @@ function renderReader() {
     if (tool) tool.hidden = true;
     const text = String(r.text || r.text_head || '');
     const paras = text.split(/\n+/).map(function (s) { return s.trim(); }).filter(Boolean);
-    body.innerHTML = '<div class="nr-reader-note">本章还没有情绪稿，下面是原文（只读）。点右上角“标注本章”，或到“批量制作”页签执行【仅标注情绪】/【批量生成有声书】，完成后即可按条选择朗读。</div>' +
+    body.innerHTML = '<div class="nr-reader-note">本章还没有切段稿，下面是原文（只读）。点右上角“切段本章”，或到“批量制作”页签执行【仅程序切段】/【批量生成有声书】，完成后即可按条选择朗读。</div>' +
       (paras.length ? '<div class="nr-rawparas">' + paras.map(function (p) { return '<p class="nr-rawpara">' + esc(p) + '</p>'; }).join('') + '</div>' : emptyHtml('file-text', '（没有正文）', '', '', 'nr-empty--full'));
     updatePickUI();
     if (S.ui.inspectorOpen) renderInspector();
@@ -2208,7 +2214,7 @@ function playPicked() {
     if (!playable(c)) return;
     byCh.get(ch).sort(function (a, b) { return a - b; }).forEach(function (li) { queue.push({ ch: ch, line: li }); });
   });
-  if (!queue.length) { toast('所选章节还没有情绪稿，无法朗读', 'warning'); return; }
+  if (!queue.length) { toast('所选章节还没有切段稿，无法朗读', 'warning'); return; }
   startPlay(queue[0].ch, queue[0].line, queue);
 }
 function playFrom(idx, li) {
@@ -2532,7 +2538,7 @@ let _scopeKey = '', _scopeBookRef = null, _scopeList = [], _scopeNext = new Map(
 function scopeMemo() {
   const key = S.bid + '#' + S.selVer + '#' + (S.sel === null ? 'all' : 'sel');
   if (_scopeKey === key && _scopeBookRef === S.book) return;
-  // 可朗读清单由后端按已标注章节生成，前端不必持有全部两万多章对象
+  // 可朗读清单由后端按已切段章节生成，前端不必持有全部两万多章对象
   const list = (S.book && S.book.playable) || [];
   _scopeList = S.sel === null ? list : list.filter(function (c) { return S.sel.has(c.index); });
   _scopeNext = new Map();
@@ -2704,7 +2710,7 @@ function renderStatusBar() {
     setLed(llmEl.querySelector('.nr-led'), STATE_LED[llm.state] || 'off', false);
     const st = llmEl.querySelector('.nr-sblight__state');
     if (st) st.textContent = llm.restart_required ? '需重启' : (STATE_ZH[llm.state] || '');
-    llmEl.title = '标注模型服务';
+    llmEl.title = '模型服务';
   }
   if (ttsEl && ov) {
     const tts = (ov.services || {}).tts || { state: 'stopped' };
@@ -2786,7 +2792,7 @@ async function togglePlay(skipJobCheck) {
   if (!skipJobCheck && jobBlocksPlayback()) { toast('有任务正在运行，等它结束或先停止再朗读', 'warning'); return; }
   const scope = playScope().filter(playable);
   if (!scope.length) {
-    toast(selIndices().length ? '勾选的章节还没有情绪稿：先点「只标注情绪」或「自动生成」' : '请先在章节列表里勾选要朗读的章节', 'warning');
+    toast(selIndices().length ? '勾选的章节还没有切段稿：先点「仅程序切段」或「自动生成」' : '请先在章节列表里勾选要朗读的章节', 'warning');
     return;
   }
   let ch = null, line = 0;
@@ -3063,7 +3069,7 @@ function stageResultPlain(kind, r) {
   if (!r || typeof r !== 'object') return '';
   if (r.skipped) return '已跳过';
   if (kind === 'script') {
-    return '情绪标注：' + (r.chapters_done != null ? r.chapters_done : 0) + ' 章 / ' + (r.blocks != null ? r.blocks : 0) + ' 块 / ' + fmtNum(r.chars || 0) + ' 字 / 用时 ' + fmtDur(r.seconds || 0) + (r.skipped ? ' · 跳过 ' + r.skipped + ' 章' : '');
+    return '程序切段：' + (r.chapters_done != null ? r.chapters_done : 0) + ' 章 / ' + (r.blocks != null ? r.blocks : 0) + ' 块 / ' + fmtNum(r.chars || 0) + ' 字 / 用时 ' + fmtDur(r.seconds || 0) + (r.skipped ? ' · 跳过 ' + r.skipped + ' 章' : '');
   }
   if (kind === 'tts') {
     return '语音合成：' + (r.chapters_done != null ? r.chapters_done : 0) + ' 章 / ' + (r.lines != null ? r.lines : 0) + ' 条 / 音色 ' + (r.voice ? voiceLabelOf(r.voice) : '—') + ' / 用时 ' + fmtDur(r.seconds || 0) + (r.skipped ? ' · 跳过 ' + r.skipped + ' 章' : '');
@@ -3110,7 +3116,7 @@ function jobResultHtml(job) {
   }
   if (job.kind === 'auto') {
     const parts = [];
-    if ('script' in r) row('情绪标注', r.script ? esc(stageResultPlain('script', r.script)) : '<span class="nr-kv__v is-dim">未执行</span>');
+    if ('script' in r) row('程序切段', r.script ? esc(stageResultPlain('script', r.script)) : '<span class="nr-kv__v is-dim">未执行</span>');
     if ('tts' in r) row('语音合成', r.tts ? esc(stageResultPlain('tts', r.tts)) : '<span class="nr-kv__v is-dim">未执行</span>');
     if ('mux' in r) row('封装', r.mux ? esc(stageResultPlain('mux', r.mux)) : '<span class="nr-kv__v is-dim">未执行</span>');
     const outs = r.outputs || (r.mux && r.mux.outputs) || [];
@@ -3140,7 +3146,7 @@ function jobParamsHtml(job) {
   rows.push(['格式', p.formats && p.formats.length ? p.formats.map(function (x) { return String(x).toUpperCase(); }).join(' + ') : (p.formats && !p.formats.length ? '未选' : '—')]);
   const fs = p.force_script != null ? !!p.force_script : (job.kind === 'script' && p.force != null ? !!p.force : null);
   const ft = p.force_tts != null ? !!p.force_tts : (job.kind === 'tts' && p.force != null ? !!p.force : null);
-  rows.push(['强制重标注', fs == null ? '—' : (fs ? '是' : '否')]);
+  rows.push(['强制重切段', fs == null ? '—' : (fs ? '是' : '否')]);
   rows.push(['强制重合成', ft == null ? '—' : (ft ? '是' : '否')]);
   if (p.tts_model) rows.push(['语音模型', ttsModelShort() || String(p.tts_model)]);
   return '<div class="nr-console-params">参数摘要：' + rows.map(function (r) {
@@ -3196,11 +3202,12 @@ async function jobAction(act) {
 function renderJob(job) {
   const box = $('jobConsole'); if (!box) return;
   let html;
+  const restartBtn = '<button id="btnRestartBackend" class="nr-iconbtn nr-iconbtn--sm" data-action="restart-backend" aria-label="重启后端并刷新网页" data-tip="重启后端并刷新网页">' + icon('rotate-ccw', 13) + '</button>';
   if (!job) {
     if (!S.ov) {
-      html = '<div class="nr-panel__head"><span class="nr-panel__title">' + icon('terminal', 13) + '任务控制台</span></div><div class="nr-panel__body">' + skeletonHtml(3) + '</div>';
+      html = '<div class="nr-panel__head"><span class="nr-panel__title">' + icon('terminal', 13) + '任务控制台</span><span class="nr-spacer"></span>' + restartBtn + '</div><div class="nr-panel__body">' + skeletonHtml(3) + '</div>';
     } else {
-      html = '<div class="nr-panel__head"><span class="nr-panel__title">' + icon('terminal', 13) + '任务控制台</span></div>' +
+      html = '<div class="nr-panel__head"><span class="nr-panel__title">' + icon('terminal', 13) + '任务控制台</span><span class="nr-spacer"></span>' + restartBtn + '</div>' +
         '<div class="nr-panel__body">' + emptyHtml('sliders', '当前没有任务', '在左侧选择范围与参数后开始批量生成，或执行单步任务', '', 'nr-empty--full') + '</div>';
     }
   } else {
@@ -3221,7 +3228,7 @@ function renderJob(job) {
     kv.push(['开始', fmtJobTime(job.started)]);
     const stateLine = job.stopping ? '停止中…' : (job.paused ? '已暂停' : ({ running: '运行中', done: '已完成', error: '出错', stopped: '已停止' }[job.status] || job.status));
     kv.push(['状态', stateLine || '—']);
-    html = '<div class="nr-panel__head"><span class="nr-panel__title">' + icon('terminal', 13) + '任务控制台</span><span class="nr-panel__sub"><span class="nr-led nr-led--sm nr-led--' + st.led + (st.pulse ? ' nr-led--pulse' : '') + '"></span> ' + esc(job.kind_label || job.kind || '') + '</span><span class="nr-spacer"></span><button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="view-job-logs">' + icon('terminal', 12) + '查看运行日志</button></div>' +
+    html = '<div class="nr-panel__head"><span class="nr-panel__title">' + icon('terminal', 13) + '任务控制台</span><span class="nr-panel__sub"><span class="nr-led nr-led--sm nr-led--' + st.led + (st.pulse ? ' nr-led--pulse' : '') + '"></span> ' + esc(job.kind_label || job.kind || '') + '</span><span class="nr-spacer"></span><button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="view-job-logs">' + icon('terminal', 12) + '查看运行日志</button>' + restartBtn + '</div>' +
       '<div class="nr-panel__body">' +
       '<div class="nr-console-head"><span class="nr-console-title"><span class="nr-led nr-led--' + st.led + (st.pulse ? ' nr-led--pulse' : '') + '"></span>' + esc(job.kind_label || job.kind || '任务') + ' · ' + esc(jobBookTitle(job)) + '</span><span class="nr-tag ' + st.tag + '">' + esc(st.text) + '</span></div>' +
       '<div class="nr-console-msg" aria-live="polite" title="' + esc(msg) + '">' + esc(msg) + '</div>' +
@@ -3290,6 +3297,7 @@ function updateJobBar(job) {
     }
   }
   acts += '<button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="goto-batch" title="查看任务控制台">详情</button>';
+  acts += '<button id="btnRestartBackend" class="nr-iconbtn nr-iconbtn--sm" data-action="restart-backend" aria-label="重启后端并刷新网页" data-tip="重启后端并刷新网页">' + icon('rotate-ccw', 13) + '</button>';
   const html = '<span class="nr-led nr-led--' + st.led + (st.pulse ? ' nr-led--pulse' : '') + '"></span>' +
     '<span class="nr-jobbar__text"><b>' + esc(jobTitleLabel(job)) + '</b>' + (detail ? ' · ' + esc(detail) : '') + '</span>' +
     '<span class="nr-jobbar__pct" aria-live="polite">' + (pct == null ? '—' : pct + '%') + '</span>' +
@@ -3444,11 +3452,11 @@ function renderBatchParams() {
         (selCount ? (function () {
           const totalSel = Math.max(1, selCount);
           const segS = st.scriptTodo / totalSel * 100, segT = st.synthTodo / totalSel * 100, segD = st.synthHave / totalSel * 100;
-          return '<div class="nr-edge" title="所选章节构成：未标注 / 待合成 / 已完成">' +
+          return '<div class="nr-edge" title="所选章节构成：未切段 / 待合成 / 已完成">' +
             '<span class="nr-edge__seg nr-edge__seg--script" data-flex="' + segS.toFixed(1) + '"></span>' +
             '<span class="nr-edge__seg nr-edge__seg--synth" data-flex="' + segT.toFixed(1) + '"></span>' +
             '<span class="nr-edge__seg nr-edge__seg--rest" data-flex="' + Math.max(0, segD - 0).toFixed(1) + '"></span></div>' +
-            '<div class="nr-edge__legend"><span><span class="nr-led nr-led--sm nr-led--warn"></span>未标注 ' + st.scriptTodo + '</span><span><span class="nr-led nr-led--sm nr-led--done"></span>待合成 ' + st.synthTodo + '</span><span><span class="nr-led nr-led--sm nr-led--ok"></span>已完成 ' + st.synthHave + '</span></div>';
+            '<div class="nr-edge__legend"><span><span class="nr-led nr-led--sm nr-led--warn"></span>未切段 ' + st.scriptTodo + '</span><span><span class="nr-led nr-led--sm nr-led--done"></span>待合成 ' + st.synthTodo + '</span><span><span class="nr-led nr-led--sm nr-led--ok"></span>已完成 ' + st.synthHave + '</span></div>';
         })() : '') +
       '</div>' +
       '<div class="nr-section">' +
@@ -3461,7 +3469,7 @@ function renderBatchParams() {
       '</div>' +
       '<div class="nr-section">' +
         '<div class="nr-section__title">强制重做</div>' +
-        '<label class="nr-switchrow' + (S.batch.forceScript ? ' is-on' : '') + '" for="forceScript"><input type="checkbox" id="forceScript" class="nr-switch" data-change="force" data-force="script"' + (S.batch.forceScript ? ' checked' : '') + '><span class="nr-switchrow__text"><span class="nr-switchrow__title">强制重标注</span><span class="nr-switchrow__desc">忽略已有情绪稿，所选章节全部重新标注（仅「批量生成 / 仅标注情绪」生效）</span></span></label>' +
+        '<label class="nr-switchrow' + (S.batch.forceScript ? ' is-on' : '') + '" for="forceScript"><input type="checkbox" id="forceScript" class="nr-switch" data-change="force" data-force="script"' + (S.batch.forceScript ? ' checked' : '') + '><span class="nr-switchrow__text"><span class="nr-switchrow__title">强制重切段</span><span class="nr-switchrow__desc">忽略已有切段稿，所选章节全部重新切段（仅「批量生成 / 仅程序切段」生效）</span></span></label>' +
         '<label class="nr-switchrow' + (S.batch.forceTts ? ' is-on' : '') + '" for="forceTts"><input type="checkbox" id="forceTts" class="nr-switch" data-change="force" data-force="tts"' + (S.batch.forceTts ? ' checked' : '') + '><span class="nr-switchrow__text"><span class="nr-switchrow__title">强制重合成</span><span class="nr-switchrow__desc">忽略已有逐条音频，所选章节全部重新合成（仅「批量生成 / 仅合成语音」生效）</span></span></label>' +
       '</div>' +
       '<div class="nr-section">' +
@@ -3474,7 +3482,7 @@ function renderBatchParams() {
             }).join('') +
           '</select>' +
           '<div class="nr-readcard__hint">' + (eng === 'sovits'
-            ? 'GPT 模式：大模型只按 ' + esc(String((ov.clone_config && ov.clone_config.gpt_seg_min) || 120)) + '~' + esc(String((ov.clone_config && ov.clone_config.gpt_seg_max) || 150)) + ' 字安全区间切段（保留原文，不润色、不删减、不标情绪），逐段交样本克隆合成；参考音频 ' + esc((ov.clone_config && ov.clone_config.ref_audio) || String(d.voice || '').replace('CloneSample:', '') || '随音色选择（样本目录）') + '，权重 ' + esc((ov.clone_config && ov.clone_config.sovits_model) || '') + '。'
+            ? '程序切段：纯程序确定性切段（不调用模型；仅清洗明确推广/页眉页脚/乱码行，保留正文原词），按完整句与自然停顿切段，单段不超过 ' + esc(String((ov.clone_config && ov.clone_config.gpt_seg_max) || 160)) + ' 字（完整句短段可独立），逐段交样本克隆合成；参考音频 ' + esc((ov.clone_config && ov.clone_config.ref_audio) || String(d.voice || '').replace('CloneSample:', '') || '随音色选择（样本目录）') + '，权重 ' + esc((ov.clone_config && ov.clone_config.sovits_model) || '') + '。'
             : 'Qwen3-TTS 1.7B 预置音色，固定声纹，不是声音克隆。') + '</div>' +
         '</div>' +
         '<div class="nr-readcard nr-mt8">' +
@@ -3536,9 +3544,9 @@ function renderBatchParams() {
         '<div class="nr-section__title">任务</div>' +
         '<div class="nr-batch-actions">' +
           '<button id="btnAuto" class="nr-btn nr-btn--primary nr-btn--lg nr-batch__primary" data-action="batch-action" data-kind="auto" data-label="批量生成有声书">' + (S.batch.submitting === 'auto' ? '<span class="nr-spin"></span>' : icon('zap', 14)) + '<span class="nr-btn__label">' + (S.batch.submitting === 'auto' ? '提交中…' : '批量生成有声书') + '</span></button>' +
-          '<div class="nr-hint">标注情绪 → 切换模型 → 语音合成 → 封装成品</div>' +
+          '<div class="nr-hint">程序切段 → 语音合成 → 封装成品</div>' +
           '<div class="nr-batch__subacts">' +
-            '<button id="btnScript" class="nr-btn nr-btn--secondary nr-btn--sm" data-action="batch-action" data-kind="script" data-label="仅标注情绪">' + (S.batch.submitting === 'script' ? '<span class="nr-spin"></span>' : icon('edit', 13)) + '<span class="nr-btn__label">' + (S.batch.submitting === 'script' ? '提交中…' : '仅标注情绪') + '</span></button>' +
+            '<button id="btnScript" class="nr-btn nr-btn--secondary nr-btn--sm" data-action="batch-action" data-kind="script" data-label="仅程序切段">' + (S.batch.submitting === 'script' ? '<span class="nr-spin"></span>' : icon('edit', 13)) + '<span class="nr-btn__label">' + (S.batch.submitting === 'script' ? '提交中…' : '仅程序切段') + '</span></button>' +
             '<button id="btnTts" class="nr-btn nr-btn--secondary nr-btn--sm" data-action="batch-action" data-kind="tts" data-label="仅合成语音">' + (S.batch.submitting === 'tts' ? '<span class="nr-spin"></span>' : icon('waveform', 13)) + '<span class="nr-btn__label">' + (S.batch.submitting === 'tts' ? '提交中…' : '仅合成语音') + '</span></button>' +
             '<button id="btnMux" class="nr-btn nr-btn--secondary nr-btn--sm" data-action="batch-action" data-kind="mux" data-label="仅封装成品">' + (S.batch.submitting === 'mux' ? '<span class="nr-spin"></span>' : icon('package', 13)) + '<span class="nr-btn__label">' + (S.batch.submitting === 'mux' ? '提交中…' : '仅封装成品') + '</span></button>' +
           '</div>' +
@@ -3599,22 +3607,22 @@ async function batchAction(kind) {
   let title = '', bodyTxt = '', okText = '', danger = true;
   if (kind === 'auto') {
     if (forceScript && forceTts) {
-      title = '强制重标注 ' + rangeTxt + '？';
-      bodyTxt = '将忽略所选章节已有情绪稿并全部重新标注；检查点失效，关联语音需要重新合成。同时强制重新合成所选章节，已有逐条音频将作废。';
-      okText = '强制重标注并生成';
+      title = '强制重切段 ' + rangeTxt + '？';
+      bodyTxt = '将忽略所选章节已有切段稿并全部重新切段；检查点失效，关联语音需要重新合成。同时强制重新合成所选章节，已有逐条音频将作废。';
+      okText = '强制重切段并生成';
     } else if (forceScript) {
-      title = '强制重标注 ' + rangeTxt + '？';
-      bodyTxt = '将忽略所选章节已有情绪稿并全部重新标注；检查点失效，关联语音需要重新合成。';
-      okText = '强制重标注并生成';
+      title = '强制重切段 ' + rangeTxt + '？';
+      bodyTxt = '将忽略所选章节已有切段稿并全部重新切段；检查点失效，关联语音需要重新合成。';
+      okText = '强制重切段并生成';
     } else if (forceTts) {
       title = '强制重合成 ' + rangeTxt + '？';
       bodyTxt = '将忽略所选章节已有逐条音频并全部重新合成；已有音频会被覆盖。';
       okText = '强制重合成并生成';
     }
   } else if (kind === 'script' && forceScript) {
-    title = '强制重新标注 ' + rangeTxt + '？';
-    bodyTxt = '所选章节已有情绪稿将被覆盖，重新标注后的章节需要重新合成语音。';
-    okText = '强制重新标注';
+    title = '强制重新切段 ' + rangeTxt + '？';
+    bodyTxt = '所选章节已有切段稿将被覆盖，重新切段后的章节需要重新合成语音。';
+    okText = '强制重新切段';
   } else if (kind === 'tts' && forceTts) {
     title = '强制重新合成 ' + rangeTxt + '？';
     bodyTxt = '所选章节已有逐条音频将全部作废并重新生成。';
@@ -3633,7 +3641,7 @@ async function batchAction(kind) {
   else if (kind === 'tts') payload = { chapters: chaptersParam(), force: forceTts };
   else payload = { formats: fmts, chapters: chaptersParam() };
   stopPlay(false);
-  const label = { auto: '批量生成有声书', script: '仅标注情绪', tts: '仅合成语音', mux: '仅封装成品' }[kind];
+  const label = { auto: '批量生成有声书', script: '仅程序切段', tts: '仅合成语音', mux: '仅封装成品' }[kind];
   try {
     const r = await api('/api/book/' + encodeURIComponent(S.bid) + '/' + kind, { method: 'POST', body: payload });
     if (r && r.ok === false) throw new Error(r.message || '启动失败');
@@ -3652,13 +3660,13 @@ async function redoScript(idx) {
   if (!S.bid) return;
   const c = chapterByIndex(idx); const title = c ? c.title : '';
   const ok = await confirmDlg({
-    title: '重新标注第 ' + idx + ' 章？',
-    body: '第 ' + idx + ' 章《' + title + '》现有的情绪稿将被重新生成覆盖，该章已合成音频需要重新合成。',
-    okText: '重新标注', danger: true
+    title: '重新切段第 ' + idx + ' 章？',
+    body: '第 ' + idx + ' 章《' + title + '》现有的切段稿将被重新生成覆盖，该章已合成音频需要重新合成。',
+    okText: '重新切段', danger: true
   });
   if (!ok) return;
   const r = await startJob('script', { chapters: [idx], force: true });
-  if (r) toast('已启动：重新标注第 ' + idx + ' 章', 'success');
+  if (r) toast('已启动：重新切段第 ' + idx + ' 章', 'success');
 }
 async function redoTts(idx) {
   if (!S.bid) return;
@@ -3677,7 +3685,7 @@ async function markChapter(idx) {
   if (r) toast('已启动：标注第 ' + idx + ' 章', 'success');
 }
 
-/* ---------------- 编辑情绪稿 ---------------- */
+/* ---------------- 编辑切段稿 ---------------- */
 function editDirty() {
   return !!(S.edit && JSON.stringify(S.edit.lines) !== S.edit.orig);
 }
@@ -3730,7 +3738,7 @@ function renderEditModal() {
       '<td class="nr-cell-del"><button class="nr-iconbtn nr-iconbtn--sm" data-action="edit-del" data-i="' + i + '" aria-label="删除第 ' + (i + 1) + ' 条" data-tip="删除这一条">' + icon('trash', 12) + '</button></td></tr>';
   }).join('');
   m.innerHTML = '<div class="nr-dialog nr-dialog--edit" role="dialog" aria-modal="true" aria-labelledby="editTitle" tabindex="-1">' +
-    '<div class="nr-dialog__head"><h3 class="nr-dialog__title" id="editTitle">编辑情绪稿 · 第 ' + ed.idx + ' 章</h3><span class="nr-dialog__meta" title="' + esc(ed.title) + '">' + esc(ed.title) + ' · ' + Number(ed.chars || 0) + ' 字</span><span class="nr-spacer"></span><button class="nr-iconbtn nr-iconbtn--sm" data-action="close-edit" aria-label="关闭编辑情绪稿" data-tip="关闭">' + icon('x', 13) + '</button></div>' +
+    '<div class="nr-dialog__head"><h3 class="nr-dialog__title" id="editTitle">编辑切段稿 · 第 ' + ed.idx + ' 章</h3><span class="nr-dialog__meta" title="' + esc(ed.title) + '">' + esc(ed.title) + ' · ' + Number(ed.chars || 0) + ' 字</span><span class="nr-spacer"></span><button class="nr-iconbtn nr-iconbtn--sm" data-action="close-edit" aria-label="关闭编辑切段稿" data-tip="关闭">' + icon('x', 13) + '</button></div>' +
     '<div class="nr-dialog__body">' +
       '<div id="editError" class="nr-inlineerr" role="alert" hidden></div>' +
       '<div class="nr-editinfo"><div>每一行是一条朗读条目：文本逐字保留，情绪决定这一句的念法。</div><div class="nr-editinfo__legend"><span><span class="nr-dot nr-dot--neutral"></span>中性</span><span><span class="nr-dot nr-dot--soft"></span>柔</span><span><span class="nr-dot nr-dot--joy"></span>喜</span><span><span class="nr-dot nr-dot--sad"></span>悲</span><span><span class="nr-dot nr-dot--anger"></span>怒</span><span><span class="nr-dot nr-dot--tense"></span>紧</span><span class="nr-hint">词表外情绪不阻断保存；后端仅清洗标点并截断到 6 字</span></div></div>' +
@@ -3762,7 +3770,7 @@ async function openEdit(idx) {
     growEdit();
     requestAnimationFrame(function () { growEdit(); requestAnimationFrame(growEdit); });
   } catch (e) {
-    toast('读取情绪稿失败：' + e.message, 'error');
+    toast('读取切段稿失败：' + e.message, 'error');
   }
 }
 function closeEdit(force) {
@@ -3780,7 +3788,7 @@ function requestCloseEdit() {
   if (!S.edit) return;
   if (S.edit.saving) { toast('正在保存…', 'info'); return; }
   if (editDirty()) {
-    confirmDlg({ title: '放弃未保存的修改？', body: '本章情绪稿的修改尚未保存，关闭后将丢失。', okText: '放弃修改', danger: true }).then(function (ok) {
+    confirmDlg({ title: '放弃未保存的修改？', body: '本章切段稿的修改尚未保存，关闭后将丢失。', okText: '放弃修改', danger: true }).then(function (ok) {
       if (ok) closeEdit(true);
     });
     return;
@@ -4435,7 +4443,7 @@ function updateQseedDynamic() {
         tmeta.textContent = '测试文本版本：《' + tm.book_title + '》' + (tm.source_label || '') + ' · 来源文件：' + (tm.book_source || '—') + ' · 与样本15秒样板文本为同一段原文';
       } else {
         tmeta.textContent = '测试文本版本：《' + tm.book_title + '》' + (tm.is_current_book ? '（当前书 / 1000字挡位底本）' : '（用户确认切换的版本）') +
-          ' · 来源文件：' + (tm.book_source || '—') + ' · 第 ' + (tm.chapter || '—') + ' 章「' + (tm.title || '') + '」的' + (tm.source_label || (tm.source === 'script' ? '情绪稿' : '原文')) +
+          ' · 来源文件：' + (tm.book_source || '—') + ' · 第 ' + (tm.chapter || '—') + ' 章「' + (tm.title || '') + '」的' + (tm.source_label || (tm.source === 'script' ? '切段稿' : '原文')) +
           ' · 可朗读 ' + (tm.chars || 0) + ' 字';
       }
     } else if (q.testMeta && q.testMeta.source === 'manual') tmeta.textContent = '手动编辑（' + (q.testMeta.chars || 0) + ' 字）';
@@ -5440,7 +5448,7 @@ function renderGseedModal() {
         '<div class="nr-seedgroup__hint">参数已与正式生成统一锁定为 temperature=0.92、top_p=0.98、top_k=50、语速=1.0，不允许改档：种子是在这组完整生成配置下筛出来的，正式合成沿用同一组参数，参考音频与参考文本取选种子时的同一个条件快照，长章朗读文本仍按章节原文；与 9B 标注、Qwen3-TTS 配置保持隔离。</div>' +
       '</div>' +
       '<div class="nr-seedgroup"><div class="nr-seedgroup__title">' + icon('file-text', 13) + '③ 输入文本（直接作为当前参考音频的参考文本 · 同时用于本次试听朗读）</div>' +
-        '<textarea id="gseedTestText" class="nr-textarea nr-mt4" rows="8" maxlength="200" style="display:block;width:100%;max-width:100%;min-width:0;box-sizing:border-box;resize:horizontal" placeholder="在此填写与当前参考音频逐字对应的文本（最多 200 字）；这段文本直接作为参考文本，同时也是本次试听朗读的内容，只用于这一批 GPT 种子试听，不修改小说原文、情绪稿或生产标注" aria-label="GPT 输入文本"></textarea>' +
+        '<textarea id="gseedTestText" class="nr-textarea nr-mt4" rows="8" maxlength="200" style="display:block;width:100%;max-width:100%;min-width:0;box-sizing:border-box;resize:horizontal" placeholder="在此填写与当前参考音频逐字对应的文本（最多 200 字）；这段文本直接作为参考文本，同时也是本次试听朗读的内容，只用于这一批 GPT 种子试听，不修改小说原文、切段稿或生产标注" aria-label="GPT 输入文本"></textarea>' +
         '<div class="nr-seedrow nr-seedrow--end"><span id="gseedTestCount" class="nr-seedcounter">0/200</span></div>' +
         '<div class="nr-seedgroup__hint">输入框里填什么，GPT 就参考什么：这段文本原样作为参考文本（prompt_text）随所选参考音频一起发送，并作为本次试听朗读文本；点「使用此种子」后，这段参考文本与锁定参数会一并作为本书正式生成条件保存，正式合成长章时朗读文本仍按章节原文。</div>' +
       '</div>' +
@@ -6125,7 +6133,7 @@ function setLogAuto(checked) {
 /* ---------------- 检查器 ---------------- */
 function synthStateTextOf(c) {
   if (!c) return '—';
-  if (!c.script) return '未标注';
+  if (!c.script) return '未切段';
   if (c.synth_state === 'lines') return '逐条已合成（待拼接/封装）';
   if (c.synth_state === 'partial') return '逐条 ' + (c.synth_lines_ready || 0) + '/' + (c.synth_lines_total || c.lines || 0);
   if (c.synth) return '已合成';
@@ -6416,6 +6424,31 @@ function closePopovers() {
   if (S.bookPop.open) { closeBookPopover(); closed = true; }
   return closed;
 }
+async function restartBackend() {
+  const btn = $('btnRestartBackend');
+  if (btn) btn.classList.add('is-spinning');
+  try {
+    await api('/api/system/restart', { method: 'POST' });
+    toast('后端正在重启，页面即将自动刷新', 'success');
+    const started = Date.now();
+    const timer = setInterval(async function () {
+      try {
+        const r = await fetch('/api/overview?pid=restart-check&vis=1', { cache: 'no-store' });
+        if (r.ok) {
+          clearInterval(timer);
+          location.reload();
+        } else if (Date.now() - started > 30000) {
+          clearInterval(timer);
+          toast('后端重启后未恢复，请手动刷新页面', 'error');
+        }
+      } catch (e) { /* 旧进程退出期间接口不可用，继续等待新进程 */ }
+    }, 1000);
+  } catch (e) {
+    if (btn) btn.classList.remove('is-spinning');
+    toast('重启后端失败：' + e.message, 'error');
+  }
+}
+
 async function handleAction(action, el, ev) {
   switch (action) {
     case 'confirm-ok': resolveConfirm(true); break;
@@ -6427,6 +6460,7 @@ async function handleAction(action, el, ev) {
     case 'pop-recent-retry': loadRecentBooks(true); break;
     case 'pop-switch-book': { const id = el.dataset.id; if (id) { closeBookPopover(); await onPopSwitchBook(id); } break; }
     case 'open-svc': openSvcPopover(el.dataset.svc, el); break;
+    case 'restart-backend': await restartBackend(); break;
     case 'svc-close': closeSvcPopover(); break;
     case 'svc-action': { const act = el.dataset.act; if (act) await svcAction(S.svcPop.which, act); break; }
     case 'svc-log': { const which = el.dataset.which || el.dataset.svc || S.svcPop.which; closeSvcPopover(); if (S.book) switchTab('logs'); S.logSrc = which === 'tts' ? 'tts' : 'llm'; S.logError = ''; S.logPath = ''; S.logPathReal = ''; S.logRenderedText = ''; S.logLastSrc = ''; renderLogTabs(); loadLog(S.logSrc, false); break; }
@@ -6440,6 +6474,7 @@ async function handleAction(action, el, ev) {
     case 'synth-refresh': refreshSynthLibrary(true); break;
     case 'toggle-synth-folder': toggleNovelFolder(el.dataset.id); break;
     case 'toggle-synth-chapters': toggleSynthChapters(el.dataset.id); break;
+    case 'open-synth-chapter': await openSynthChapter(el.dataset.id, parseInt(el.dataset.idx, 10)); break;
     case 'continue-listen': await continueListening(el.dataset.id); break;
     case 'open-import': openImportModal(); break;
     case 'open-book': { const id = el.dataset.id; if (id) { await openBook(id); closeDrawers(); } break; }

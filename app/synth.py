@@ -14,7 +14,7 @@ import zlib
 from pathlib import Path
 
 from . import config, voiceguard
-from .annotate import atomic_write_json, script_path as script_path_for
+from .annotate import atomic_write_json, load_script, script_path as script_path_for
 from .audio import concat_wavs, fade_out_tail, normalize_wav, wav_duration
 from .textutil import has_speakable, tts_segments
 from .tts import TTSError
@@ -150,6 +150,9 @@ def load_marker(work: Path, idx: int) -> dict | None:
     p = marker_path(work, idx)
     if not p.exists():
         return None
+    # 旧切段稿（gpt_seg/旧版本/空稿/指纹不符）对应的 marker 一律视为无效，所有下游入口统一拒绝
+    if not load_script(work, idx):
+        return None
     try:
         m = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(m, dict) and m.get("ver") == SYNTH_VER and chapter_wav_path(work, idx).exists():
@@ -184,13 +187,9 @@ def invalidate_all_chapters(work: Path) -> int:
 
 
 def line_tts_segments(text: str) -> list[str]:
-    """把朗读条目文本分成送 TTS 的分段。
-    Qwen3 下沿用 tts_segments（清洗标点 + 超过 TTS_MAX_CHARS 才拆）；
-    GPT 模式（sovits）下条目本身就是切段稿里的原文片段：原样整条送 GPT 合成，不再清洗、不再拆切。"""
-    if config.tts_engine() == "sovits":
-        s = (text or "").strip()
-        return [s] if s and has_speakable(s) else []
-    return tts_segments(text, config.TTS_MAX_CHARS)
+    """程序切段是唯一切段路径：条目本身就是原文片段，原样整条送合成，不再清洗、不再二次拆段。"""
+    s = (text or "").strip()
+    return [s] if s and has_speakable(s) else []
 
 
 def _synth_retry(adapter, text: str, voice: str, emotion: str, seed: int,
@@ -312,6 +311,8 @@ def synth_chapter(work: Path, chapter: dict, doc: dict, voice: str, adapter,
     idx = int(chapter["index"])
     lines = doc.get("lines") or []
     total = len(lines)
+    if not total:
+        raise TTSError(f"第{idx}章切段稿没有可朗读条目，拒绝生成空音频")
     parts: list[Path] = []
     gaps: list[int] = []
     seg_total = 0
@@ -338,6 +339,8 @@ def synth_chapter(work: Path, chapter: dict, doc: dict, voice: str, adapter,
         if on_progress:
             on_progress(li + 1, total, seg_total)
 
+    if not parts:
+        raise TTSError(f"第{idx}章没有可朗读文本，拒绝生成静音成品")
     out = chapter_wav_path(work, idx)
     frames = concat_wavs(parts, gaps, out, lead_ms=config.CHAPTER_LEAD_MS, tail_ms=config.CHAPTER_TAIL_MS)
     marker = {
@@ -517,7 +520,7 @@ def remove_chapter_outputs(work: Path, idx: int) -> int:
     removed = 0
     live = work / "live"
     if live.exists():
-        for p in live.glob(f"ch{idx}_*.wav"):
+        for p in live.glob(f"ch{idx:04d}_*.wav"):
             try:
                 p.unlink(); removed += 1
             except OSError:

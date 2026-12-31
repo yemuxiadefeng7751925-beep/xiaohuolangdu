@@ -39,8 +39,8 @@ CHM_EXTRACT_TIMEOUT = int(_env("CHM_EXTRACT_TIMEOUT", "1800"))   # 7-Zip 解包�
 LLM_BASE_URL = _env("LLM_BASE_URL", "http://127.0.0.1:8686/v1")
 LLM_API_KEY = _env("LLM_API_KEY", "not-needed")
 LLM_MODEL = _env("LLM_MODEL", "auto")
-LLM_TEMPERATURE = float(_env("LLM_TEMPERATURE", "0.25"))
-LLM_TOP_P = float(_env("LLM_TOP_P", "0.8"))
+LLM_TEMPERATURE = float(_env("LLM_TEMPERATURE", "0.1"))
+LLM_TOP_P = float(_env("LLM_TOP_P", "0.5"))
 LLM_MAX_TOKENS = int(_env("LLM_MAX_TOKENS", "4096"))
 LLM_TIMEOUT = int(_env("LLM_TIMEOUT", "900"))
 ENABLE_THINKING = _env("ENABLE_THINKING", "0") == "1"   # Qwen3.6 默认思考会耗光额度，必须关
@@ -187,9 +187,25 @@ SOVITS_TIMEOUT = int(_env("SOVITS_TIMEOUT", "1800"))
 SOVITS_MAX_CHARS = int(_env("SOVITS_MAX_CHARS", "170"))
 # 首请求后非 PyTorch 工作区/驱动缓存（cuFFT 计划等）只有进程退出才归还；空闲超过该秒数自动停 TTS 释放整块显存（0=关闭）。
 TTS_IDLE_STOP_SEC = int(_env("TTS_IDLE_STOP_SEC", "300"))
-# GPT 专用模式：大模型只负责按安全字符区间切段（不改写原文、不标情绪），逐段交 GPT-SoVITS 合成
-GPT_SEG_MIN = int(_env("GPT_SEG_MIN", "100"))
-GPT_SEG_MAX = int(_env("GPT_SEG_MAX", "150"))
+# GPT 专用模式：纯程序确定性切段（清洗→句子识别→切段→校验，不调用模型），逐段交 GPT-SoVITS 合成
+GPT_SEG_MIN = int(_env("GPT_SEG_MIN", "30"))
+GPT_SEG_MAX = int(_env("GPT_SEG_MAX", "160"))
+# GPT 切段处理单元：按自然段落分组，目标/上限 600 字（仅作为断点与进度单元，不送给模型）
+GPT_BLOCK_MIN = int(_env("GPT_BLOCK_MIN", "300"))
+GPT_BLOCK_TARGET = int(_env("GPT_BLOCK_TARGET", "600"))
+GPT_BLOCK_MAX = int(_env("GPT_BLOCK_MAX", "600"))
+# 校验失败重试时输入量逐级下降（600→450→340）；拆出的每片不小于该下限
+GPT_RETRY_CAPS = tuple(int(x) for x in _env("GPT_RETRY_CAPS", "600,450,340").split(",") if x.strip())
+GPT_PIECE_MIN = int(_env("GPT_PIECE_MIN", "200"))
+# GPT 切段模式：明确上下文错字修正表（错=>正，多项用 || 分隔）。
+# 只做表内确定的上下文替换（程序兜底修复），不做同音字泛化，也不猜测补写漏字/增字/乱序。
+GPT_TYPO_FIXES = tuple(
+    (bad.strip(), good.strip())
+    for item in _env("GPT_TYPO_FIXES", "").split("||")
+    if "=>" in item
+    for bad, good in [item.split("=>", 1)]
+    if bad.strip() and good.strip() and bad.strip() != good.strip()
+)
 
 # GPT 批量找种子链路内部沿用的固定音色 id（CLONE_VOICES 只给 GPT 找种子与旧书迁移用；生产可选音色全部来自样本目录动态扫描）
 SOVITS_VOICE_DEFAULT = _env("SOVITS_VOICE", "Clone_Doujie")

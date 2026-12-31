@@ -98,6 +98,7 @@ a{color:inherit;text-decoration:none}
 .nr-svcbtn:hover{border-color:var(--line-strong);background:var(--bg-raised)}
 .nr-svcbtn.is-llm{order:13}
 .nr-svcbtn.is-tts{order:14}
+.nr-cmdbar__restart{order:15;margin-left:auto;flex:none;white-space:nowrap}
 .nr-svcbtn__name{color:var(--text-hi);font-weight:600}
 .nr-svcbtn__state{color:var(--text-dim)}
 .nr-svcbtn[aria-expanded="true"]{border-color:var(--accent);box-shadow:inset 0 -2px 0 var(--accent)}
@@ -233,8 +234,9 @@ input.nr-switch:focus-visible{box-shadow:var(--focus)}
 .nr-folder__path{display:flex;align-items:center;gap:4px;color:var(--text-dim);font-size:11px;min-width:0}
 .nr-folder__pathcode{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:rtl;text-align:left}
 .nr-folder__list{margin:0;padding:0;list-style:none;max-height:150px;overflow-y:auto;border:1px solid var(--line-faint);border-radius:var(--r-xs);background:var(--bg-void);padding:2px 4px}
-.nr-folder__list li{display:flex;justify-content:space-between;gap:6px;font-size:11px;color:var(--text-dim);padding:1px 0;min-width:0}
-.nr-folder__list li span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nr-folder__chapter{display:flex;justify-content:space-between;gap:6px;width:100%;border:0;background:transparent;font-size:11px;color:var(--text-dim);padding:3px 4px;min-width:0;text-align:left;cursor:pointer;border-radius:var(--r-xs)}
+.nr-folder__chapter:hover{color:var(--text-hi);background:var(--hover)}
+.nr-folder__chapter span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .nr-folder__more{color:var(--text-dim);font-size:11px;line-height:1.5}
 
 /* ---------- 空态 / 骨架 ---------- */
