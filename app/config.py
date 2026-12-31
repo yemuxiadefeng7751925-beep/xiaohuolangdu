@@ -7,6 +7,7 @@
 """
 import os
 import shutil
+import time
 from pathlib import Path
 
 
@@ -232,13 +233,32 @@ def clone_voice_label(rel: str) -> str:
     return Path(rel).stem
 
 
+# 样本目录递归扫描结果短缓存：valid_book_voice 在逐条音频状态计算里会被高频调用，
+# 每次 rglob 整个样本目录会把整书统计拖慢到几十秒。按样本根目录 mtime+1 秒 TTL 失效，
+# 新增/删除样本后最多 1 秒内的下一次请求即可见。
+_CLONE_SCAN_TTL = 1.0
+_clone_scan_cache: dict = {"sig": None, "at": 0.0, "files": []}
+
+
 def _clone_voice_files() -> list[tuple[str, Path]]:
     """递归扫描样本目录（含子目录）里的受支持音频，按相对路径排序，结果稳定便于下拉框与缓存复现。"""
+    try:
+        st = SAMPLE_DIR.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+    now = time.monotonic()
+    hit = _clone_scan_cache
+    if hit["sig"] == sig and now - hit["at"] < _CLONE_SCAN_TTL:
+        return hit["files"]
     files: list[tuple[str, Path]] = []
     if SAMPLE_DIR.exists():
         for path in sorted(SAMPLE_DIR.rglob("*")):
             if path.is_file() and path.suffix.lower() in SAMPLE_AUDIO_EXTS:
                 files.append((path.relative_to(SAMPLE_DIR).as_posix(), path))
+    _clone_scan_cache["sig"] = sig
+    _clone_scan_cache["at"] = now
+    _clone_scan_cache["files"] = files
     return files
 
 

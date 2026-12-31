@@ -13,10 +13,13 @@ from collections import OrderedDict
 from pathlib import Path
 
 from . import config
-from .annotate import gpt_chapter_blocks, load_script, script_dir as script_dir_for
+from .annotate import gpt_chapter_blocks, load_script, script_dir as script_dir_for, script_path as script_path_for
 from .parsers import SUPPORTED, PARSER_VER, CHM_NAV_VER, parse_book
 from .segmenter import build_blocks
-from .synth import chapter_lines_status, chapter_wav_path, load_marker
+from .synth import (chapter_lines_status, chapter_wav_path, load_marker, marker_path,
+                    line_ctx as synth_line_ctx, audio_dirs_sig as synth_audio_dirs_sig,
+                    audio_dir_pairs as synth_audio_dir_pairs,
+                    chapter_status_token as synth_chapter_status_token, _cond_sig as synth_cond_sig)
 from .tts import get_adapter
 
 log = logging.getLogger("nr.library")
@@ -30,7 +33,10 @@ _meta_cache: dict[str, tuple] = {}
 _idx_cache: dict[str, dict] = {}       # bid -> {"key":(mtime_ns,size), "lite":[...], "by_idx":{...}, "indices":[...]}
 _status_sets_cache: dict[str, tuple] = {}
 _summary_cache: dict[str, tuple] = {}
-SUMMARY_CACHE_VER = 2   # 统一旧稿门禁后升版，丢弃含旧 gpt_seg/marker 统计的历史缓存
+_doc_cache: dict[tuple, tuple] = {}       # (工作目录, 章号) -> (文件签名, 切段稿)；整书统计刷新不再反复读 JSON 过门禁
+_marker_cache: dict[tuple, tuple] = {}    # (工作目录, 章号) -> (签名, 合成标记)
+_item_cache: dict[str, dict[int, tuple]] = {}   # bid -> 章号 -> (逐章签名, 条目)；逐章条目缓存
+SUMMARY_CACHE_VER = 3   # 逐章条目缓存/目录索引版本，丢弃旧统计缓存
 _page_cache: dict[str, tuple] = {}     # bid -> (key, map)
 _search_tasks: dict[str, dict] = {}
 _search_lock = threading.Lock()
@@ -589,22 +595,41 @@ def load_chapters(bid: str) -> list[dict]:
 
 
 # ---------------- 朗读音色（每本书一个，默认 config.VOICE_DEFAULT） ----------------
+_voice_cache: dict[str, tuple[tuple, str]] = {}
+
+
+def _mtime_key(p: Path):
+    try:
+        st = p.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def book_voice(bid: str) -> str:
-    p = work_dir(bid) / "voice.json"
-    if p.exists():
+    wd = work_dir(bid)
+    vp = wd / "voice.json"
+    # 高频调用（逐章/逐条状态统计）：按 voice.json、样本目录、引擎选择文件的 mtime 缓存，避免每次解析音色都扫描样本目录
+    key = (_mtime_key(vp), _mtime_key(config.SAMPLE_DIR), _mtime_key(config.TTS_ENGINE_FILE), config.TTS_ENGINE)
+    hit = _voice_cache.get(bid)
+    if hit and hit[0] == key:
+        return hit[1]
+    voice = ""
+    if vp.exists():
         try:
             # 校验并归一化：预置音色 / 样本目录现存音频 / 旧固定 id Clone_Doujie 迁移到样本目录对应文件
-            v = config.valid_book_voice(json.loads(p.read_text(encoding="utf-8")).get("voice"))
-            if v:
-                return v
+            voice = config.valid_book_voice(json.loads(vp.read_text(encoding="utf-8")).get("voice"))
         except Exception:
-            pass
+            voice = ""
     # GPT-SoVITS 样本克隆模式下没有 voice.json 的新书默认用样本目录的默认样本；Qwen3 模式仍用预置默认音色
-    if config.tts_engine() == "sovits":
-        cv = config.default_clone_voice()
-        if cv:
-            return cv
-    return config.VOICE_DEFAULT if config.VOICE_DEFAULT in config.QWEN3_SPEAKERS else "Serena"
+    if not voice and config.tts_engine() == "sovits":
+        voice = config.default_clone_voice()
+    if not voice:
+        voice = config.VOICE_DEFAULT if config.VOICE_DEFAULT in config.QWEN3_SPEAKERS else "Serena"
+    if len(_voice_cache) > 512:
+        _voice_cache.clear()
+    _voice_cache[bid] = (key, voice)
+    return voice
 
 
 def save_book_voice(bid: str, voice: str) -> str:
@@ -1201,13 +1226,73 @@ def _status_sets(bid: str, wd: Path | None = None):
         return hit[1], hit[2]
     script_files = _indexed_files(wd / sdir)
     synth_files = _indexed_files(wd / "synth")
-    synth_ok = {idx for idx in synth_files if load_marker(wd, idx)}
+    # 标记校验走缓存（切段稿/标记按 mtime + GPT 条件签名失效）：合成目录每次变化不再整批重读 JSON 和条件签名
+    synth_ok = set()
+    if synth_files:
+        sovits_sig = synth_cond_sig(wd, "sovits")
+        sdir_path = wd / sdir
+        for idx in synth_files:
+            doc = _doc_lookup(wd, idx, sdir_path / f"ch{int(idx):04d}.json")[1]
+            if doc and _marker_cached(wd, int(idx), doc, sovits_sig):
+                synth_ok.add(idx)
     _status_sets_cache[bid] = (key, script_files, synth_ok)
     return script_files, synth_ok
 
 
+def _file_sig(p: Path):
+    try:
+        st = p.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+_UNSET = object()
+
+
+def _doc_lookup(wd: Path, idx: int, sp: Path, sig=_UNSET) -> tuple:
+    """返回 (切段稿文件签名, 切段稿)；按 mtime/size 缓存，签名可由调用方先算好传入避免重复 stat。"""
+    if sig is _UNSET:
+        sig = _file_sig(sp)
+    key = (str(wd), int(idx))
+    hit = _doc_cache.get(key)
+    if hit and hit[0] == sig:
+        return sig, hit[1]
+    doc = load_script(wd, int(idx)) if sig is not None else None
+    if len(_doc_cache) > 8192:
+        _doc_cache.clear()
+    _doc_cache[key] = (sig, doc)
+    return sig, doc
+
+
+def _script_doc_cached(wd: Path, idx: int, script_path: Path | None = None) -> dict | None:
+    """切段稿按文件 mtime/size 缓存：整书统计反复刷新时不再逐章读 JSON、重算正文指纹。"""
+    p = script_path or script_path_for(wd, int(idx))
+    return _doc_lookup(wd, idx, p)[1]
+
+
+def _marker_cached(wd: Path, idx: int, doc: dict | None, sovits_sig: str, mk_sig=_UNSET) -> dict | None:
+    """合成标记按文件签名 + GPT 条件签名缓存：避免每个轮询周期都重复读标记并重算条件签名。"""
+    if not doc:
+        return None
+    if mk_sig is _UNSET:
+        mk_sig = _file_sig(marker_path(wd, int(idx)))
+    sig = (mk_sig, sovits_sig)
+    key = (str(wd), int(idx))
+    hit = _marker_cache.get(key)
+    if hit and hit[0] == sig:
+        return hit[1]
+    mk = load_marker(wd, int(idx))
+    if len(_marker_cache) > 8192:
+        _marker_cache.clear()
+    _marker_cache[key] = (sig, mk)
+    return mk
+
+
 def _assemble_item(idx: int, title: str, chars: int, doc: dict | None, mk: dict | None,
-                   wd: Path, voice: str, engine: str, blocks: int = 0) -> dict:
+                   wd: Path, voice: str, engine: str, blocks: int = 0,
+                   ctx: dict | None = None, dirs: tuple | None = None,
+                   script_sig: tuple | None = None) -> dict:
     """按旧版 book_detail 的字段拼一章状态（前端行、播放器、批量统计共用）。"""
     n_lines = len(doc["lines"]) if doc else 0
     if mk:
@@ -1216,7 +1301,9 @@ def _assemble_item(idx: int, title: str, chars: int, doc: dict | None, mk: dict 
         dur = float(mk.get("duration_s") or 0)
         has_audio = True
     else:
-        lines_ready, lines_total = chapter_lines_status(wd, idx, doc, voice, engine) if doc and n_lines else (0, 0)
+        lines_ready, lines_total = (chapter_lines_status(wd, idx, doc, voice, engine, ctx=ctx, dirs=dirs,
+                                                         script_sig=script_sig)
+                                    if doc and n_lines else (0, 0))
         if lines_total and lines_ready == lines_total:
             synth_state = "lines"
             has_audio = True
@@ -1242,16 +1329,29 @@ def _assemble_item(idx: int, title: str, chars: int, doc: dict | None, mk: dict 
 
 
 def _make_chapter_item(bid: str, idx: int, title: str, chars: int,
-                       script_files: dict, synth_ok: set, voice: str, engine: str, blocks: int = 0) -> dict:
-    wd = work_dir(bid)
-    doc = load_script(wd, idx) if int(idx) in script_files else None
-    mk = load_marker(wd, idx) if int(idx) in synth_ok else None
-    return _assemble_item(idx, title, chars, doc, mk, wd, voice, engine, blocks)
+                       script_files: dict, synth_ok: set, voice: str, engine: str, blocks: int = 0,
+                       ctx: dict | None = None, sovits_sig: str | None = None,
+                       dirs: tuple | None = None, wd: Path | None = None,
+                       sdir: Path | None = None) -> dict:
+    wd = wd or work_dir(bid)
+    if int(idx) in script_files:
+        sp = (sdir / f"ch{int(idx):04d}.json") if sdir is not None else script_path_for(wd, int(idx))
+        script_sig, doc = _doc_lookup(wd, idx, sp)
+    else:
+        script_sig, doc = None, None
+    if ctx is None:
+        ctx = synth_line_ctx(wd, engine, voice)
+    if sovits_sig is None:
+        sovits_sig = synth_cond_sig(wd, "sovits")
+    mk = _marker_cached(wd, idx, doc, sovits_sig) if int(idx) in synth_ok else None
+    return _assemble_item(idx, title, chars, doc, mk, wd, voice, engine, blocks, ctx=ctx, dirs=dirs,
+                          script_sig=script_sig if doc is not None else (0, 0))
 
 
 def _summary_and_playable(bid: str, entry: dict, voice: str, engine: str):
-    """顶部统计 + 可朗读章节清单。只遍历有情绪稿/合成标记的章节，不碰其余两万多章；
-    结果按索引键、目录 mtime、音色/引擎缓存，任务完成后目录变化自动失效。"""
+    """顶部统计 + 可朗读章节清单。只遍历有情绪稿/合成标记的章节，不碰其余两万多章。
+    逐章条目按各自输入（切段稿/合成标记/生成条件/音频目录索引）缓存复用：任一章节音频落盘后
+    只重算逐条就绪数（目录索引比对），不再重读全部切段稿、也不再逐条解析音色与条件签名。"""
     wd = work_dir(bid)
 
     def dsig(sub: str) -> int:
@@ -1262,8 +1362,11 @@ def _summary_and_playable(bid: str, entry: dict, voice: str, engine: str):
 
     script_files, synth_ok = _status_sets(bid, wd)
     sdir = script_dir_for(wd).name
+    ctx = synth_line_ctx(wd, engine, voice)
+    ctx_key = (ctx["engine"], ctx["voice"], ctx["seed"], ctx["default_seed"], ctx["csig"])
+    # 种子 / 生成条件签名也进整书统计签名：换种子或改锁定条件后即使目录 mtime 没变也不会命中旧统计
     sig_obj = [SUMMARY_CACHE_VER, entry.get("key"), len(script_files), len(synth_ok), dsig(sdir), dsig("synth"),
-               dsig("wav"), dsig("live"), voice, engine]
+               dsig("wav"), dsig("live"), voice, engine, list(ctx_key)]
     key = hashlib.sha1(json.dumps(sig_obj, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
     hit = _summary_cache.get(bid)
     if hit and hit[0] == key:
@@ -1286,15 +1389,40 @@ def _summary_and_playable(bid: str, entry: dict, voice: str, engine: str):
     script_chars = synth_chars = 0
     total_dur = 0.0
     playable: list[dict] = []
+    sovits_sig = synth_cond_sig(wd, "sovits")
+    dirs = synth_audio_dir_pairs(wd)
+    live_sig, wav_sig = dirs[0][0], dirs[1][0]
+    sdir_path = wd / sdir
+    items_cache = _item_cache.setdefault(bid, {})
+    if len(items_cache) > 20000:
+        items_cache.clear()
     for idx in sorted(set(script_files) | set(synth_ok)):
         e = by_idx.get(idx)
         chars = int(e["chars"]) if e else 0
         title = e["title"] if e else f"第{idx}章"
-        doc = load_script(wd, idx) if idx in script_files else None
-        mk = load_marker(wd, idx) if idx in synth_ok else None
+        sp = sdir_path / f"ch{idx:04d}.json"
+        if idx in script_files:
+            doc_sig, doc = _doc_lookup(wd, idx, sp)
+        else:
+            doc_sig, doc = None, None
+        if idx in synth_ok:
+            mk_sig = _file_sig(marker_path(wd, idx))
+            mk = _marker_cached(wd, idx, doc, sovits_sig, mk_sig)
+        else:
+            mk_sig, mk = None, None
         if not doc and not mk:
             continue
-        item = _assemble_item(idx, title, chars, doc, mk, wd, voice, engine)
+        total = len(doc["lines"]) if doc else 0
+        token = (synth_chapter_status_token(wd, idx, total, voice, engine, ctx, live_sig, wav_sig, script_sig=doc_sig)
+                 if (doc and not mk and total) else None)
+        sig_ch = (ctx_key, doc_sig, mk_sig, sovits_sig, token, chars, title)
+        prev = items_cache.get(idx)
+        if prev and prev[0] == sig_ch:
+            item = prev[1]
+        else:
+            item = _assemble_item(idx, title, chars, doc, mk, wd, voice, engine, 0, ctx=ctx, dirs=dirs,
+                                  script_sig=doc_sig or (0, 0))
+            items_cache[idx] = (sig_ch, item)
         if doc:
             script_done += 1
             total_lines += item["lines"]
@@ -1307,6 +1435,9 @@ def _summary_and_playable(bid: str, entry: dict, voice: str, engine: str):
             pending_join += 1
         if doc and item["lines"] > 0:
             playable.append(item)
+    # 已不再有切段稿/合成标记的章节从逐章缓存里清掉，避免换稿/删章后残留
+    for stale in [k for k in items_cache if k not in script_files and k not in synth_ok]:
+        items_cache.pop(stale, None)
     summary = {
         "chapters": len(lite), "script_done": script_done, "synth_done": synth_done,
         "pending_join": pending_join, "lines": total_lines,
@@ -1430,7 +1561,12 @@ def chapter_page(bid: str, path: str = "", page: int = 0, size: int = 100) -> di
     script_files, synth_ok = _status_sets(bid)
     voice = book_voice(bid)
     engine = get_adapter().name
+    wd = work_dir(bid)
     small = len(lite) <= 3000
+    ctx = synth_line_ctx(wd, engine, voice)
+    sovits_sig = synth_cond_sig(wd, "sovits")
+    dirs = synth_audio_dir_pairs(wd)
+    sdir = script_dir_for(wd)
     items: list[dict] = []
     for idx in slice_idxs:
         e = by_idx.get(idx) or {"title": f"第{idx}章", "chars": 0}
@@ -1440,7 +1576,8 @@ def chapter_page(bid: str, path: str = "", page: int = 0, size: int = 100) -> di
             if cont and cont.get("text"):
                 blocks = _chapter_blocks_n(cont["text"], str(e.get("title") or ""))
         items.append(_make_chapter_item(bid, int(idx), e["title"], int(e["chars"]),
-                                        script_files, synth_ok, voice, engine, blocks))
+                                        script_files, synth_ok, voice, engine, blocks,
+                                        ctx=ctx, sovits_sig=sovits_sig, dirs=dirs, wd=wd, sdir=sdir))
     return {"path": path, "page": page, "size": size, "total": total, "pages": pages, "items": items}
 
 
@@ -1524,6 +1661,10 @@ def scope_stats(bid: str, chapters: list | None = None) -> dict:
     voice = book_voice(bid)
     engine = get_adapter().name
     wd = work_dir(bid)
+    ctx = synth_line_ctx(wd, engine, voice)
+    sovits_sig = synth_cond_sig(wd, "sovits")
+    dirs = synth_audio_dir_pairs(wd)
+    sdir_path = script_dir_for(wd)
     chars = script_have = script_todo = synth_have = synth_todo = 0
     est_s = est_t = 0.0
     est_known = False
@@ -1535,9 +1676,11 @@ def scope_stats(bid: str, chapters: list | None = None) -> dict:
         cnt += 1
         c_chars = int(e["chars"])
         chars += c_chars
-        doc = load_script(wd, idx) if idx in script_files else None
-        mk = load_marker(wd, idx) if idx in synth_ok else None
-        item = _assemble_item(idx, e["title"], c_chars, doc, mk, wd, voice, engine, 0)
+        sp = sdir_path / f"ch{idx:04d}.json"
+        doc = _script_doc_cached(wd, idx, sp) if idx in script_files else None
+        mk = _marker_cached(wd, idx, doc, sovits_sig) if idx in synth_ok else None
+        item = _assemble_item(idx, e["title"], c_chars, doc, mk, wd, voice, engine, 0, ctx=ctx, dirs=dirs,
+                              script_sig=(_file_sig(sp) if doc is not None else (0, 0)))
         if item["script"]:
             script_have += 1
             if item["synth"]:

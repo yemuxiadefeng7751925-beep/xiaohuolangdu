@@ -1319,7 +1319,7 @@ def api_chapter_ready(bid: str, idx: int):
         hit = _ready_cache.get(key)
         if hit and hit[0] == sig:
             return {"idx": idx, "ready": hit[1]}
-    flags = [synth.line_ready(wd, idx, li, ln, voice, adapter.name) for li, ln in enumerate(lines)]
+    flags = synth.lines_ready_flags(wd, idx, lines, voice, adapter.name)
     with _ready_lock:
         _ready_cache[key] = (sig, flags)
     return {"idx": idx, "ready": flags}

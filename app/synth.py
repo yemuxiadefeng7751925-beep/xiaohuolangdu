@@ -37,20 +37,33 @@ def seed_path(work: Path) -> Path:
     return work / "seed.json"
 
 
+_seed_cache: dict[str, tuple[tuple | None, int | None]] = {}
+
+
 def saved_seed(work: Path) -> int | None:
-    """用户为本书选定的种子；未设置/非法返回 None（用默认推导值）。"""
+    """用户为本书选定的种子；未设置/非法返回 None（用默认推导值）。按 seed.json mtime 缓存，逐条状态计算里不再反复读盘。"""
     p = seed_path(work)
-    if not p.exists():
-        return None
     try:
-        v = json.loads(p.read_text(encoding="utf-8")).get("seed")
-        if isinstance(v, bool) or not isinstance(v, int):
-            return None
-        if 0 <= v <= 0x7FFFFFFF:
-            return v
-    except Exception:
-        pass
-    return None
+        st = p.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+    key = str(p)
+    hit = _seed_cache.get(key)
+    if hit and hit[0] == sig:
+        return hit[1]
+    val = None
+    if sig is not None:
+        try:
+            v = json.loads(p.read_text(encoding="utf-8")).get("seed")
+            if not isinstance(v, bool) and isinstance(v, int) and 0 <= v <= 0x7FFFFFFF:
+                val = v
+        except Exception:
+            val = None
+    if len(_seed_cache) > 512:
+        _seed_cache.clear()
+    _seed_cache[key] = (sig, val)
+    return val
 
 
 def book_seed(work: Path, engine: str, voice: str) -> int:
@@ -62,6 +75,7 @@ def book_seed(work: Path, engine: str, voice: str) -> int:
 def save_book_seed(work: Path, seed: int | None) -> int | None:
     """保存/重置本书种子。seed=None 表示删掉自定义种子回到默认。"""
     p = seed_path(work)
+    _seed_cache.pop(str(p), None)   # 写完立即失效，下一次读取按新文件 mtime 重算
     if seed is None:
         p.unlink(missing_ok=True)
         return None
@@ -371,6 +385,75 @@ def live_dir(work: Path) -> Path:
     return d
 
 
+def line_ctx(work: Path, engine: str, voice: str) -> dict:
+    """一章逐条状态计算共用的上下文：种子/GPT 条件签名只解析一次，避免逐条重复读配置和扫样本目录。"""
+    seed = book_seed(work, engine, voice)
+    return {
+        "engine": engine,
+        "voice": voice,
+        "seed": seed,
+        "default_seed": voice_seed(engine, voice),
+        "csig": _cond_sig(work, engine),
+    }
+
+
+def _ctx_key(ctx: dict) -> tuple:
+    return (ctx["engine"], ctx["voice"], ctx["seed"], ctx["default_seed"], ctx["csig"])
+
+
+def _line_key_ctx(line: dict, ctx: dict) -> str:
+    """与 line_key 完全一致的条目缓存键（种子/条件签名由 ctx 传入，不再逐条重算）。"""
+    emo = (line.get("emotion") or "").strip()
+    text = line.get("text", "")
+    csig = ctx["csig"]
+    if not csig and ctx["seed"] == ctx["default_seed"]:
+        # 默认种子沿用旧 hash 方案，避免全库已有逐条缓存全部失效
+        raw = "\u241f".join(["line", f"v{SYNTH_VER}", ctx["engine"], str(ctx["voice"]), emo, text])
+    else:
+        raw = "\u241f".join(["line", f"v{SYNTH_VER}", ctx["engine"], str(ctx["voice"]),
+                             str(ctx["seed"]), emo, csig, text])
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _seg_names_ctx(line: dict, ctx: dict) -> list[str]:
+    """与 line_seg_paths 完全一致的分段缓存文件名列表（不含目录）。"""
+    emotion = (line.get("emotion") or config.DEFAULT_EMOTION).strip()
+    segs = line_tts_segments(line.get("text", ""))
+    if not segs:
+        return []
+    return [f"{seg_key(ctx['engine'], seg, ctx['voice'], emotion, ctx['seed'], ctx['csig'])}.wav"
+            for seg in segs]
+
+
+def _line_ready_ctx(work: Path, idx: int, li: int, line: dict, ctx: dict,
+                    live: dict[str, int] | None = None, wav: dict[str, int] | None = None) -> bool:
+    """单条是否已就绪。live/wav 传入目录文件名→大小索引时不再逐条 stat 磁盘。"""
+    live_name = f"ch{idx:04d}_{li:04d}_{_line_key_ctx(line, ctx)}.wav"
+    if live is None:
+        p = work / "live" / live_name
+        try:
+            if p.exists() and p.stat().st_size > 44:
+                return True
+        except OSError:
+            pass
+    elif live.get(live_name, 0) > 44:
+        return True
+    seg_names = _seg_names_ctx(line, ctx)
+    if not seg_names:
+        return True   # 纯标点/无实词条目：synth_line 会直接落一个短静音，不需要启动语音模型
+    if wav is None:
+        d = work / "wav"
+        for n in seg_names:
+            p = d / n
+            try:
+                if not (p.exists() and p.stat().st_size > 44):
+                    return False
+            except OSError:
+                return False
+        return True
+    return all(wav.get(n, 0) > 44 for n in seg_names)
+
+
 def line_key(work: Path, engine: str, voice: str, line: dict, seed: int | None = None) -> str:
     emo = (line.get("emotion") or "").strip()
     text = line.get("text", "")
@@ -406,21 +489,87 @@ def line_ready(work: Path, idx: int, li: int, line: dict, voice: str, engine: st
     """这一条是否“不用模型也能出声”：整条 wav 已在 live 缓存，或它每一段的 wav 都已在段级缓存
     （synth_line 会直接拿段缓存拼接，不会调语音服务）。纯标点条目不送 TTS，直接写静音也算就绪，
     调用方据此决定要不要拉起 TTS 模型。"""
-    out = line_audio_path(work, idx, li, line, voice, engine)
-    if out.exists() and out.stat().st_size > 44:
-        return True
-    segs = line_seg_paths(work, line, voice, engine)
-    if not segs:
-        return True   # 纯标点/无实词条目：synth_line 会直接落一个短静音，不需要启动语音模型
-    return all(p.exists() and p.stat().st_size > 44 for p in segs)
+    return _line_ready_ctx(work, idx, li, line, line_ctx(work, engine, voice))
+
+
+def lines_ready_flags(work: Path, idx: int, lines: list, voice: str, engine: str) -> list[bool]:
+    """整章逐条就绪表：种子/条件上下文只解析一次，逐条直接检查磁盘（网页预取整章就绪表用）。"""
+    ctx = line_ctx(work, engine, voice)
+    return [_line_ready_ctx(work, idx, li, ln, ctx) for li, ln in enumerate(lines)]
 
 
 _status_cache: dict[tuple, tuple[tuple, tuple[int, int]]] = {}
 _status_lock = threading.Lock()
 
+# 音频目录索引：目录名 → 文件大小，按目录 mtime/size 缓存（NTFS 新增/替换/删除文件都会更新目录 mtime）。
+# 逐条就绪统计不再为每一条 line 调 stat，也不再因为另一个章节写入音频就逐条重扫所有章节。
+_dir_index_cache: dict[str, tuple[tuple, dict[str, int]]] = {}
+_dir_index_lock = threading.Lock()
+
+
+def _dir_size_map(d: Path) -> tuple[tuple, dict[str, int]]:
+    try:
+        st = d.stat()
+        dsig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (0, 0), {}
+    key = str(d)
+    with _dir_index_lock:
+        hit = _dir_index_cache.get(key)
+        if hit and hit[0] == dsig:
+            return hit
+    sizes: dict[str, int] = {}
+    try:
+        with os.scandir(d) as it:
+            for e in it:
+                if not e.name.endswith(".wav"):
+                    continue
+                try:
+                    if e.is_file():
+                        sizes[e.name] = e.stat().st_size
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    with _dir_index_lock:
+        if len(_dir_index_cache) > 256:
+            _dir_index_cache.clear()
+        _dir_index_cache[key] = (dsig, sizes)
+    return dsig, sizes
+
+
+def audio_dir_pairs(work: Path) -> tuple:
+    """live/、wav/ 两个音频目录的 ((签名, 索引), (签名, 索引))，整书统计一次取好供逐章复用。"""
+    return _dir_size_map(work / "live"), _dir_size_map(work / "wav")
+
+
+def audio_dirs_sig(work: Path) -> tuple[tuple, tuple]:
+    """live/、wav/ 两个音频目录的当前索引签名（供上层逐章状态缓存复用同一套失效判断）。"""
+    (ls, _), (ws, _) = audio_dir_pairs(work)
+    return ls, ws
+
+
+def chapter_status_token(work: Path, idx: int, total: int, voice: str, engine: str,
+                         ctx: dict | None = None, live_sig: tuple | None = None,
+                         wav_sig: tuple | None = None, script_sig: tuple | None = None) -> tuple:
+    """该章逐条就绪统计的缓存签名：生成条件/种子 + 章节稿 mtime + 条目数 + 音频目录索引签名。"""
+    if ctx is None:
+        ctx = line_ctx(work, engine, voice)
+    if live_sig is None or wav_sig is None:
+        ls, ws = audio_dirs_sig(work)
+        live_sig = ls if live_sig is None else live_sig
+        wav_sig = ws if wav_sig is None else wav_sig
+    if script_sig is None:
+        try:
+            st = script_path_for(work, idx).stat()
+            script_sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            script_sig = (0, 0)
+    return (_ctx_key(ctx), script_sig, int(total), live_sig, wav_sig)
+
 
 def _audio_cache_sig(work: Path) -> tuple:
-    """live/、wav/ 两个目录的 mtime 签名：目录里新增音频后，逐条就绪统计需要重算。"""
+    """live/、wav/ 两个目录的 mtime 签名（兼容旧调用）。"""
     sig = []
     for sub in ("live", "wav"):
         try:
@@ -430,30 +579,73 @@ def _audio_cache_sig(work: Path) -> tuple:
     return tuple(sig)
 
 
-def chapter_lines_status(work: Path, idx: int, doc: dict | None, voice: str, engine: str) -> tuple[int, int]:
+# 逐章条目文件名预案：同一章在切段稿/生成条件/种子不变时，每条 live 文件名与分段缓存文件名固定，
+# 只需算一次 hash；之后音频落盘只做目录索引比对，不再逐条重算 hash 和解析情绪文本。
+_plan_cache: dict[tuple, tuple[tuple, list]] = {}
+_plan_lock = threading.Lock()
+
+
+def _chapter_plan(work: Path, idx: int, lines: list, ctx: dict, script_sig: tuple) -> list:
+    key = (str(work), int(idx))
+    psig = (_ctx_key(ctx), script_sig, len(lines))
+    with _plan_lock:
+        hit = _plan_cache.get(key)
+        if hit and hit[0] == psig:
+            return hit[1]
+    plan = []
+    for li, ln in enumerate(lines):
+        live_name = f"ch{idx:04d}_{li:04d}_{_line_key_ctx(ln, ctx)}.wav"
+        plan.append((live_name, tuple(_seg_names_ctx(ln, ctx))))
+    with _plan_lock:
+        if len(_plan_cache) > 8192:
+            _plan_cache.clear()
+        _plan_cache[key] = (psig, plan)
+    return plan
+
+
+def chapter_lines_status(work: Path, idx: int, doc: dict | None, voice: str, engine: str,
+                         ctx: dict | None = None, dirs: tuple | None = None,
+                         script_sig: tuple | None = None) -> tuple[int, int]:
     """返回该章逐条朗声音频就绪数量 (ready, total)：整条 live wav 或全部分段缓存齐全都算就绪。
-    结果按音频目录签名 + 章节稿 mtime + 种子 + 音色/引擎缓存，避免网页轮询反复扫描每一条文件。"""
+    结果按本章相关签名缓存（生成条件/种子/章节稿/音频目录索引），并用目录索引批量比对，避免逐条读配置和 stat。
+    dirs=(live_pair, wav_pair) 与 script_sig 可由上层一次算好传入，整书统计时不再逐章 stat 目录。"""
     lines = (doc or {}).get("lines") or []
     total = len(lines)
     if not total:
         return 0, 0
-    sp = script_path_for(work, idx)
-    try:
-        st = sp.stat()
-        script_sig = (st.st_mtime_ns, st.st_size)
-    except OSError:
-        script_sig = (0, 0)
-    seed = book_seed(work, engine, voice)
-    sig = (_audio_cache_sig(work), script_sig, voice, engine, seed, total)
+    if ctx is None:
+        ctx = line_ctx(work, engine, voice)
+    if dirs is None:
+        dirs = (_dir_size_map(work / "live"), _dir_size_map(work / "wav"))
+    (live_sig, live), (wav_sig, wav) = dirs
+    if script_sig is None:
+        try:
+            st = script_path_for(work, idx).stat()
+            script_sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            script_sig = (0, 0)
+    sig = chapter_status_token(work, idx, total, voice, engine, ctx, live_sig, wav_sig, script_sig=script_sig)
     key = (str(work), idx)
     with _status_lock:
         hit = _status_cache.get(key)
         if hit and hit[0] == sig:
             return hit[1]
-    ready = sum(1 for li, ln in enumerate(lines) if line_ready(work, idx, li, ln, voice, engine))
+    plan = _chapter_plan(work, idx, lines, ctx, script_sig)
+    ready = 0
+    for live_name, seg_names in plan:
+        if live.get(live_name, 0) > 44:
+            ready += 1
+            continue
+        if not seg_names:
+            ready += 1   # 纯标点/无实词条目：synth_line 会直接落一个短静音，不需要启动语音模型
+        elif len(seg_names) == 1:
+            if wav.get(seg_names[0], 0) > 44:
+                ready += 1
+        elif all(wav.get(n, 0) > 44 for n in seg_names):
+            ready += 1
     res = (ready, total)
     with _status_lock:
-        if len(_status_cache) > 512:
+        if len(_status_cache) > 2048:
             _status_cache.clear()
         _status_cache[key] = (sig, res)
     return res

@@ -120,7 +120,7 @@ const S = {
   pick: new Set(), lastPickKey: null,
   readIdx: null, readChapter: null, readToken: 0, readCache: {}, readLoading: false, readError: '', readSig: '', readLoadTimer: 0,
   pageIndices: [], jobBooks: {}, _chMapBook: null,
-  detailBusy: false, lastDetailPull: 0, prevJobStatus: null,
+  detailBusy: false, stateBusy: false, lastDetailPull: 0, prevJobStatus: null,
   seedInfo: null, seedInfoBid: '', seedInfoLoading: false, seedInfoError: '',
   seed: { open: false, token: 0, text: '', manual: '', manualDirty: false, direct: '', results: null, auditionBusy: false, selecting: null, resetting: false, savingDirect: false, error: '', directError: '', auditionError: '', status: { kind: 'idle', text: '' }, statusMsg: '' },
   qseed: { open: false, loading: false, loadError: '', token: 0, defaults: { seed_min: 10, seed_max: 20, seed_default: 12, test_max_chars: 200, ref_text_max_chars: 400 }, samples: [], samplesDir: '', sample: '', refText: '', refSource: '', refRegister: '', testText: '', testMeta: null, testLoading: false, testBid: '', testVersion: '', testVersions: [], book: null, voice: '', voiceLabel: '', engine: '', modelLabel: '', count: '12', job: null, pollTimer: null, error: '', uploading: false, starting: false, stopping: false, screen: null, screenPollTimer: null, screenStarting: false, screenStopping: false, screenError: '', screenCfg: { per_batch: '20', batch_count: '10', final_keep: '10', base_seed: '1441136385' }, screenDefaults: { per_batch: 20, batch_count: 10, final_keep: 10, base_seed: 1441136385 }, sampleProfile: null, analysisLoading: false, analysisConfirming: false, analysisError: '' },
@@ -6338,6 +6338,143 @@ async function refreshBook(silent) {
   }
 }
 
+/* 高频状态刷新（任务运行期间轮询）：只拉最新统计/逐章状态并原地合并，
+   不清空目录节点/分页缓存/请求状态，不重建列表 DOM，不出现骨架屏闪烁。 */
+function mergeChapterStatus(dst, src) {
+  if (!dst || !src) return dst;
+  ['script', 'lines', 'fallback_blocks', 'synth', 'synth_state', 'synth_lines_ready', 'synth_lines_total', 'duration_s', 'blocks'].forEach(function (k) {
+    if (src[k] !== undefined) dst[k] = src[k];
+  });
+  return dst;
+}
+function chapterStatusChanged(a, b) {
+  if (!a || !b) return true;
+  return a.script !== b.script || a.lines !== b.lines || a.synth !== b.synth ||
+    a.synth_state !== b.synth_state || a.synth_lines_ready !== b.synth_lines_ready ||
+    a.synth_lines_total !== b.synth_lines_total || a.duration_s !== b.duration_s;
+}
+function patchChapterRowsDom(changed) {
+  if (!changed || !changed.size) return;
+  const pathStr = S.browse.path.join('/');
+  const pg = S.tab === 'chapters' ? S.browse.detPage : S.browse.sidePage;
+  const payload = S.lazy.pageMap.get(pathStr + '|' + pg);
+  const itemOf = function (idx) {
+    if (payload && Array.isArray(payload.items)) {
+      for (let i = 0; i < payload.items.length; i++) if (Number(payload.items[i].index) === idx) return payload.items[i];
+    }
+    return S.lazy.chMap.get(idx);
+  };
+  if (S.tab === 'read') {
+    const lbox = $('chapterList');
+    if (lbox) {
+      lbox.querySelectorAll('.nr-chap[data-idx]').forEach(function (row) {
+        const idx = Number(row.dataset.idx);
+        if (!changed.has(idx)) return;
+        const c = itemOf(idx);
+        if (!c) return;
+        const tmp = document.createElement('div');
+        tmp.innerHTML = chapItemHtml(c);
+        const next = tmp.firstElementChild;
+        if (next) row.replaceWith(next);
+      });
+    }
+  }
+  if (S.tab === 'chapters') {
+    const pbody = $('chaptersPanelBody');
+    if (pbody) {
+      pbody.querySelectorAll('tr.nr-drow[data-idx]').forEach(function (tr) {
+        const idx = Number(tr.dataset.idx);
+        if (!changed.has(idx)) return;
+        const c = itemOf(idx);
+        if (!c) return;
+        const tmp = document.createElement('tbody');
+        tmp.innerHTML = chapterRowHtml(c);
+        const next = tmp.firstElementChild;
+        if (next) tr.replaceWith(next);
+      });
+    }
+  }
+}
+function applyBookState(d) {
+  if (!d || !S.book) return;
+  const changed = new Set();
+  const prev = S.book;
+  const localPr = P.playing ? prev.progress : null;
+  ['summary', 'voice', 'outputs', 'progress_chapter', 'chapter_count', 'flat', 'indices', 'meta', 'playable'].forEach(function (k) {
+    if (d[k] !== undefined) prev[k] = d[k];
+  });
+  if (d.progress && !localPr) prev.progress = d.progress;
+  if (localPr) prev.progress = localPr;
+  // 逐章状态合并进 chMap：记录真正变化的章节，后续只替换这些行的 DOM
+  (d.playable || []).forEach(function (it) {
+    const idx = Number(it.index);
+    const old = S.lazy.chMap.get(idx);
+    if (chapterStatusChanged(old, it)) changed.add(idx);
+    S.lazy.chMap.set(idx, it);
+  });
+  if (d.progress_chapter) {
+    const idx = Number(d.progress_chapter.index);
+    if (chapterStatusChanged(S.lazy.chMap.get(idx), d.progress_chapter)) changed.add(idx);
+    S.lazy.chMap.set(idx, d.progress_chapter);
+  }
+  // 根节点与已加载分类节点计数原地更新（不重建 children、不打 _stale）
+  const root = S.lazy.nodeMap.get('');
+  if (root && !d.flat && d.tree_root) {
+    root.count = Number(d.chapter_count || root.count || 0);
+    (d.tree_root.children || []).forEach(function (c) {
+      const cur = S.lazy.nodeMap.get(c.path);
+      const apply = function (n) {
+        n.count = c.count; n.script_done = c.script_done; n.synth_done = c.synth_done;
+        n.child_count = c.child_count; n.is_leaf = c.is_leaf;
+      };
+      if (cur) apply(cur); else S.lazy.nodeMap.set(c.path, Object.assign({}, c));
+      if (Array.isArray(root.children)) {
+        const rc = root.children.find(function (x) { return x.path === c.path; });
+        if (rc) apply(rc);
+      }
+    });
+  }
+  // 已加载分页条目原地合并最新状态（分页缓存本身保留，不触发重新请求/骨架屏）
+  S.lazy.pageMap.forEach(function (payload) {
+    if (!payload || !Array.isArray(payload.items)) return;
+    payload.items.forEach(function (pc) {
+      const src = S.lazy.chMap.get(Number(pc.index));
+      if (!src) return;
+      if (chapterStatusChanged(pc, src)) changed.add(Number(pc.index));
+      mergeChapterStatus(pc, src);
+    });
+  });
+  if (S.tab === 'read') {
+    renderBookHeader();
+    patchChapterRowsDom(changed);
+    if (S.readIdx != null) renderReaderHead(S.readIdx, chapterByIndex(S.readIdx), S.readChapter);
+    if (S.ui.inspectorOpen) renderInspector();
+  } else if (S.tab === 'chapters') {
+    renderBookHeader();
+    const node = S.lazy.nodeMap.get(S.browse.path.join('/'));
+    if (node && !node.is_leaf) renderChaptersPanel();
+    else patchChapterRowsDom(changed);
+  } else if (S.tab === 'batch') {
+    renderBookHeader();
+    renderBatchParams();
+  }
+}
+async function refreshBookState(silent) {
+  if (!S.bid || S.detailBusy || S.stateBusy) return;
+  S.stateBusy = true;
+  const bid = S.bid;
+  try {
+    const d = await api('/api/book/' + encodeURIComponent(bid));
+    if (S.bid !== bid || !S.book) return;
+    applyBookState(d);
+    S.lastDetailPull = Date.now();
+  } catch (e) {
+    if (!silent) toast(e.message, 'error');
+  } finally {
+    S.stateBusy = false;
+  }
+}
+
 /* ---------------- 轮询与启动 ---------------- */
 const PID = 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 let pollRunning = false, pollAgain = false, pollTimer = 0;
@@ -6368,7 +6505,7 @@ async function pollOnce() {
       if (job) {
         const st = job.status;
         if (st === 'running' && S.bid && job.book_id === S.bid && Date.now() - S.lastDetailPull > 3000) {
-          refreshBook(true);
+          refreshBookState(true);
         }
         if (S.prevJobStatus === 'running' && st !== 'running') {
           S.jobBar.key = jobKey(job);

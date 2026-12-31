@@ -191,6 +191,7 @@
 | [`GPT-005`](#gpt-005) | verified | decision | GPT 切段逐段日志与内容不一致即时原文自动恢复 | GPT切段、逐段日志、原文恢复、自动纠偏、600字挡位 | 2026-12-31 |
 | [`GPT-006`](#gpt-006) | verified | decision | GPT 模式改为纯程序确定性切段：清洗→句子识别→切段→校验，完全不再调用模型 | GPT切段、纯程序切段、不调用模型、清洗、校验、程序替代模型 | 2026-12-31 |
 | [`LOG-001`](#log-001) | verified | decision | 网页逐类日志开关：统一管理高频噪音，运行期可单独打开排查 | 日志开关、日志降噪、uvicorn、状态轮询、进度条 | 2026-12-31 |
+| [`UI-001`](#ui-001) | verified | decision | 合成期间目录反复加载/闪没与CPU高占用：逐条状态目录索引化 + 前端状态轮询原地更新 | 目录刷新、轮询、CPU、缓存、chapter_lines_status、book_voice、summary、章节状态、原地更新 | 2026-12-31 |
 
 ## 条目详情
 
@@ -1908,6 +1909,90 @@
 
 - [统一日志与开关](app/logging_setup.py)
 - [日志接口与启动参数](app/server.py)
+
+---
+
+<a id="ui-001"></a>
+### UI-001 · 合成期间目录反复加载/闪没与CPU高占用：逐条状态目录索引化 + 前端状态轮询原地更新
+
+- 状态：**verified** ｜ 类型：`decision` ｜ 范围：网页轮询、目录渲染、逐章逐条状态统计、缓存失效
+- 首次记录：2026-12-31 ｜ 最后验证：2026-12-31
+- 标签：目录刷新、轮询、CPU、缓存、chapter_lines_status、book_voice、summary、章节状态、原地更新
+- 摘要：后台合成每写一段音频都会改动 wav/live 目录 mtime，旧逻辑据此让整书 summary 与所有章节逐条状态失效，逐条重算时每行还要重新解析音色/种子/GPT条件（valid_book_voice 每次递归扫描样本目录），100章6617条重算一次约80秒；前端 pollOnce 每3秒 refreshBook(true) 又清空 pageMap/inflight 并重建目录，导致目录一直‘加载中/闪没’、CPU居高不下。现改为：配置/样本扫描/种子/条件签名按 mtime 缓存；逐条就绪用目录名→大小索引与逐章文件名预案批量比对；整书统计逐章条目缓存并按生成条件/种子/章节稿/标记/音频目录索引失效；前端任务运行期间只调 refreshBookState 原地合并状态并仅替换变化行的 DOM，保留目录节点、分页缓存与滚动位置。
+
+**已验证事实**
+
+- 旧逻辑基准：book_voice x100 1.334s、cond_sig x100 0.881s、单章 chapter_lines_status(48条) 0.881s，84~100章逐条重算约80秒，与线上 /api/book 81.70s / 82.28s、/chapters 85.25s 吻合
+- 优化后同一本《从零开始-雷云风暴-3423CHS_beaedeba》(3384章/100章有稿/6617条)：单章 chapter_lines_status 0.007s；整书 _summary_and_playable 首次(进程内无条目缓存)约0.044~0.50s、缓存命中0.003~0.004s、音频目录变化后热重算0.046~0.07s（重启后首次音频变化需建6617条文件名预案一次性约0.19~0.34s）
+- book_detail 0.05~0.08s（旧约81s），chapter_page(100条) 0.022~0.063s
+- 新逐章统计与逐条暴力算法(chapter_lines_status 对 line_ready 计数)在100章/6617条上逐章逐字段一致，summary synth_done/pending_join 一致；chapter_page 100条逐项一致
+- tools/verify_dir_refresh.py 9项全部 PASS：纯标点自动就绪、live 落盘 ready+1、分段缓存落盘转 lines、换种子回落、恢复默认种子、标记出现转 chapter 并计时长、lines_ready_flags 与 line_ready 一致、加稿纳入统计、删稿退出统计
+- CHM 树形书《色库全书(331)_f68d8a0c》(23248章)与平铺书《00卷_65f01224》book_detail/tree_children/chapter_page 调用正常，色库全书 book_detail 0.229s
+- py_compile 通过；node --check app/static/ui.js 通过
+
+**踩坑与避免**
+
+- 现象：后台合成时切到阅读页，目录一直显示加载中/加载出来又闪没，CPU高
+  - 原因：每写一条 wav 改动 wav/live 目录 mtime → 整书统计缓存与全部章节逐条状态缓存失效；重算每行 line_ready 两次调用 book_voice/conditions_signature，每次还 rglob 样本目录
+  - 避免：逐条状态用目录索引+文件名预案批量比对，上下文(音色/种子/条件签名)每章只解析一次；不要让全局目录 mtime 触发逐条重解析
+- 现象：前端每3秒骨架屏闪烁、目录反复重建
+  - 原因：pollOnce 任务运行中调用 refreshBook(true) 清空 S.lazy.pageMap/inflight 并给节点打 _stale，随后 renderBook 重建目录，慢请求返回前又被下一次刷新清空
+  - 避免：高频状态轮询用独立的 refreshBookState：只合并 summary/chMap/已加载页条目状态，保留目录缓存与滚动位置，仅替换状态变化的行 DOM；任务结束/切书/换音色/换种子才完整 refreshBook
+- 现象：换种子后整书统计仍显示旧的逐条就绪数
+  - 原因：旧整书统计签名只含目录 mtime/音色/引擎，不含 seed 与 GPT 条件签名；若没有章节标记被删除（invalidate_all_chapters 无文件可删）目录 mtime 不变
+  - 避免：整书统计签名纳入 (engine,voice,seed,default_seed,cond_sig)；逐章条目签名同样纳入
+- 现象：目录 mtime 判断可能漏掉同目录文件原地覆盖改动
+  - 原因：Windows 目录 mtime 只在新增/重命名(替换)/删除条目时更新，原地写不算
+  - 避免：项目音频统一临时文件+os.replace 原子替换，目录 mtime 才会更新；已实测 NTFS 新增/替换/删除均更新目录 mtime_ns
+
+**不要重复做（do_not_redo）**
+
+- 不要把 chapter_lines_status 或 load_script 逐章循环放回 /api/book 的热轮询路径
+- 不要让 sync 轮询调用 refreshBook(true) 清空 S.lazy.pageMap/inflight
+- 不要移除 config._clone_voice_files 的短缓存或 library.book_voice 的 mtime 缓存，否则逐条状态又会退化为每行扫样本目录
+
+**尝试与方案/实际改动**
+
+- 2026-12-31 [kept] 意图：消除合成期间目录闪烁与高CPU；实际：config.py 样本扫描加1秒TTL+mtime缓存；library.book_voice 按 voice.json/样本目录/引擎文件 mtime 缓存；synth.py 新增 line_ctx/_chapter_plan/audio_dir_pairs，chapter_lines_status 改为目录索引比对并接受上层预取的 ctx/dirs/script_sig；library.py 增加 _doc_cache/_marker_cache/_item_cache 逐章条目缓存，整书统计签名纳入 seed+cond_sig；server.py api_chapter_ready 改用 lines_ready_flags；ui.js 新增 refreshBookState/applyBookState/patchChapterRowsDom，pollOnce 运行中改调 refreshBookState；结果：后端 /api/book 从约81s降到0.05~0.08s，逐条结果与原暴力算法一致；前端状态轮询不清缓存、只原地更新变化行；自检脚本全部通过
+
+**涉及文件（仓库相对路径）**
+
+- `app/config.py`
+- `app/synth.py`
+- `app/library.py`
+- `app/server.py`
+- `app/static/ui.js`
+- `tools/verify_dir_refresh.py`
+
+**备份位置**
+
+- `BAK-20261231-DIRREFRESH`：`.cache/bak/20261231_dir_refresh/app__config.py.orig`（local-cache）— 修改前 git HEAD 原版 config.py；备注：仅本机缓存，不跨机器
+- `BAK-20261231-DIRREFRESH-SYNTH`：`.cache/bak/20261231_dir_refresh/app__synth.py.orig`（local-cache）— 修改前 git HEAD 原版 synth.py；备注：仅本机缓存，不跨机器
+- `BAK-20261231-DIRREFRESH-LIB`：`.cache/bak/20261231_dir_refresh/app__library.py.orig`（local-cache）— 修改前 git HEAD 原版 library.py；备注：仅本机缓存，不跨机器
+- `BAK-20261231-DIRREFRESH-SERVER`：`.cache/bak/20261231_dir_refresh/app__server.py.orig`（local-cache）— 修改前 git HEAD 原版 server.py；备注：仅本机缓存，不跨机器
+- `BAK-20261231-DIRREFRESH-UI`：`.cache/bak/20261231_dir_refresh/app__static__ui.js.orig`（local-cache）— 修改前 git HEAD 原版 ui.js；备注：仅本机缓存，不跨机器
+
+**验证记录**
+
+- 2026-12-31 [verified] 方法：C:\Users\Administrator\AppData\Local\Programs\Python\Python311\python.exe tools\verify_dir_refresh.py；结果：9项全部 PASS（ALL PASS），临时书目录已清理
+- 2026-12-31 [verified] 方法：Python 逐条暴力对照脚本（100章/6617条，用 synth.line_ready 逐条计数与 library._summary_and_playable / chapter_page 对比）；结果：playable 100条 diff 0，chapter_page 100条 diff 0，summary synth_done=2 pending_join=0 一致
+- 2026-12-31 [verified] 方法：耗时测量（同一进程内 time.time，Python311，Windows 本机 I 盘）；结果：单章 chapter_lines_status 0.007s；book_detail 0.05~0.08s；chapter_page 0.022~0.063s；音频目录变化后热重算 0.046~0.07s；冷启动首次约0.19~0.34s
+- 2026-12-31 [verified] 方法：py_compile app/{config,synth,library,server}.py；node --check app/static/ui.js；结果：全部通过
+- 2026-12-31 [未执行] 方法：浏览器实际点击验证（合成运行中切到阅读页）；结果：未执行：项目规则禁止从沙箱终端启动/重启网页与语音服务，需用户用启动脚本重启网页后端并加载新 ui.js 后实测
+
+**未解决项**
+
+- 浏览器端实机复测
+  - 影响：当前运行的旧网页后端进程仍加载旧代码，新代码需重启服务后生效
+  - 下一步：用户用启动网页的脚本重启后端（不在此终端重启），合成中切到阅读页确认目录不闪、CPU占用下降、状态原地更新
+- 前端修改未做浏览器自动化/手工点击验证
+  - 影响：仅通过 node --check 语法检查与代码走查，未实际在页面上验证 DOM 行替换与滚动保持
+  - 下一步：重启后在合成运行中打开阅读页与章节管理页，确认行的状态原地变化、滚动位置不丢、任务结束全量刷新正确
+
+**相关链接**
+
+- [自检脚本](tools/verify_dir_refresh.py)
+- [项目说明](README.md)
 
 ---
 
