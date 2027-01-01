@@ -4271,6 +4271,275 @@
           "path": "app/server.py"
         }
       ]
+    },
+    {
+      "id": "TTS-026",
+      "title": "合成任务三键控制（暂停/继续/彻底停止）+ ChatTTS 语音服务日志脱敏：停止立即中断当前请求，语音服务日志只打印段落编号",
+      "kind": "decision",
+      "status": "verified",
+      "scope": [
+        "pipeline",
+        "synth",
+        "tts",
+        "ChatTTS",
+        "日志",
+        "UI"
+      ],
+      "first_seen": "2027-01-01",
+      "last_verified": "2027-01-01",
+      "summary": "两处改动：①任务停止从协作标记改为真正中断：Runner.stop 调 Ctl.stop_now() 置位并立即执行取消钩子；ChatTTSAdapter 的 /tts 请求放到守护辅助线程发，任务线程只等“完成或停止”，停止时 0.05 秒内抛 TTSAborted 退出，同时后台 POST /interrupt 让 ChatTTS 内核中止生成，被中断响应丢弃不写段缓存；TTSAborted 不重试、退避等待可被停止立刻打断、等段级锁期间也可立即放弃；pause 语义保持“当前这一段做完后在检查点停住并保留进度”；前端补文案（暂停提示当前段完成后停住、停止=彻底停止）。②ChatTTS-ui 日志脱敏：/tts 新增 log_tag 字段，app.py 与 uilib/utils.py 删除正文与音色名输出，只打印 [tts] 段落编号（如“第2470章 第9/60条”）与文本切分段数；synth 将“第X章 第Y/Z条”作为 log_tag 随请求传给语音服务。",
+      "verified_facts": [
+        "原停止链路：/api/job/stop → pipeline.Runner.stop() → Ctl.stop 置位，checkpoint() 仅在循环边界抛 StopRequested；ChatTTS /tts 用 requests.post(timeout=1800) 阻塞，用户点停止要等当前请求返回",
+        "ChatTTS-ui /tts 默认 waitress 多线程可同时处理 /interrupt；ChatTTS core.interrupt() 置 GPT.Context 中断标志，gpt.py 在每个生成步检查 context.get() 后中止，但 core.infer 开头会先 context.set(False)",
+        "在 Windows 上对阻塞于 recv 的 socket 调 shutdown(SHUT_RDWR) 不能唤醒该线程（实测阻塞线程 4 秒后仍存活），因此停止不能依赖关闭 socket，改为任务线程等“完成或停止”事件",
+        "_post_http 停止实测：阻塞 30 秒的桩请求在 ctl.stop_now() 后 0.044 秒抛 TTSAborted 退出，on_cancel 已触发；ChatTTSAdapter 合成中停止 0.021 秒退出并触发 /interrupt 通知",
+        "TTSAborted 不进 _synth_retry 重试分支（calls=1）；普通 TTSError 仍按 TTS_RETRIES 重试（calls=3）；1.5 秒退避等待期间 stop_now 后 0.002 秒退出且不再发请求",
+        "等 _SEGMENT_SYNTH_LOCK 的线程在 stop_now 后 0.43 秒内抛 TTSAborted（_segment_lock 用 0.2 秒 timeout 轮询停止标志）",
+        "语音服务日志正文来源：vendor/ChatTTS-ui/uilib/utils.py:182 的 print(result=..., len=...) 打印规范化后整段正文；app.py /tts 的 print(voice=...)、print(当前使用音色 <speaker csv 路径>)、app.logger.info([tts]text=...) 打印音色名与正文；app.logger 级别 WARNING 时该 info 实际未落盘",
+        "脱敏后 app.py /tts 改为 print(f'[tts] {log_tag or 未标注段落}')，删除 4 处音色 print 与 app.logger.info 正文行，随机音色分支只打印“当前使用音色：随机采样音色”；utils.py 改为 print(f'文本切分：{len(result)} 段')",
+        "log_tag 传递：ChatTTSAdapter.synth 新增 ctl/log_tag 参数，synth_chapter 每条传“第{idx}章 第{li+1}/{total}条”，synth_line 传“第{idx}章 第{li+1}条”，多分段时追加“分i/n段”；chatlab 独立页传“独立页试听”，voicelib 传“音色库试听”，server 种子试听传“种子试听”",
+        "py_compile 全部通过（app/pipeline.py、app/synth.py、app/tts.py、app/chatlab.py、app/voicelib.py、app/server.py、vendor/ChatTTS-ui/app.py、vendor/ChatTTS-ui/uilib/utils.py）；node --check app/static/ui.js 通过",
+        "index.html 将 ui.js 版本号从 20270101c14 升到 20270101c15"
+      ],
+      "pitfalls": [
+        {
+          "symptom": "Windows 下对阻塞中的请求 socket 调 shutdown/close 后任务线程仍卡在 recv 上（实测 join 4 秒未退出）",
+          "cause": "Windows 阻塞式 WSARecv 不因另一线程 shutdown 而立刻返回；http.client 的响应 fp 还会持有 socket 引用",
+          "avoid": "任务线程不直接卡在 socket 读取上：请求放到守护辅助线程，任务线程只等完成/停止事件，停止时抛 TTSAborted 由辅助线程丢弃响应"
+        },
+        {
+          "symptom": "中断被当成普通合成失败重试，停止后又发出新请求或写入半截音频",
+          "cause": "_synth_retry  originally 捕获所有 Exception 重试；_synth_segment_cached 收到返回后才写缓存",
+          "avoid": "新增独立异常 TTSAborted，在 _synth_retry 里先于 Exception 捕获并直接抛出；退避等待改为 0.1 秒轮询停止标志的 _sleep_abortable；分段缓存只在完整响应返回后写入"
+        },
+        {
+          "symptom": "语音服务日志里出现每段完整正文与音色文件名",
+          "cause": "ChatTTS-ui 的 utils.split_text 与 app.py /tts 用 print 主动打印 result/voice/当前使用音色（stdout 被父进程泵入统一日志）",
+          "avoid": "主程序只通过 log_tag 传段落编号，语音服务端只打印 log_tag；新增/修改语音服务日志时禁止打印正文、音色名、参考音频路径"
+        }
+      ],
+      "do_not_redo": [
+        "不要再依赖 shutdown/close socket 在 Windows 上立刻打断阻塞读取",
+        "不要给 /interrupt 发延迟二次通知（会误伤 1 秒内新发起的下一条合成）",
+        "不要在 ChatTTS-ui /tts 或 utils.split_text 里打印正文/音色名"
+      ],
+      "attempts": [
+        {
+          "date": "2027-01-01",
+          "intent": "把停止改成立即中断当前合成请求",
+          "actual": "首版在任务线程直接发 http.client 请求并在取消钩子里 shutdown/close socket；离线桩实测 Windows 上阻塞线程 5 秒未醒（失败）；改为守护辅助线程发请求、任务线程等完成/停止事件，并保留 shutdown 作为非 Windows 加速",
+          "outcome": "离线桩 11 项全通过，停止到退出 0.02~0.05 秒",
+          "verdict": "kept"
+        },
+        {
+          "date": "2027-01-01",
+          "intent": "去除语音服务日志中的正文与音色名，只保留段落编号",
+          "actual": "app/tts.py 新增 log_tag/ctl 透传；vendor/ChatTTS-ui/app.py 与 uilib/utils.py 删除正文/音色输出，打印 [tts] log_tag；chatlab/voicelib/server 试听补 log_tag",
+          "outcome": "语法编译通过；未重启语音服务实测新日志（需重启后端与语音服务后验证）",
+          "verdict": "kept"
+        }
+      ],
+      "changed_files": [
+        "app/pipeline.py",
+        "app/synth.py",
+        "app/tts.py",
+        "app/chatlab.py",
+        "app/voicelib.py",
+        "app/server.py",
+        "app/static/ui.js",
+        "app/static/index.html",
+        "vendor/ChatTTS-ui/app.py",
+        "vendor/ChatTTS-ui/uilib/utils.py",
+        "docs/ledger/ledger.json",
+        "docs/ledger/LEDGER.md"
+      ],
+      "backups": [
+        {
+          "id": "BAK-20270101-STOP-LOG",
+          "path": ".cache/bak/20270101-160231-stop-log/",
+          "contents": "修改前 app/pipeline.py、app/synth.py、app/tts.py、app/chatlab.py、app/static/ui.js、vendor/ChatTTS-ui/app.py、vendor/ChatTTS-ui/uilib/utils.py 与 docs/ledger/ledger.json；app/server.py、app/voicelib.py、app/static/index.html 仅各改 1 行（log_tag 传参 / ui.js 版本号），未单独备份，可用 git diff 逐行还原",
+          "persistence": "local-cache",
+          "note": "仅本机缓存"
+        }
+      ],
+      "verification": [
+        {
+          "date": "2027-01-01",
+          "method": "python .cache/verify_stop_cancel.py（本机临时 HTTP 桩，不启动真实语音服务）",
+          "result": "11 项全通过：正常返回；阻塞请求 stop_now 后 0.044 秒抛 TTSAborted 且 on_cancel 触发；等段锁 0.43 秒退出；TTSAborted 不重试；普通错误重试 3 次；退避 0.002 秒打断；已停止时不发请求；ChatTTS 合成中停止 0.021 秒退出并通知 /interrupt；请求携带 log_tag",
+          "status": "verified"
+        },
+        {
+          "date": "2027-01-01",
+          "method": "py_compile 修改的 8 个 python 文件；node --check app/static/ui.js",
+          "result": "均退出码 0",
+          "status": "verified"
+        },
+        {
+          "date": "2027-01-01",
+          "method": "重启网页后端与 ChatTTS 语音服务后，在网页合成任务中实测暂停/继续/彻底停止，并查看【运行日志】语音服务来源行",
+          "result": "未执行（用户当前手动测试中，按约定不由助手重启服务）",
+          "status": "未执行"
+        }
+      ],
+      "unresolved": [
+        {
+          "item": "语音服务日志脱敏与真实 /interrupt 中断效果尚未在重启后的真实 ChatTTS 服务上验证",
+          "impact": "需确认重启后日志只出现 [tts] 段落编号、体内无正文与音色名；停止时 ChatTTS 内核是否在 1 秒内响应 /interrupt",
+          "next_step": "重启网页后端与 ChatTTS 语音服务，启动一章合成，点击彻底停止，查看日志与任务状态，再继续合成确认断点续跑"
+        },
+        {
+          "item": "ChatTTS-ui /interrupt 与 infer 开头 context.set(False) 存在极小竞态（停止恰好发生在请求刚到达、infer 尚未进入时）",
+          "impact": "极端情况下服务端当前生成不会立刻停，辅助线程等到算完才释放连接；任务本身已立即停止且不写缓存",
+          "next_step": "如实测遇到，可在 ChatTTS-ui 增加请求级取消标记或让 /interrupt 置位后由下一个 infer 消费"
+        }
+      ],
+      "tags": [
+        "停止",
+        "暂停",
+        "继续",
+        "interrupt",
+        "TTSAborted",
+        "ChatTTS",
+        "日志脱敏",
+        "log_tag",
+        "Windows socket"
+      ],
+      "links": [
+        {
+          "label": "台账规则",
+          "path": "docs/ledger/README.md"
+        }
+      ]
+    },
+    {
+      "id": "TTS-027",
+      "title": "ChatTTS 内核适配 transformers 5.27.1 的 cache 接口 + 网页框架日志汉化（含 [transformers] 前缀）",
+      "kind": "decision",
+      "status": "partial",
+      "scope": [
+        "ChatTTS",
+        "transformers",
+        "缓存接口",
+        "日志汉化",
+        "运行日志",
+        "vendor"
+      ],
+      "first_seen": "2027-01-01",
+      "last_verified": "2027-01-01",
+      "summary": "两处改动：① vendor/ChatTTS-ui/ChatTTS/model/gpt.py 把旧的 past_key_values 传递全部改为 transformers 5.27.1 的 cache 接口：_GenerationInputs.cache、_prepare_generation_inputs(cache=...)、调用 self.gpt(..., cache=model_input.cache, ...)、回写 cache = outputs.cache，并清理 del 列表；不再传 past_key_values=，也不再访问 outputs.past_key_values。② app/logzh.py 的 _fmt_python_framework_body 先剥离框架日志前缀（如 [transformers] ），再汉化 transformers 缓存弃用告警（含 deprecate_kwarg 的 FutureWarning 文本）、return forward_call(*args, **kwargs) 栈行、Loading weights、Starting.../Start:地址，以及 WARNING/ERROR:ChatTTS.core:... 内核告警；保留版本号、函数名、最大生成长度、索引、非法字符集等排障信息。",
+      "verified_facts": [
+        "ChatTTS 测试环境 transformers 版本为 5.27.1；LlamaModel.forward 使用 @deprecate_kwarg(\"past_key_values\", \"5.40.0\", new_name=\"cache\")，参数名已为 cache；BaseModelOutputWithPast 的返回字段为 cache，访问 outputs.past_key_values 或传 past_key_values= 都会触发弃用告警",
+        "transformers 5.27.1 的 Cache 没有 get_max_cache_shape()；gpt.py 走 except 回退到 get_max_length()，DynamicCache 返回 -1，裁切条件含 max_cache_length > 0 因此不会误裁切",
+        "ChatTTS 日志中 [transformers] `past_key_values`/`cache_params` are deprecated. Use `cache` instead. 的 [transformers] 前缀来自 transformers.utils.logging 默认处理器格式 \"[transformers] %(message)s\"，此前 logzh 只匹配纯正文所以未命中",
+        "旧内核下每次前向调用（past_key_values=）都会触发 FutureWarning，其首行被 logging_setup 的 _CHATTTS_FUTURE_WARNING_RE 过滤后只剩 return forward_call(*args, **kwargs)，最近日志中出现 101 次；outputs.past_key_values 首次访问触发 1 次 [transformers] 告警，历史日志 9 次",
+        "最近日志中语音服务来源的未汉化 ChatTTS 内核英文行包括 WARNING:ChatTTS.core:regenerate in order to ensure non-empty（45 次）、WARNING:ChatTTS.core:generation is interrupted、WARNING:ChatTTS.core:found invalid characters: {...}",
+        "改用 cache 后微模型对比：改前 7 次前向产生 7 条 FutureWarning（LlamaModel.forward past_key_values 弃用）与 1 条 transformers 日志告警；改后 warnings=[]、transformers_logs=[]，code_ids/text_ids/hiddens 与基线逐位一致",
+        "logzh 实测 translate_line/_display_line：带 [transformers] 前缀的告警显示为「transformers 警告：历史注意力缓存参数 past_key_values / cache_params 已弃用，请改用 cache 参数」；ChatTTS.core 告警显示为中文并保留非法字符集、max_new_token 数值等参数",
+        "日志文件仍保留引擎原文，只有网页展示层经 logging_setup._display_line 调用 translate_line 翻译；vendor/ 在 .gitignore 中，gpt.py 改动不在 git diff/status 中，需靠备份与台账留痕"
+      ],
+      "pitfalls": [
+        {
+          "symptom": "已给 logzh 加上 past_key_values 弃用告警翻译，但网页仍原样显示 [transformers] 告警",
+          "cause": "transformers 默认日志处理器会在消息前加 [transformers] 前缀，原正则从行首匹配纯正文",
+          "avoid": "匹配前先剥掉 ^\\[[A-Za-z][\\w.-]*\\]\\s* 形式的库名前缀，再匹配正文"
+        },
+        {
+          "symptom": "每次合成前向都出现 return forward_call(*args, **kwargs)，首页还出现一次 [transformers] 告警",
+          "cause": "gpt.py 传 past_key_values= 触发 deprecate_kwarg 的 FutureWarning（首行被日志噪音过滤后只剩栈行）；访问 outputs.past_key_values 触发 warning_once",
+          "avoid": "不要只汉化告警；内核必须用 cache=model_input.cache 并回写 cache = outputs.cache，彻底不再使用旧字段"
+        },
+        {
+          "symptom": "按旧 transformers 写法调用 Cache.get_max_cache_shape() 可能抛 AttributeError",
+          "cause": "transformers 5.27.1 的 Cache 基类与 DynamicCache 只提供 get_max_length()",
+          "avoid": "保留 try/except 回退 get_max_length()；动态缓存返回 -1 时不要把负值当作可裁切上限"
+        },
+        {
+          "symptom": "改了 gpt.py 但 git status 看不到该文件",
+          "cause": ".gitignore 第 15 行忽略 vendor/ 整个目录",
+          "avoid": "vendor 下改动必须在台账 changed_files/backups 中留痕，并单独备份原文件"
+        }
+      ],
+      "do_not_redo": [
+        "不要恢复 gpt.py 里的 past_key_values 参数或 outputs.past_key_values 访问",
+        "不要把 [transformers] 前缀当作正文直接匹配，或只翻译警告而不改内核",
+        "不要在未获用户允许时启动/重启语音服务、网页后端或操作浏览器；不要提交或推送",
+        "不要把微型随机模型等价性验证说成真实 ChatTTS 权重合成验收"
+      ],
+      "attempts": [
+        {
+          "date": "2027-01-01",
+          "intent": "把 ChatTTS 内核实际适配 transformers 5.27.1 的 cache 接口，并让网页可见框架英文日志汉化",
+          "actual": "改 vendor/ChatTTS-ui/ChatTTS/model/gpt.py 全量 past_key_values -> cache（字段、参数、调用、回写、清理）；改 app/logzh.py 增加框架前缀剥离与 transformers/ChatTTS.core 日志汉化规则；新增 .cache/verify_chattts_cache.py 做微模型基线/对比验证",
+          "outcome": "微模型 CPU 对比与基线逐位一致且零警告零 transformers 日志；py_compile 与 git diff --check 通过；真实语音服务合成未执行（服务保持停止）",
+          "verdict": "kept"
+        }
+      ],
+      "changed_files": [
+        "app/logzh.py",
+        "vendor/ChatTTS-ui/ChatTTS/model/gpt.py",
+        "docs/ledger/ledger.json",
+        "docs/ledger/LEDGER.md"
+      ],
+      "backups": [
+        {
+          "id": "BAK-20270101-CHATTTS-CACHE",
+          "path": ".cache/bak/20270101-chattts-cache/",
+          "contents": "修改前 vendor/ChatTTS-ui/ChatTTS/model/gpt.py、app/logzh.py（含上一轮日志汉化改动）与 docs/ledger/ledger.json",
+          "persistence": "local-cache",
+          "note": "仅本机缓存；vendor 被 gitignore，gpt.py 原文件以此备份为准"
+        }
+      ],
+      "verification": [
+        {
+          "date": "2027-01-01",
+          "method": "I:\\novel_reader_lite\\vendor\\ChatTTS-ui\\.venv\\Scripts\\python.exe .cache/verify_chattts_cache.py save/compare（CPU 微模型：2 层 LlamaModel + 随机 Embed，不加载真实权重、不启动服务）",
+          "result": "改前 7 条 FutureWarning + 1 条 transformers 日志告警；改后 warnings=[]、transformers_logs=[]；code_ids=[[[1,20],[1,18],[1,18],[1,18]]]、text_ids=[[41,41,41]] 及 hiddens 与基线逐位一致（identical_to_baseline=True）",
+          "status": "verified"
+        },
+        {
+          "date": "2027-01-01",
+          "method": "py_compile vendor/ChatTTS-ui/ChatTTS/model/gpt.py app/logzh.py；git diff --check -- app/logzh.py",
+          "result": "均通过",
+          "status": "verified"
+        },
+        {
+          "date": "2027-01-01",
+          "method": "python 调用 app.logzh.translate_line 与 app.logging_setup._display_line 验证带 [transformers] 前缀、纯正文、FutureWarning、ChatTTS.core 告警、Starting/Start 行",
+          "result": "全部显示为中文，保留版本号/函数名/max_new_token/非法字符集；日志原文不变",
+          "status": "verified"
+        },
+        {
+          "date": "2027-01-01",
+          "method": "重启网页后端与 ChatTTS 语音服务后，真实合成一条并查看网页【运行日志】与音频输出",
+          "result": "未执行：语音服务当前保持停止（9966 已释放），网页后端 PID 37476 仍运行旧代码，按约定不自动启动或重启服务，也不操作浏览器",
+          "status": "未执行"
+        }
+      ],
+      "unresolved": [
+        {
+          "item": "真实 ChatTTS 权重合成与网页运行日志未实测",
+          "impact": "gpt.py 与 logzh.py 的新代码尚未在正在运行的旧后端/语音服务进程中生效；需确认真实合成音频正常，且日志不再出现 [transformers] 弃用告警、return forward_call(*args, **kwargs) 与 WARNING:ChatTTS.core 英文行",
+          "next_step": "用户手动重启网页后端与 ChatTTS 语音服务后，合成一条试听或一章，检查网页【运行日志】为中文且原始日志文件保留原文、音频可正常播放"
+        }
+      ],
+      "tags": [
+        "ChatTTS",
+        "transformers",
+        "cache",
+        "past_key_values",
+        "deprecate_kwarg",
+        "DynamicCache",
+        "日志汉化",
+        "[transformers]",
+        "ChatTTS.core"
+      ],
+      "links": [
+        {
+          "label": "台账规则",
+          "path": "docs/ledger/README.md"
+        }
+      ]
     }
   ]
 }

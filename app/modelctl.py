@@ -239,22 +239,22 @@ class _Service:
         """逐块读取子进程 stdout+stderr（含 \\r 进度行），按行经统一日志模块写入同一个日志文件。"""
         logger = logging.getLogger(logger_name)
         stream = proc.stdout
-        buf = b""
+        buf = ""
         try:
             while True:
                 chunk = stream.read(4096)
                 if not chunk:
                     break
                 buf += chunk
-                parts = re.split(rb"[\r\n]+", buf)
+                parts = re.split(r"[\r\n]+", buf)
                 buf = parts.pop()
                 for raw in parts:
-                    line = raw.decode("utf-8", "replace").strip()
+                    line = raw.strip()
                     if line:
                         self._tail.append(line)
                         # 原样交给统一日志过滤器：是否落盘由网页【日志开关】逐类决定
                         logger.info(line)
-            tail = buf.decode("utf-8", "replace").strip()
+            tail = buf.strip()
             if tail:
                 self._tail.append(tail)
                 logger.info(tail)
@@ -358,6 +358,10 @@ class _Service:
                 return False, str(e)
             if not Path(cmd[0]).exists():
                 return False, f"找不到可执行文件：{cmd[0]}"
+            # 强制子进程标准输出和标准错误使用 UTF-8，避免 Windows 默认 GBK 编码中文日志。
+            child_env = os.environ.copy()
+            child_env["PYTHONIOENCODING"] = "utf-8"
+            child_env["PYTHONUTF8"] = "1"
             model_arg = self._model_arg(cmd)
             if not Path(model_arg).exists():
                 return False, f"找不到模型文件：{model_arg}"
@@ -365,8 +369,10 @@ class _Service:
             engine_logger = "nr.engine.llm" if self.name == "llm" else "nr.engine.tts"
             logging.getLogger(engine_logger).info(f"===== {time.strftime('%Y-%m-%d %H:%M:%S')} 启动 {self.label} | {' '.join(cmd)} =====")
             try:
+                # 子进程输出按 UTF-8 解码；Windows 默认 GBK 会把中文音色名和合成文本变成乱码。
                 self.proc = subprocess.Popen(cmd, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                              stdin=subprocess.DEVNULL, bufsize=0,
+                                             encoding="utf-8", errors="replace", env=child_env,
                                              creationflags=CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
             except Exception as e:
                 self.error = f"启动失败：{type(e).__name__}: {e}"

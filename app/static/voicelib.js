@@ -13,10 +13,12 @@
     gender: '',
     age: '',
     only_new: false,
+    only_added: false,
     sort: 'score',
     order: 'desc',
     selected: new Set(),
-    previewed: new Set(),
+    played: new Set(),
+    playedReady: false,
     adding: new Set(),
     job: null,
     listSeq: 0,
@@ -81,7 +83,8 @@
       var m = await api('/api/voicelib/meta');
       S.meta = m;
       S.engine = m.engine || '';
-      S.previewed = new Set((m.auditioned || []).map(Number));
+      S.played = new Set();
+      S.playedReady = true;
       $('textMax').textContent = m.text_max_chars;
       var ta = $('testText');
       ta.setAttribute('maxlength', String(m.text_max_chars));
@@ -91,6 +94,7 @@
       fillSelect('ageSel', '全部年龄', m.ages || []);
       if (m.job) {
         S.job = m.job;
+        if (S.only_added) S.job.items = (S.job.items || []).filter(function (it) { return it.added; });
         renderAudition();
         if (isJobRunning()) startJobPolling();
       }
@@ -142,6 +146,7 @@
       page: String(S.page), page_size: String(S.page_size)
     });
     if (S.only_new) qs.set('only_new', '1');
+    if (S.only_added) qs.set('only_added', '1');
     try {
       var d = await api('/api/voicelib/list?' + qs.toString());
       if (seq !== S.listSeq) return;
@@ -156,6 +161,7 @@
       renderHeaderStats();
       renderCatalog();
       updateSelectionUI();
+      renderCatalog();
     } catch (e) {
       if (seq !== S.listSeq) return;
       showToast('加载音色库总表失败：' + e.message, 'error');
@@ -188,8 +194,9 @@
         '<td class="vl-col-num">' + esc(fmtRank(r.rank_multi)) + '</td>' +
         '<td class="vl-col-num">' + esc(fmtRank(r.rank_single)) + '</td>' +
         '<td>' + (added
-          ? '<span class="vl-tag vl-tag--added" title="' + esc((r.files || []).join('、')) + '">已加入</span><span class="vl-sub">' + esc((r.files || [])[0] || '') + '</span>'
-          : '<span class="vl-tag">未加入</span>') + '</td>' +
+          ? '<span class="vl-tag vl-tag--added" title="' + esc((r.files || []).join('、')) + '">已加入</span><button type="button" class="nr-btn nr-btn--secondary nr-btn--sm" data-play-added="' + esc(r.seed) + '">播放试听</button><span class="vl-sub">' + esc((r.files || [])[0] || '') + '</span>'
+          : '<span class="vl-tag">未加入</span>') +
+          (S.playedReady && S.played.has(Number(r.seed)) ? ' <span class="vl-tag vl-tag--played" title="已实际播放，仍可再次试听">已试听</span>' : '') + '</td>' +
         '</tr>';
     }).join('');
     renderPager();
@@ -295,6 +302,7 @@
           ' · 评分 ' + esc(fmtScore(it.score)) + '</span>' +
         '<span class="nr-spacer"></span>' +
         '<span class="vl-tag ' + tagCls + '">' + tag + '</span>' +
+        (S.playedReady && S.played.has(Number(it.seed)) ? '<span class="vl-tag vl-tag--played" title="已实际播放，仍可再次试听">已试听</span>' : '') +
       '</div>' +
       '<div class="vl-aud__body">' +
         (st === 'done' && it.url ? '<audio controls preload="none" src="' + esc(it.url) + '"></audio>' : '') +
@@ -338,6 +346,11 @@
           var oldStatus = oldHead.querySelector('.vl-tag');
           var freshStatus = freshHead.querySelector('.vl-tag');
           if (oldStatus && freshStatus) oldStatus.replaceWith(freshStatus);
+          var oldPlayed = oldHead.querySelector('.vl-tag--played');
+          var freshPlayed = freshHead.querySelector('.vl-tag--played');
+          if (oldPlayed && freshPlayed) oldPlayed.replaceWith(freshPlayed);
+          else if (freshPlayed) oldHead.appendChild(freshPlayed);
+          else if (oldPlayed) oldPlayed.remove();
           var oldMeta = oldHead.querySelector('.vl-aud__meta');
           var freshMeta = freshHead.querySelector('.vl-aud__meta');
           if (oldMeta && freshMeta) oldMeta.replaceWith(freshMeta);
@@ -420,7 +433,6 @@
   async function pollJob() {
     try {
       var r = await api('/api/voicelib/audition/status');
-      S.previewed = new Set((r.auditioned || []).map(Number));
       if (r.job) {
         var wasRunning = isJobRunning();
         S.job = r.job;
@@ -448,7 +460,6 @@
     try {
       var m = await api('/api/voicelib/meta');
       S.meta = m;
-      S.previewed = new Set((m.auditioned || []).map(Number));
       renderHeaderStats();
       updateSelectionUI();
     } catch (e) { }
@@ -476,7 +487,7 @@
     renderAudition();
     try {
       var r = await api('/api/voicelib/add', { method: 'POST', body: { seed: seed } });
-      S.previewed.add(seed);
+      S.played.add(seed);
       if (S.job && S.job.items) {
         S.job.items.forEach(function (it) {
           if (Number(it.seed) === seed) { it.added = true; it.files = [r.file]; }
@@ -534,7 +545,32 @@
     });
     $('genderSel').addEventListener('change', function () { S.gender = this.value; S.page = 1; S.selected.clear(); loadList(); });
     $('ageSel').addEventListener('change', function () { S.age = this.value; S.page = 1; S.selected.clear(); loadList(); });
-    $('onlyNew').addEventListener('change', function () { S.only_new = this.checked; S.page = 1; S.selected.clear(); loadList(); });
+    function syncAddedButton() {
+      $('btnShowAdded').textContent = S.only_added ? '查看全部' : '查看已加入';
+      $('btnShowAdded').setAttribute('aria-pressed', S.only_added ? 'true' : 'false');
+    }
+    $('onlyNew').addEventListener('change', function () {
+      S.only_new = this.checked;
+      if (this.checked) {
+        S.only_added = false;
+        syncAddedButton();
+      }
+      S.page = 1; S.selected.clear(); loadList();
+    });
+    $('btnShowAdded').addEventListener('click', function () {
+      S.only_added = !S.only_added;
+      if (S.only_added) $('onlyNew').checked = false;
+      S.only_new = false;
+      syncAddedButton();
+      if (S.job) {
+        S.job.items = (S.job.items || []).filter(function (it) { return S.only_added ? it.added : true; });
+        renderAudition();
+      }
+      this.setAttribute('aria-pressed', S.only_added ? 'true' : 'false');
+      S.page = 1;
+      S.selected.clear();
+      loadList();
+    });
     $('sortSel').addEventListener('change', function () {
       S.sort = this.value;
       S.order = (this.value === 'seed' || this.value.indexOf('rank_') === 0) ? 'asc' : 'desc';
@@ -606,6 +642,39 @@
       if (!btn) return;
       addVoice(btn.getAttribute('data-add-seed'));
     });
+    $('catBody').addEventListener('click', function (ev) {
+      var btn = ev.target.closest('[data-play-added]');
+      if (!btn) return;
+      var seed = Number(btn.getAttribute('data-play-added'));
+      var item = S.job && S.job.items && S.job.items.find(function (it) { return Number(it.seed) === seed && it.status === 'done' && it.url; });
+      if (!item) {
+        showToast('该音色没有可播放的历史试听音频，请先勾选并试听', 'info');
+        return;
+      }
+      var player = $('audList').querySelector('.vl-aud[data-seed="' + seed + '"] audio');
+      if (player) {
+        player.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        player.play().catch(function () { showToast('浏览器未能开始播放，请点击音频播放器', 'error'); });
+      } else {
+        renderAudition();
+        player = $('audList').querySelector('.vl-aud[data-seed="' + seed + '"] audio');
+        if (player) {
+          player.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          player.play().catch(function () { showToast('浏览器未能开始播放，请点击音频播放器', 'error'); });
+        }
+      }
+    });
+    $('audList').addEventListener('play', function (ev) {
+      var audio = ev.target.closest('audio');
+      if (!audio) return;
+      var item = audio.closest('.vl-aud[data-seed]');
+      if (!item) return;
+      var seed = Number(item.getAttribute('data-seed'));
+      if (!S.played.has(seed)) {
+        S.played.add(seed);
+        if (S.playedReady) renderCatalog();
+      }
+    }, true);
   }
 
   // ---------------- 心跳 + 服务状态 ----------------

@@ -141,6 +141,84 @@ def _fmt_speech_body(s: str) -> str:
     return None
 
 
+_FRAMEWORK_TAG_RE = re.compile(r"^\[[A-Za-z][\w.-]*\]\s*")
+_CHATTTS_LOG_RE = re.compile(r"^(WARNING|ERROR|CRITICAL|INFO|DEBUG):ChatTTS\.core:(.*)$")
+
+
+def _fmt_python_framework_body(s: str) -> str | None:
+    """翻译 Python 推理框架常见英文日志；识别不了返回 None。"""
+    # transformers 等框架会在日志正文前加库名前缀（如 "[transformers] "），匹配前先剥掉
+    body = _FRAMEWORK_TAG_RE.sub("", s, count=1).strip()
+
+    if re.search(r"`past_key_values`/`cache_params` are deprecated\. Use `cache` instead\.", body, re.IGNORECASE):
+        return "transformers 警告：历史注意力缓存参数 past_key_values / cache_params 已弃用，请改用 cache 参数"
+    m = re.search(
+        r"`past_key_values` is deprecated and will be removed in version ([\w.]+) for `([^`]+)`\. Use `cache` instead\.",
+        body, re.IGNORECASE)
+    if m:
+        return (f"transformers 警告：历史注意力缓存参数 past_key_values 已弃用"
+                f"（将在版本 {m.group(1)} 移除，位置：{m.group(2)}），请改用 cache 参数")
+    if re.fullmatch(r"return\s+forward_call\(\*args,\s*\*\*kwargs\)", body):
+        return "调用框架前向计算函数（警告调用栈，无排障价值）"
+    if re.fullmatch(r"Loading weights:\s*", body):
+        return "正在加载模型权重"
+    if body == "Starting...":
+        return "正在启动语音服务…"
+    m = re.fullmatch(r"Start:(\S+)", body)
+    if m:
+        return f"语音服务启动完成：{m.group(1)}"
+
+    # ChatTTS 内核通过标准 logging 输出的行：WARNING:ChatTTS.core:...
+    m = _CHATTTS_LOG_RE.match(body)
+    if m:
+        lv, msg = m.group(1), m.group(2).strip()
+        lv_zh = {"WARNING": "警告", "ERROR": "错误", "CRITICAL": "严重错误", "INFO": "信息", "DEBUG": "调试"}.get(lv, lv)
+        pre = f"ChatTTS 内核{lv_zh}："
+        if msg == "generation is interrupted":
+            return pre + "生成已中断"
+        if msg == "regenerate in order to ensure non-empty":
+            return pre + "为避免生成为空，正在重新生成"
+        x = re.fullmatch(r"incomplete result\. hit max_new_token: (\d+)", msg)
+        if x:
+            return pre + f"结果未完成，已达最大生成长度 {x.group(1)}"
+        x = re.fullmatch(r"unexpected end at index (.*)", msg)
+        if x:
+            return pre + f"生成意外提前结束，索引={x.group(1)}"
+        x = re.fullmatch(r"found invalid characters: (.*)", msg)
+        if x:
+            return pre + f"发现不支持的字符：{x.group(1)}"
+        x = re.fullmatch(r"name (.+) has been registered", msg)
+        if x:
+            return pre + f"名称 {x.group(1)} 已被注册"
+        if msg == "normalizer must have caller type (str) -> str":
+            return pre + "文本规范化器必须接收 str 并返回 str"
+        if msg == "Model download failed":
+            return pre + "模型下载失败"
+        x = re.fullmatch(r"check models in custom path (.*) failed\.", msg)
+        if x:
+            return pre + f"检查自定义路径中的模型失败：{x.group(1)}"
+        x = re.fullmatch(r"no files found in the directory: (.*)", msg)
+        if x:
+            return pre + f"目录中未找到文件：{x.group(1)}"
+        x = re.fullmatch(r"infer split (\d+)~(\d+)", msg)
+        if x:
+            return pre + f"推理切分 {x.group(1)}~{x.group(2)}"
+        x = re.fullmatch(r"split text into (\d+) parts", msg)
+        if x:
+            return pre + f"文本切分为 {x.group(1)} 段"
+        x = re.fullmatch(r"try to load from local: (.*)", msg)
+        if x:
+            return pre + f"尝试从本地加载：{x.group(1)}"
+        x = re.fullmatch(r"use device (.*)", msg)
+        if x:
+            return pre + f"使用设备：{x.group(1)}"
+        x = re.fullmatch(r"([\w.-]+) loaded\.", msg)
+        if x:
+            return pre + f"{x.group(1)} 已加载"
+        return pre + msg   # 未收录的消息保留原文，避免丢失排障信息
+    return None
+
+
 def translate_line(line: str) -> str:
     """把一行引擎日志翻成中文；识别不了的原样返回。"""
     raw = line.rstrip("\r\n")
@@ -159,7 +237,12 @@ def translate_line(line: str) -> str:
         # 认不出的行保留原文，只把级别换成中文
         return f"{ts} [{lv_zh}] {rest}"
 
-    # 2) speech.cpp 日志（多数带 HH:MM:SS 前缀，或启动横幅/命令行）
+    # 2) Python 推理框架常见英文日志
+    zh = _fmt_python_framework_body(s)
+    if zh:
+        return zh
+
+    # 3) speech.cpp 日志（多数带 HH:MM:SS 前缀，或启动横幅/命令行）
     zh = _fmt_speech_body(s)
     if zh:
         return zh

@@ -6,7 +6,7 @@
 <title>ChatTTS 音色库 · 独立页 · 小说朗读</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/static/ui.css?v=20270101c13">
-<link rel="stylesheet" href="/static/voicelib.css?v=20270101a06">
+<link rel="stylesheet" href="/static/voicelib.css?v=20270101a07">
 </head>
 <body class="vl-body">
 <header class="vl-top">
@@ -84,6 +84,7 @@
       <select id="genderSel" class="nr-select" aria-label="筛选性别"><option value="">全部性别</option></select>
       <select id="ageSel" class="nr-select" aria-label="筛选年龄"><option value="">全部年龄</option></select>
       <label class="nr-check"><input id="onlyNew" type="checkbox"><span>只看未加入</span></label>
+      <button id="btnShowAdded" class="nr-btn nr-btn--secondary nr-btn--sm" type="button" aria-pressed="false">查看已加入</button>
       <select id="sortSel" class="nr-select" aria-label="排序方式">
         <option value="score">评分从高到低</option>
         <option value="seed">编号从小到大</option>
@@ -130,6 +131,6 @@
 </main>
 
 <div id="toast" class="vl-toast" hidden></div>
-<script src="/static/voicelib.js?v=20270101a14" defer></script>
+<script src="/static/voicelib.js?v=20270101a23" defer></script>
 </body>
 </html>

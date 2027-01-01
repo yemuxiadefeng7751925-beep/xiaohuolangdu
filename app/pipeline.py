@@ -8,7 +8,7 @@ from pathlib import Path
 from . import annotate, config, library, modelctl, mux, synth
 from .modelctl import gpu_memory  # noqa: F401  (server.py 通过 pipeline.gpu_memory 调用)
 from .segmenter import build_blocks
-from .tts import TTSError, get_adapter
+from .tts import TTSError, TTSAborted, get_adapter
 
 log = logging.getLogger("nr.pipeline")
 
@@ -122,11 +122,40 @@ class StopRequested(Exception):
 
 
 class Ctl:
-    """协作式控制：checkpoint() 在块/句之间调用；停止立刻生效，暂停等到 resume。"""
+    """任务控制：
+    - 暂停：不打断正在进行的这一段合成，等它完成并在检查点停住，进度保留；resume 解除后继续。
+    - 停止：立即生效。置位 stop 并立刻执行已登记的取消钩子（断开正在阻塞的 HTTP 合成请求 socket、
+      通知语音服务内核中断当前生成），当前请求马上抛错返回，任务线程收尾退出；不需要等请求自然返回。"""
 
     def __init__(self):
         self.pause = threading.Event()
         self.stop = threading.Event()
+        self._cancels_lock = threading.Lock()
+        self._cancels: list = []   # 正在阻塞的操作登记的中断回调（如关闭当前 HTTP 连接）
+
+    def add_cancel(self, fn) -> None:
+        """登记当前阻塞操作的中断回调：由发请求的线程在进入阻塞前登记、结束后注销。"""
+        with self._cancels_lock:
+            self._cancels.append(fn)
+
+    def remove_cancel(self, fn) -> None:
+        with self._cancels_lock:
+            try:
+                self._cancels.remove(fn)
+            except ValueError:
+                pass
+
+    def stop_now(self) -> None:
+        """立即停止：先置位 stop，再在锁外依次执行取消钩子；钩子内部可以安全地回调本对象。"""
+        self.stop.set()
+        self.pause.clear()
+        with self._cancels_lock:
+            hooks = list(self._cancels)
+        for fn in hooks:
+            try:
+                fn()
+            except Exception:
+                log.exception("停止时执行取消钩子失败")
 
     def checkpoint(self):
         if self.stop.is_set():
@@ -225,7 +254,7 @@ class Runner:
     def pause(self) -> bool:
         if self.job and self.job.status == "running":
             self.job.ctl.pause.set()
-            self.job.say("已暂停")
+            self.job.say("已暂停：当前这一段完成后停住，进度保留")
             return True
         return False
 
@@ -238,9 +267,9 @@ class Runner:
 
     def stop(self) -> bool:
         if self.job and self.job.status == "running":
-            self.job.ctl.stop.set()
-            self.job.ctl.pause.clear()
-            self.job.say("收到停止指令，正在停止…")
+            # 真正的停止：不等当前合成请求自然返回，立刻中断并让任务线程退出
+            self.job.ctl.stop_now()
+            self.job.say("收到停止指令，正在立即中断当前合成…")
             return True
         return False
 
@@ -262,17 +291,17 @@ class Runner:
             job.message = job.message or "完成"
             job.eta_s = 0
             log.info(f"任务完成 | {kind_label(job.kind)} | {job.book_id} | 耗时 {_dur_zh(time.time() - job.started)} | {_task_result_zh(job)}")
-        except (StopRequested, annotate.Aborted):
+        except (StopRequested, annotate.Aborted, TTSAborted):
             job.status = "stopped"
-            job.message = job.message or "已停止，进度已保存，下次会从断点继续"
+            job.message = "已停止：当前合成已中断，已完成的音频保留，下次会从断点继续"
             for s in job.steps:
                 if s["state"] == "running":
                     s["state"] = "stopped"
-            log.info(f"任务被停止 | {kind_label(job.kind)} | {job.book_id}")
+            log.info(f"任务被停止 | {kind_label(job.kind)} | {job.book_id} | 进度 {job.unit_i}/{job.unit_n} {job.unit_name}".rstrip())
         except Exception as e:
             if job.ctl.stop.is_set():
                 job.status = "stopped"
-                job.message = job.message or "已停止，进度已保存，下次会从断点继续"
+                job.message = "已停止：当前合成已中断，已完成的音频保留，下次会从断点继续"
                 for s in job.steps:
                     if s["state"] == "running":
                         s["state"] = "stopped"

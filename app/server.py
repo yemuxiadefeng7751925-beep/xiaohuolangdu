@@ -796,7 +796,7 @@ def _run_seed_audition(bid: str, text: str, voice: str, seeds: list[int], adapte
                     }
                 raw = synth._synth_retry(
                     adapter, text, voice, config.DEFAULT_EMOTION, seed,
-                    overrides=overrides,
+                    overrides=overrides, log_tag="种子试听",
                 )
             except Exception as e:
                 items.append({"seed": seed, "error": f"{type(e).__name__}: {e}"})
@@ -1506,6 +1506,7 @@ def api_voicelib_list(request: Request):
             gender=qp.get("gender") or "",
             age=qp.get("age") or "",
             only_new=qp.get("only_new") in ("1", "true"),
+            only_added=qp.get("only_added") in ("1", "true"),
             sort=qp.get("sort") or "score",
             order=qp.get("order") or "",
             page=qp.get("page") or 1,

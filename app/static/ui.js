@@ -2267,7 +2267,7 @@ function resetSelOnBookChange() {
   S.sel = new Set(); S.selBid = null; S.selVer += 1; S.lastSelIdx = null;
   if (S.scopeModal && S.scopeModal.open && typeof closeScopeModal === 'function') closeScopeModal();
 }
-// 换书后调用：按当前书自己的存储重载勾选（无记录 = 该书整本全选），不沿用上一本书的 S.sel
+// 换书后调用：按当前书自己的存储重载勾选（无记录 = 未勾选），不沿用上一本书的 S.sel
 function syncSelAfterBookSet(bid, d) {
   if (S.selBid === bid) return;
   S.sel = new Set(); S.selBid = bid;
@@ -2324,7 +2324,7 @@ function selSnapshot() {
     bid: bid,
     title: (S.bid === bid && (meta.display_title || meta.title)) || bid || '未命名',
     total: all.length,
-    // all=true：整本全选（无记录或显式全选）；chapters 永远只包含当前书内的章号
+    // all=true：显式全选；chapters 永远只包含当前书内的章号
     all: S.sel === null || (all.length > 0 && sel.length === all.length),
     chapters: sel,
     residual: selResidualCount()
@@ -2338,8 +2338,8 @@ function chaptersParam() {
 function loadSel(bid, validList) {
   try {
     const raw = localStorage.getItem(selKey(bid));
-    // 无记录 = 该书整本全选（既有语义）；记录按书 ID 单独存放，互不共用
-    if (raw === null) return null;
+    // 无记录 = 未勾选；用户可主动全选，选择结果按书 ID 单独存放
+    if (raw === null) return new Set();
     const arr = JSON.parse(raw);
     // 有记录但内容损坏/不是数组：按“未勾选”处理，宁可提示用户勾选，也不能默认整本误跑
     if (!Array.isArray(arr)) return new Set();
@@ -3287,8 +3287,8 @@ function consoleButtonsHtml(job) {
   }
   let h = '';
   if (job.stopping) h += btn('stop', '停止中…', 'stop', 'nr-btn--danger') ;
-  else if (job.paused) h += btn('resume', '继续', 'play', 'nr-btn--secondary') + btn('stop', '停止', 'stop', 'nr-btn--danger');
-  else h += btn('pause', '暂停', 'pause', 'nr-btn--secondary') + btn('stop', '停止', 'stop', 'nr-btn--danger');
+  else if (job.paused) h += btn('resume', '继续', 'play', 'nr-btn--secondary') + btn('stop', '彻底停止', 'stop', 'nr-btn--danger');
+  else h += btn('pause', '暂停', 'pause', 'nr-btn--secondary') + btn('stop', '彻底停止', 'stop', 'nr-btn--danger');
   return h;
 }
 async function jobAction(act) {
@@ -3297,8 +3297,8 @@ async function jobAction(act) {
   try {
     const r = await api('/api/job/' + act, { method: 'POST' });
     if (r && r.ok === false) toast('操作无效：当前没有运行中的任务', 'warning');
-    else if (act === 'stop') toast('已发出停止指令，正在停止…', 'info');
-    else if (act === 'pause') toast('已暂停', 'info');
+    else if (act === 'stop') toast('已发出停止指令：立即中断当前合成并停止任务', 'info');
+    else if (act === 'pause') toast('已暂停：当前这一段完成后停住', 'info');
     else if (act === 'resume') toast('继续运行', 'info');
   } catch (e) {
     toast('操作失败：' + e.message, 'error');
@@ -3391,8 +3391,9 @@ function updateJobBar(job) {
       acts += '<button class="nr-iconbtn nr-iconbtn--sm is-danger" data-action="job-stop" aria-label="停止中…" data-tip="停止中…" disabled><span class="nr-spin"></span></button>';
     } else {
       const pAct = job.paused ? 'resume' : 'pause';
-      acts += '<button class="nr-iconbtn nr-iconbtn--sm" data-action="job-' + pAct + '" aria-label="' + (job.paused ? '继续' : '暂停') + '" data-tip="' + (job.paused ? '继续' : '暂停') + '"' + (pending ? ' disabled' : '') + '>' + (pending === pAct ? '<span class="nr-spin"></span>' : icon(job.paused ? 'play' : 'pause', 13)) + '</button>';
-      acts += '<button class="nr-iconbtn nr-iconbtn--sm is-danger" data-action="job-stop" aria-label="停止" data-tip="停止任务"' + (pending ? ' disabled' : '') + '>' + (pending === 'stop' ? '<span class="nr-spin"></span>' : icon('stop', 12)) + '</button>';
+      const pTip = job.paused ? '继续' : '暂停（当前这一段完成后停住）';
+      acts += '<button class="nr-iconbtn nr-iconbtn--sm" data-action="job-' + pAct + '" aria-label="' + (job.paused ? '继续' : '暂停') + '" data-tip="' + pTip + '"' + (pending ? ' disabled' : '') + '>' + (pending === pAct ? '<span class="nr-spin"></span>' : icon(job.paused ? 'play' : 'pause', 13)) + '</button>';
+      acts += '<button class="nr-iconbtn nr-iconbtn--sm is-danger" data-action="job-stop" aria-label="彻底停止" data-tip="彻底停止任务并中断当前合成"' + (pending ? ' disabled' : '') + '>' + (pending === 'stop' ? '<span class="nr-spin"></span>' : icon('stop', 12)) + '</button>';
     }
   }
   acts += '<button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="goto-batch" title="查看任务控制台">详情</button>';

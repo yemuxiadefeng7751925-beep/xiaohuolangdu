@@ -2,10 +2,15 @@
 权重是 Q8_0/Q4_K 的 GGUF（见 config.SPEECHCPP_MODEL_DIR），Vulkan 后端。
 全书只用一个音色，逐条发送情绪指令（instructions）——1.7B 支持 instructions，0.6B 不接受（服务端会 400）。"""
 import hashlib
+import http.client
 import io
+import json
+import logging
 import os
+import socket
 import subprocess
 import threading
+import urllib.parse
 import wave
 
 import requests
@@ -15,9 +20,106 @@ from pathlib import Path
 from . import config
 from .textutil import split_gpt_natural
 
+log = logging.getLogger("nr.tts")
+
 
 class TTSError(RuntimeError):
     pass
+
+
+class TTSAborted(RuntimeError):
+    """用户点了“停止”导致当前合成请求被主动中断：不是合成失败，不重试、不写缓存。
+    由 pipeline 捕获后把任务标记为已停止；与 TTSError 区分，避免重试循环把中断当失败重发。"""
+
+
+def _post_http(base: str, path: str, *, form: dict | None = None, json_body: dict | None = None,
+               timeout: float = 1800, ctl=None, on_cancel=None, what: str = "语音服务"):
+    """POST 到本地语音服务，返回 (状态码, 响应字节)；支持在阻塞等待期间被 ctl.stop_now() 立即打断。
+    HTTP 请求放在守护辅助线程里跑，任务线程只等“完成或停止”：
+    - Windows 上对阻塞中的 recv 调 shutdown 不能立刻唤醒，不能让任务线程卡在 socket 读取上；
+    - 用户停止时任务线程立刻抛 TTSAborted 返回（正在收的响应由辅助线程丢弃，不写任何缓存），
+      同时触发 on_cancel（ChatTTS 用于通知内核 /interrupt 中止当前生成、尽快释放显存）。"""
+    if ctl is not None and ctl.stop.is_set():
+        raise TTSAborted("用户已停止")
+    u = urllib.parse.urlsplit(base + path)
+    scheme = (u.scheme or "http").lower()
+    host = u.hostname or "127.0.0.1"
+    port = u.port or (443 if scheme == "https" else 80)
+    target = (u.path or "/") + (("?" + u.query) if u.query else "")
+    if form is not None:
+        body = urllib.parse.urlencode(form).encode("utf-8")
+        ctype = "application/x-www-form-urlencoded"
+    else:
+        body = json.dumps(json_body if json_body is not None else {}, ensure_ascii=False).encode("utf-8")
+        ctype = "application/json; charset=utf-8"
+    conn_cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+    aborted = threading.Event()
+    done = threading.Event()
+    box: dict = {}
+    conn_box: dict = {}
+
+    def _abort():
+        aborted.set()
+        if on_cancel is not None:
+            try:
+                on_cancel()
+            except Exception:
+                pass
+        # 非 Windows 平台可直接唤醒阻塞读取；Windows 上不生效也无妨，任务线程不等这条连接
+        s = conn_box.get("conn")
+        sock = getattr(s, "sock", None) if s is not None else None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _run():
+        conn = None
+        try:
+            if aborted.is_set() or (ctl is not None and ctl.stop.is_set()):
+                return
+            conn = conn_cls(host, port, timeout=timeout)
+            conn_box["conn"] = conn
+            conn.connect()
+            if aborted.is_set() or (ctl is not None and ctl.stop.is_set()):
+                return
+            conn.request("POST", target, body=body, headers={"Content-Type": ctype, "Connection": "close"})
+            resp = conn.getresponse()
+            box["result"] = (resp.status, resp.read())
+        except Exception as e:
+            box["error"] = e
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            done.set()
+
+    if ctl is not None:
+        ctl.add_cancel(_abort)
+    try:
+        threading.Thread(target=_run, daemon=True, name="tts-http").start()
+        if ctl is None:
+            done.wait()
+        else:
+            while not done.wait(0.05):
+                if aborted.is_set() or ctl.stop.is_set():
+                    raise TTSAborted("用户已停止")
+    finally:
+        if ctl is not None:
+            ctl.remove_cancel(_abort)
+    if aborted.is_set() or (ctl is not None and ctl.stop.is_set()):
+        raise TTSAborted("用户已停止")
+    if "error" in box:
+        e = box["error"]
+        raise TTSError(f"{what} 请求失败: {type(e).__name__}: {e}") from e
+    return box["result"]
 
 
 # 一致音色方案：TTS 默认不发送 instructions（config.SPEECHCPP_INSTRUCTIONS=0），
@@ -175,7 +277,7 @@ class SpeechCppAdapter:
         return round(min(config.TTS_MAX_SECONDS_LIMIT, est), 1)
 
     def synth(self, text: str, voice: str, emotion: str, seed: int | None = None,
-              overrides: dict | None = None) -> bytes:
+              overrides: dict | None = None, ctl=None, log_tag: str = "") -> bytes:
         payload = {
             "input": text,
             "voice": voice.lower(),          # speech.cpp 的说话人名是小写：serena / vivian / ...
@@ -201,12 +303,14 @@ class SpeechCppAdapter:
             if ins:
                 payload["instructions"] = ins
         try:
-            r = requests.post(self.base + "/v1/audio/speech", json=payload, timeout=config.TTS_TIMEOUT)
-        except Exception as e:
-            raise TTSError(f"speech.cpp 服务请求失败: {type(e).__name__}: {e}") from e
-        if r.status_code != 200:
-            raise TTSError(f"speech.cpp 返回 {r.status_code}: {r.text[:300]}")
-        data = r.content
+            status, data = _post_http(self.base, "/v1/audio/speech", json_body=payload,
+                                      timeout=config.TTS_TIMEOUT, ctl=ctl, what="speech.cpp")
+        except TTSAborted:
+            raise
+        except TTSError:
+            raise
+        if status != 200:
+            raise TTSError(f"speech.cpp 返回 {status}: {data[:300].decode('utf-8', 'replace')}")
         if data[:4] != b"RIFF":
             raise TTSError(f"speech.cpp 返回的不是 WAV（前 40 字节: {data[:40]!r}）")
         return data
@@ -334,7 +438,7 @@ class GPTSoVITSAdapter:
         return split_gpt_natural(text, max(60, config.SOVITS_MAX_CHARS))
 
     def synth(self, text: str, voice: str, emotion: str, seed: int | None = None,
-              overrides: dict | None = None) -> bytes:
+              overrides: dict | None = None, ctl=None, log_tag: str = "") -> bytes:
         # GPT 批量找种子传 refer_wav_path 覆盖参考音频（WAV 与本书当前音色同源，走 GPT 独立缓存），此处直接用覆盖路径
         if overrides and overrides.get("refer_wav_path"):
             ref_wav = Path(str(overrides["refer_wav_path"]))
@@ -388,15 +492,13 @@ class GPTSoVITSAdapter:
             }
             if send_seed is not None:
                 payload["seed"] = send_seed   # 生产与试听统一把全书 seed 送 api.py→torch.manual_seed；只有未传 seed 时才不带
-            try:
-                r = requests.post(self.base + "/", json=payload, timeout=config.SOVITS_TIMEOUT)
-            except Exception as e:
-                raise TTSError(f"GPT-SoVITS 服务请求失败: {type(e).__name__}: {e}") from e
-            if r.status_code != 200:
-                raise TTSError(f"GPT-SoVITS 返回 {r.status_code}: {r.text[:300]}")
-            if r.content[:4] != b"RIFF":
-                raise TTSError(f"GPT-SoVITS 返回的不是 WAV（前 40 字节: {r.content[:40]!r}）")
-            chunks.append(r.content)
+            status, data = _post_http(self.base, "/", json_body=payload,
+                                      timeout=config.SOVITS_TIMEOUT, ctl=ctl, what="GPT-SoVITS")
+            if status != 200:
+                raise TTSError(f"GPT-SoVITS 返回 {status}: {data[:300].decode('utf-8', 'replace')}")
+            if data[:4] != b"RIFF":
+                raise TTSError(f"GPT-SoVITS 返回的不是 WAV（前 40 字节: {data[:40]!r}）")
+            chunks.append(data)
         if not chunks:
             raise TTSError("GPT-SoVITS 输入文本为空")
         return _wav_concat(chunks)
@@ -477,26 +579,39 @@ class ChatTTSAdapter:
         """当前正式合成生效的 ChatTTS 参数（含独立页保存的覆盖）。"""
         return config.chattts_formal_params()
 
-    def _post_tts(self, payload: dict) -> bytes:
+    def _interrupt_server(self) -> None:
+        """调用 ChatTTS-ui /interrupt（chat.interrupt()）：让内核在下一个 token 检查点中止当前生成，立刻释放显存。"""
         try:
-            r = requests.post(self.base + "/tts", data=payload, timeout=config.CHATTTS_TIMEOUT)
+            r = requests.post(self.base + "/interrupt", timeout=3)
+            if r.status_code == 200:
+                log.info("已通知 ChatTTS 内核中断当前生成")
+            else:
+                log.warning(f"通知 ChatTTS 内核中断返回异常状态：HTTP {r.status_code}")
         except Exception as e:
-            raise TTSError(f"ChatTTS 服务请求失败: {type(e).__name__}: {e}") from e
-        if r.status_code != 200:
-            raise TTSError(f"ChatTTS 返回 {r.status_code}: {r.text[:300]}")
-        data = r.content
+            log.warning(f"通知 ChatTTS 内核中断失败：{type(e).__name__}: {e}")
+
+    def _interrupt_async(self) -> None:
+        # 在后台线程发出 /interrupt，不阻塞网页“停止”接口的返回
+        threading.Thread(target=self._interrupt_server, daemon=True, name="chattts-interrupt").start()
+
+    def _post_tts(self, payload: dict, ctl=None) -> bytes:
+        status, data = _post_http(self.base, "/tts", form=payload, timeout=config.CHATTTS_TIMEOUT,
+                                  ctl=ctl, on_cancel=self._interrupt_async, what="ChatTTS")
+        if status != 200:
+            raise TTSError(f"ChatTTS 返回 {status}: {data[:300].decode('utf-8', 'replace')}")
         if data[:4] != b"RIFF":
             raise TTSError(f"ChatTTS 返回的不是 WAV（前 80 字节: {data[:80]!r}）")
         return data
 
     def synth(self, text: str, voice: str, emotion: str, seed: int | None = None,
-              overrides: dict | None = None) -> bytes:
+              overrides: dict | None = None, ctl=None, log_tag: str = "") -> bytes:
         raw_voice = config.chattts_voice_raw(voice)
         if not raw_voice or voice not in config.chattts_voice_map():
             raise TTSError(f"不支持的 ChatTTS 音色：{voice}")
         params = self._locked_params(overrides)
         chunks: list[bytes] = []
-        for seg in self._split_text(text):
+        segs = self._split_text(text)
+        for si, seg in enumerate(segs):
             payload = {
                 "text": seg,
                 "voice": raw_voice,
@@ -506,13 +621,20 @@ class ChatTTSAdapter:
             }
             if seed is not None:
                 payload["text_seed"] = int(seed)
-            chunks.append(self._post_tts(payload))
+            # 只把段落编号带给 ChatTTS-ui：语音服务日志只打印编号，不打印正文和音色名
+            tag = log_tag or ""
+            if len(segs) > 1:
+                part = f"分{si + 1}/{len(segs)}段"
+                tag = f"{tag} {part}".strip() if tag else part
+            payload["log_tag"] = tag
+            chunks.append(self._post_tts(payload, ctl=ctl))
         if not chunks:
             raise TTSError("ChatTTS 输入文本为空")
         return _wav_concat(chunks)
 
     def synth_random_voice(self, text: str, voice_id: int, seed: int | None = None,
-                           overrides: dict | None = None, save_speaker: int = 0) -> bytes:
+                           overrides: dict | None = None, save_speaker: int = 0,
+                           ctl=None, log_tag: str = "随机音色试听") -> bytes:
         """随机音色试听：voice_id 不在 speaker/ 目录时，ChatTTS-ui 以 torch.manual_seed(voice_id)
         采样一组新的说话人向量；save_speaker=0 时不写 speaker/ 目录，避免污染主页面预置音色列表。
         整段一次合成（调用方保证文本不超过 CHATTTS_MAX_CHARS），不再分块拼接，保证与样板整段可对比。"""
@@ -525,11 +647,12 @@ class ChatTTSAdapter:
             "custom_voice": 0,
             "wav": 1,
             "save_speaker": 1 if save_speaker else 0,
+            "log_tag": log_tag or "",
             **self._locked_params(overrides),
         }
         if seed is not None:
             payload["text_seed"] = int(seed)
-        return self._post_tts(payload)
+        return self._post_tts(payload, ctl=ctl)
 
     def save_speaker_vector(self, voice_id: int) -> dict:
         """把随机候选号的说话人向量落盘为 speaker/<voice_id>.csv（设为正式音色前调用）。"""

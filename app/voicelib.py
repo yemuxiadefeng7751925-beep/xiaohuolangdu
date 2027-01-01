@@ -179,6 +179,9 @@ def _load_catalog() -> dict:
                         "gender_main": gm,
                         "age_main": am,
                         "feature_main": fm,
+                        "gender_dist": gd,
+                        "age_dist": ad,
+                        "feature_dist": fd,
                         "gender_text": _fmt_dist(gd),
                         "age_text": _fmt_dist(ad),
                         "feature_text": _fmt_dist(fd),
@@ -303,8 +306,8 @@ def _load_emb_map(seeds: list[int]) -> dict[int, str]:
 
 
 # ---------------- 列表 / 元信息 ----------------
-def list_catalog(q="", gender="", age="", only_new=False, sort="score", order="",
-                 page=1, page_size=50) -> dict:
+def list_catalog(q="", gender="", age="", only_new=False, only_added=False,
+                 sort="score", order="", page=1, page_size=50) -> dict:
     cat = _load_catalog()
     rows = cat["rows"]
     idx = _speaker_index()
@@ -312,40 +315,72 @@ def list_catalog(q="", gender="", age="", only_new=False, sort="score", order=""
     gsel = str(gender or "").strip()
     asel = str(age or "").strip()
 
+    def term_weight(r: dict, term: str):
+        """搜索词在三条分布里的标签概率之和；命中不到或概率为 0 返回 None。
+
+        不用格式化文本做子串匹配，避免“青年”命中“中年”之类误伤；
+        混合分布按各标签真实概率参与加权，不直接排除。
+        """
+        if term == str(r["seed"]) or term == r["seed_id"].lower():
+            return 100.0
+        hit = False
+        total = 0.0
+        for key in ("gender", "age", "feature"):
+            for p in r.get(f"{key}_dist") or []:
+                if str(p["name"]).lower() == term:
+                    hit = True
+                    total += float(p["pct"])
+        if not hit or total <= 0:
+            return None
+        return total
+
+    def pure_label(r: dict, key: str, name: str) -> bool:
+        """该维度必须只有一个标签且概率为 100%，混合标签（如女66.3/男33.7）不算符合。"""
+        dist = r.get(f"{key}_dist") or []
+        return len(dist) == 1 and str(dist[0]["name"]).lower() == name.lower() and dist[0]["pct"] == 100.0
+
     def match(r: dict) -> bool:
         if qn:
-            hay = f"{r['seed']} {r['seed_id']} {r['gender_text']} {r['age_text']} {r['feature_text']}".lower()
-            if not all(term in hay for term in qn):
-                return False
+            # 搜索词必须命中真实标签；凡命中的维度都必须是单一 100% 标签。
+            # 例如 2011 女66.3/男33.7、青年66.3/老年33.7，搜“女 青年 温柔”不入选。
+            for term in qn:
+                if term == str(r["seed"]) or term == r["seed_id"].lower():
+                    continue
+                hit = False
+                for key in ("gender", "age", "feature"):
+                    for p in r.get(f"{key}_dist") or []:
+                        if str(p["name"]).lower() == term:
+                            hit = True
+                            if not pure_label(r, key, term):
+                                return False
+                if not hit:
+                    return False
         if gsel:
             if gsel == "未标注":
                 if r["gender_main"]:
                     return False
-            elif r["gender_main"] != gsel:
+            elif not pure_label(r, "gender", gsel):
                 return False
         if asel:
             if asel == "未标注":
                 if r["age_main"]:
                     return False
-            elif r["age_main"] != asel:
+            elif not pure_label(r, "age", asel):
                 return False
         if only_new and r["seed"] in idx:
+            return False
+        if only_added and r["seed"] not in idx:
             return False
         return True
 
     flt = [r for r in rows if match(r)]
 
-    def search_pct(r: dict) -> float:
-        values = []
-        for term in qn:
-            for key in ("gender_text", "age_text", "feature_text"):
-                if term in str(r.get(key) or "").lower():
-                    values.append(float(r.get(key.replace("_text", "_pct")) or 0))
-                    break
-        return min(values) if values else 0.0
+    def search_score(r: dict) -> float:
+        return sum(term_weight(r, term) or 0.0 for term in qn)
 
     if qn:
-        flt.sort(key=lambda r: (-search_pct(r), r["seed"]))
+        # 加权求和降序（权重相同，逐词概率相加），同分按编号升序，保证翻页全局顺序稳定。
+        flt.sort(key=lambda r: (-search_score(r), r["seed"]))
         try:
             page = max(1, int(page))
             page_size = max(1, min(PAGE_SIZE_MAX, int(page_size)))
@@ -649,6 +684,7 @@ def _synth_preview(voice_name: str, text: str, text_seed: int, params: dict) -> 
         "wav": 1,
         "save_speaker": 0,
         "text_seed": int(text_seed),
+        "log_tag": "音色库试听",
         **params,
     }
     url = config.CHATTTS_BASE_URL.rstrip("/") + "/tts"

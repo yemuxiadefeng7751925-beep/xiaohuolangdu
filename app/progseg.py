@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from . import config
 from .textutil import _strip_inline_promo, is_promo_line
 
-SEG_VER = 2
+SEG_VER = 7
 _SENT_END_PUNCT = "。！？!?…┅⋯"
 _NATURAL_PAUSE_PUNCT = "，、；：,;:—┅⋯"
 _CLOSE_PUNCT = "”’」』\"'）)】》"
@@ -111,6 +111,21 @@ _NAV_LINE_RE = re.compile(
 _END_MARK_RE = re.compile(r"^[（(【\[]?\s*(?:本章完|本章结束|未完待续|全书完|本文完)\s*[）)】\]]?$")
 _MOJIBAKE_RE = re.compile(r"锟斤拷|锟洁拷|锟斤|烫烫烫+|屯屯屯+|Ã.|Â.|â€|ï»¿")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# ChatTTS 只接受汉字、英文字母、逗号、句号和空格；清洗层统一规范化或删除其余标点。
+_CHATTTS_PUNCT_MAP = str.maketrans({
+    "：": "，", "；": "，", "！": "。", "？": "。",
+    "（": "，", "）": "，", "【": "，", "】": "，",
+    "『": "，", "』": "，", "「": "，", "」": "，",
+    "《": "，", "》": "，", "－": "，", ":": ",", ";": ",",
+    "!": ".", "(": ",", ")": ",", ">": ",", "<": ",", "-": ",",
+    "“": "", "”": "", "‘": "", "’": "", "…": "", "～": "",
+})
+_CHATTTS_ALLOWED_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z，。、,\. ]")
+
+
+def clean_chattts_punct(text: str) -> str:
+    """把 ChatTTS 不支持的标点规范化为逗号/句号或删除，保留正文措辞。"""
+    return _CHATTTS_ALLOWED_RE.sub("", (text or "").translate(_CHATTTS_PUNCT_MAP))
 
 
 def _title_keys(title: str | None) -> tuple[str, ...]:
@@ -229,10 +244,20 @@ def clean_chapter(text: str, title: str | None = None, head: bool = True) -> dic
         kept.append(line)
         at_head = False
     kept = merge_continuation_lines(kept)
-    out = "\n".join(kept)
+    # 相邻自然段的完整句合并为同一逻辑段落，供切段器按 GPT_SEG_MAX 组合；
+    # 不增删正文，只消除会阻止跨段合并的换行边界。
+    merged_paragraphs: list[str] = []
+    for line in kept:
+        if merged_paragraphs and _nlen(merged_paragraphs[-1]) + _nlen(line) <= int(config.GPT_SEG_MAX):
+            merged_paragraphs[-1] += line
+        else:
+            merged_paragraphs.append(line)
+    out = "\n".join(merged_paragraphs)
     # 明确上下文错字表（非模型、表内确定替换）沿用既有项目规则
     fixed = fix_context_typos(out)
-    return {"text": fixed, "removed": removed, "typo_fixed": fixed != out}
+    # 最后统一清洗 ChatTTS 不支持的标点，避免送入引擎后再被静默删除。
+    cleaned = clean_chattts_punct(fixed)
+    return {"text": cleaned, "removed": removed, "typo_fixed": cleaned != out}
 
 
 # ---------------- 句子识别层 ----------------
@@ -566,7 +591,7 @@ def _merge_pure_punct_spans(para: str, spans: list[tuple[int, int]], hi: int) ->
 
 
 def segment_text(text: str, hi: int | None = None, lo: int | None = None) -> list[str]:
-    """对清洗后正文做确定性切段：保留自然段，段内组合相邻完整句到不超过 hi；
+    """对清洗后正文做确定性切段：跨自然段组合完整句，hi 仅作上限；
     完整句短段允许独立；超过 hi 的完整句按自然停顿拆，最后才均衡硬切。"""
     hi = int(config.GPT_SEG_MAX if hi is None else hi)
     lo = int(config.GPT_SEG_MIN if lo is None else lo)

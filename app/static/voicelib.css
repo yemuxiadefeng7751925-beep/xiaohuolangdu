@@ -60,6 +60,7 @@ body.vl-body{height:auto;min-height:100%;overflow:auto;background-color:var(--bg
 .vl-sub{display:block;color:var(--text-dim);font-size:10px;line-height:1.35}
 .vl-tag{display:inline-flex;align-items:center;padding:1px 6px;border:1px solid var(--line-strong);border-radius:var(--r-xs);font-size:10px;line-height:1.6;color:var(--text-dim);white-space:nowrap}
 .vl-tag--added{border-color:var(--ok);color:var(--ok)}
+.vl-tag--played{border-color:var(--accent);color:var(--accent);font-weight:600}
 .vl-tag--ok{border-color:var(--ok);color:var(--ok)}
 .vl-tag--run{border-color:var(--warn);color:var(--warn)}
 .vl-tag--err{border-color:var(--err);color:var(--err)}

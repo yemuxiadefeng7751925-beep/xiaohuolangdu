@@ -364,6 +364,7 @@ def synthesize(body: dict) -> dict:
             "wav": 1,
             "save_speaker": 0,
             "text_seed": int(seed),
+            "log_tag": "独立页试听",
             **params,
         }
         t0 = time.time()

@@ -2,6 +2,7 @@
 缓存键 = 规则版本|音色|种子|情绪|文本 的 hash：改一行情绪稿或换音色，只重跑受影响的那几句。
 全书固定同一个音色 + 同一个采样种子（音色不漂），每条按自己的 emotion 发情绪指令；
 断句只在标点处断不硬切；单段加 max_seconds 上限并给截断段补 80ms 淡出。"""
+import contextlib
 import hashlib
 import json
 import logging
@@ -17,7 +18,7 @@ from . import config, voiceguard
 from .annotate import atomic_write_json, load_script, script_path as script_path_for
 from .audio import concat_wavs, fade_out_tail, normalize_wav, wav_duration
 from .textutil import has_speakable, tts_segments
-from .tts import TTSError
+from .tts import TTSError, TTSAborted
 
 log = logging.getLogger("nr.synth")
 
@@ -206,21 +207,52 @@ def line_tts_segments(text: str) -> list[str]:
     return [s] if s and has_speakable(s) else []
 
 
+@contextlib.contextmanager
+def _segment_lock(ctl=None):
+    """等段级合成锁；等待期间用户点“停止”立刻抛 TTSAborted，不用等其他线程（如直接朗读）用完锁。"""
+    while not _SEGMENT_SYNTH_LOCK.acquire(timeout=0.2):
+        if ctl is not None and ctl.stop.is_set():
+            raise TTSAborted("用户已停止")
+    try:
+        yield
+    finally:
+        _SEGMENT_SYNTH_LOCK.release()
+
+
+def _sleep_abortable(sec: float, ctl=None) -> None:
+    """重试退避等待；期间收到停止指令立刻醒来抛 TTSAborted，不再发下一次请求。"""
+    end = time.time() + max(0.0, sec)
+    while True:
+        if ctl is not None and ctl.stop.is_set():
+            raise TTSAborted("用户已停止")
+        left = end - time.time()
+        if left <= 0:
+            return
+        time.sleep(min(0.1, left))
+
+
 def _synth_retry(adapter, text: str, voice: str, emotion: str, seed: int,
-                 overrides: dict | None = None) -> bytes:
+                 overrides: dict | None = None, ctl=None, log_tag: str = "") -> bytes:
     last: Exception | None = None
     for attempt in range(config.TTS_RETRIES + 1):
+        if ctl is not None and ctl.stop.is_set():
+            raise TTSAborted("用户已停止")
         try:
+            kw = {"ctl": ctl, "log_tag": log_tag} if ctl is not None else {"log_tag": log_tag}
             if overrides:
-                data = adapter.synth(text, voice, emotion, seed=seed, overrides=overrides)
+                data = adapter.synth(text, voice, emotion, seed=seed, overrides=overrides, **kw)
             else:
-                data = adapter.synth(text, voice, emotion, seed=seed)
+                data = adapter.synth(text, voice, emotion, seed=seed, **kw)
             if data and len(data) > 100:
                 return data
             last = TTSError("返回空音频")
+        except TTSAborted:
+            raise   # 用户停止导致的中断：不是失败，绝不重试
         except Exception as e:  # 网络/服务忙/模型偶发异常，退避重试
+            if ctl is not None and ctl.stop.is_set():
+                raise TTSAborted("用户已停止")
             last = e
-        time.sleep(1.5 * (attempt + 1))
+        _sleep_abortable(1.5 * (attempt + 1), ctl)
     raise TTSError(f"合成失败（{config.TTS_RETRIES + 1} 次）: {type(last).__name__}: {last}")
 
 
@@ -259,11 +291,13 @@ def _pitch_ok(wav_path: Path, voice: str) -> tuple[bool, float | None]:
 
 
 def _synth_segment_cached(work: Path, seg: str, voice: str, emotion: str, base_seed: int,
-                          adapter, cap_fn, stats: dict, force: bool = False) -> tuple[Path, bool]:
+                          adapter, cap_fn, stats: dict, force: bool = False,
+                          ctl=None, log_tag: str = "") -> tuple[Path, bool]:
     """取/合成一个分段缓存。返回 (wav 路径, 是否本次新生成)。
     全书固定 base_seed：网络错误、触顶改文本重试、音高异常检测都不换 seed，避免同章出现换嗓。
     首次触顶可通过清洗文本重试；全部仍触顶才补淡出并保留，计入 stats['truncated']。
-    force=True 时无视已有段缓存强制重合成（“重合成”按钮必须走这个分支，否则只会拿旧段重新拼接）。"""
+    force=True 时无视已有段缓存强制重合成（“重合成”按钮必须走这个分支，否则只会拿旧段重新拼接）。
+    ctl 用于“停止”：请求阻塞期间可被立刻中断，中断后不写缓存（不会留下半截音频）。"""
     cache = wav_cache_dir(work)
     csig = _cond_sig(work, adapter.name)
     key = seg_key(adapter.name, seg, voice, emotion, base_seed, csig)
@@ -272,7 +306,7 @@ def _synth_segment_cached(work: Path, seg: str, voice: str, emotion: str, base_s
         return wpath, False
     overrides = _prod_overrides(work, adapter)
 
-    with _SEGMENT_SYNTH_LOCK:
+    with _segment_lock(ctl):
         # 等锁期间可能已有另一个线程（后台合成或直接朗读）把同一段写好；再查一次缓存。
         if wpath.exists() and not force:
             return wpath, False
@@ -284,7 +318,8 @@ def _synth_segment_cached(work: Path, seg: str, voice: str, emotion: str, base_s
         for attempt in range(attempts):
             attempt_text = _retry_text(seg, attempt)
             # 整本书固定 base_seed 保持音色；触顶重试只改写文本，绝不换 seed。
-            raw = _synth_retry(adapter, attempt_text, voice, emotion, base_seed, overrides=overrides)
+            raw = _synth_retry(adapter, attempt_text, voice, emotion, base_seed, overrides=overrides,
+                               ctl=ctl, log_tag=log_tag)
             normalize_wav(raw, wpath)
             last_dur = wav_duration(wpath)
             hit = cap is not None and last_dur >= cap - 0.06
@@ -336,6 +371,8 @@ def synth_chapter(work: Path, chapter: dict, doc: dict, voice: str, adapter,
     for li, line in enumerate(lines):
         if ctl:
             ctl.checkpoint()
+        # 语音服务日志只记录段落编号（第几章第几条），不带正文与音色名
+        line_tag = f"第{idx}章 第{li + 1}/{total}条"
         emotion = (line.get("emotion") or config.DEFAULT_EMOTION).strip()
         segs = line_tts_segments(line.get("text", ""))
         if not segs:
@@ -345,7 +382,8 @@ def synth_chapter(work: Path, chapter: dict, doc: dict, voice: str, adapter,
         for si, seg in enumerate(segs):
             if ctl:
                 ctl.checkpoint()
-            wpath, is_new = _synth_segment_cached(work, seg, voice, emotion, seed, adapter, cap_fn, stats, force=force)
+            wpath, is_new = _synth_segment_cached(work, seg, voice, emotion, seed, adapter, cap_fn, stats,
+                                                  force=force, ctl=ctl, log_tag=line_tag)
             if is_new:
                 seg_total += 1
             parts.append(wpath)
@@ -759,7 +797,8 @@ def synth_line(work: Path, idx: int, li: int, line: dict, voice: str, adapter) -
     gaps: list[int] = []
     stats = {"new": 0, "hit": 0, "retried": 0, "recovered": 0, "truncated": 0, "pitch_fail": 0}
     for si, seg in enumerate(segs):
-        wpath, _ = _synth_segment_cached(work, seg, voice, emotion, seed, adapter, cap_fn, stats)
+        wpath, _ = _synth_segment_cached(work, seg, voice, emotion, seed, adapter, cap_fn, stats,
+                                         log_tag=f"第{idx}章 第{li + 1}条")
         parts.append(wpath)
         gaps.append(SEG_GAP_MS if si < len(segs) - 1 else 0)
     if stats["hit"]:
