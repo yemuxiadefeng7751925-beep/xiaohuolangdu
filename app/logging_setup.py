@@ -38,6 +38,7 @@ _SOURCE_ZH = {
     "nr.progseg": "切段",
     "nr.library": "书库",
     "nr.gptseed": "找种子",
+    "nr.chatseed": "找种子",
     "nr.quickseed": "找种子",
     "nr.engine.llm": "标注模型",
     "nr.engine.tts": "语音服务",
@@ -57,6 +58,11 @@ _PROGRESS_LEAD_RE = re.compile(r"^\d{1,3}%\|")
 # 例如：127.0.0.1:6048 - "GET /health HTTP/1.1" 200 OK / INFO:     127.0.0.1:7202 - GET /health HTTP/1.1 200 OK
 _HEALTH_RE = re.compile(r"""/health(?:\?[^\s"']*)?\s+HTTP/1\.[01]["']?\s+200\b""")
 _AUDIO_POLL_RE = re.compile(r"""/audio(?:\?[^\s"']*)?\s+HTTP/1\.[01]["']?\s+409\b""")
+# ChatTTS 加载权重时会逐模块打印 "Loading weights:"，PyTorch 会把未来版本警告拆成多行 "code:" / "code:   <路径>:<行>: FutureWarning: ..."。
+# 这些行没有排障价值，只对语音服务来源默认过滤；WARNING 及以上仍由统一规则保留。
+_CHATTTS_NOISE_RE = re.compile(r"^(?:Loading weights:|code:)[\s\S]*$")
+_CHATTTS_FUTURE_WARNING_RE = re.compile(r"FutureWarning:.*(?:past_key_values|LlamaModel\.forward)", re.IGNORECASE | re.DOTALL)
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # 网页状态轮询：/api/overview?pid=...&vis=0|1，固定返回 200。
 _OVERVIEW_POLL_RE = re.compile(r"""/api/overview(?:\?[^\s"']*)?\s+HTTP/1\.[01]["']?\s+200\b""")
 # 子进程输出可能先被 StreamToLogger 加来源标签，再由 root 过滤器检查，需同时识别完整日志行。
@@ -150,6 +156,11 @@ def _classify(name: str, message: str) -> tuple[str, str, str]:
         return ("poll", rest, body)
     if _AUDIO_POLL_RE.search(rest):
         return ("audio_wait", rest, body)
+    # 语音服务引擎噪音：必须返回专用类别 noise，_SourceFilter 只对非空类别判定开关，空类别会被当常规日志保留
+    if _source_of(name) == "语音服务":
+        plain = _ANSI_RE.sub("", rest).strip()
+        if _CHATTTS_NOISE_RE.match(plain) or _CHATTTS_FUTURE_WARNING_RE.search(plain):
+            return ("noise", "", body)
     if has_progress:
         if not rest or _PROGRESS_LEAD_RE.match(rest):
             rest = ""
@@ -199,6 +210,8 @@ class _SourceFilter(logging.Filter):
             return True   # 告警/错误不受开关影响
         sw = _load_switches()
         cat, kept, raw = _classify(record.name, message)
+        if cat == "noise":
+            return False   # ChatTTS 加载噪音：始终不落盘（WARNING 及以上已在上方放行）
         if cat == "progress":
             text = raw if sw.get("progress") else kept
             if not text:

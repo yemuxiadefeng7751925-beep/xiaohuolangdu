@@ -617,15 +617,16 @@ def book_voice(bid: str) -> str:
     voice = ""
     if vp.exists():
         try:
-            # 校验并归一化：预置音色 / 样本目录现存音频 / 旧固定 id Clone_Doujie 迁移到样本目录对应文件
-            voice = config.valid_book_voice(json.loads(vp.read_text(encoding="utf-8")).get("voice"))
+            # 校验并归一化：预置音色 / 样本目录现存音频 / ChatTTS 音色 / 旧固定 id 别名；
+            # 切换引擎后旧引擎音色（例如样本克隆 id）不能带入新引擎，按不兼容回退默认值
+            v = config.valid_book_voice(json.loads(vp.read_text(encoding="utf-8")).get("voice"))
+            if v and config.voice_valid_for_engine(v):
+                voice = v
         except Exception:
             voice = ""
-    # GPT-SoVITS 样本克隆模式下没有 voice.json 的新书默认用样本目录的默认样本；Qwen3 模式仍用预置默认音色
-    if not voice and config.tts_engine() == "sovits":
-        voice = config.default_clone_voice()
+    # 没有有效 voice.json 或音色与当前引擎不匹配：回退到当前引擎默认音色
     if not voice:
-        voice = config.VOICE_DEFAULT if config.VOICE_DEFAULT in config.QWEN3_SPEAKERS else "Serena"
+        voice = config.default_voice_for_engine()
     if len(_voice_cache) > 512:
         _voice_cache.clear()
     _voice_cache[bid] = (key, voice)

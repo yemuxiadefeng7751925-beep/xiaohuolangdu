@@ -515,6 +515,7 @@ def public_job(job: dict | None) -> dict | None:
     if not job:
         return None
     return {
+        "kind": "gptseed",
         "job_id": job["job_id"],
         "bid": job["bid"],
         "status": job["status"],
@@ -553,7 +554,8 @@ def latest_job(bid: str, job_id: str | None = None) -> dict | None:
                     return j
     p = _jobs_root(bid) / "latest.json"
     d = _load_json(p)
-    if isinstance(d, dict) and d.get("bid") == bid and d.get("kind") == "gptseed":
+    # public_job 旧版本落盘没有 kind 字段：兼容旧 latest.json，避免后端重启后读不到上次结果
+    if isinstance(d, dict) and d.get("bid") == bid and d.get("kind") in (None, "gptseed"):
         if job_id and d.get("job_id") != job_id:
             return None
         return d

@@ -955,7 +955,7 @@ def start_job(bid: str, sample_name: str, ref_text: str, test_text: str, voice: 
         raise ValueError("请填写要批量的测试文本")
     if len(text) > TEST_MAX_CHARS:
         raise ValueError(f"测试文本请控制在 {TEST_MAX_CHARS} 字以内（当前 {len(text)} 字）")
-    if voice not in config.QWEN3_SPEAKERS:
+    if voice not in config.QWEN3_SPEAKERS and not config.is_chattts_voice(voice):
         raise ValueError(f"音色不在可用列表里: {voice}")
     seed_list = make_seeds(seeds, count)
 
@@ -1361,7 +1361,7 @@ def start_screen_job(bid: str, sample_name: str, ref_text: str, test_text: str, 
         raise ValueError("请填写要批量的测试文本")
     if len(text) > TEST_MAX_CHARS:
         raise ValueError(f"测试文本请控制在 {TEST_MAX_CHARS} 字以内（当前 {len(text)} 字）")
-    if voice not in config.QWEN3_SPEAKERS:
+    if voice not in config.QWEN3_SPEAKERS and not config.is_chattts_voice(voice):
         raise ValueError(f"音色不在可用列表里: {voice}")
     try:
         base = int(base_seed) if base_seed not in (None, "") else BASE_SEED_DEFAULT

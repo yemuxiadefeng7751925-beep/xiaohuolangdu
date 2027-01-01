@@ -18,7 +18,7 @@ from fastapi import FastAPI, File, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import annotate, config, gptseed, library, modelctl, pipeline, progseg, quickseed, sampleprofile, synth
+from . import annotate, chatlab, chatseed, chatvoice, config, gptseed, library, modelctl, pipeline, progseg, quickseed, sampleprofile, synth, voicelib
 from .parsers import chm as chm_parser
 from .jsonrepair import normalize_entries
 from .logging_setup import (setup as setup_logging, tail_logs, current_log_path, redirect_std_streams,
@@ -141,9 +141,28 @@ async def _page_alive_mw(request: Request, call_next):
         _mark_ui_alive()
         # 合成任务、种子试听、逐条音频播放都算 TTS 活跃，重置空闲停服计时
         if (p.endswith("/tts") or p.endswith("/auto") or "/seed/audition" in p
-                or "/quickseed/start" in p or "/gptseed/start" in p or p.endswith("/audio")):
+                or "/quickseed/start" in p or "/gptseed/start" in p or "/chatseed/start" in p
+                or "/chatvoice/start" in p or "/chatvoice/retest/start" in p or "/chatvoice/save-voice" in p or p.endswith("/audio")):
             _touch_tts_activity()
     elif p.startswith("/api/job/") or p == "/api/recording":
+        _touch_tts_activity()
+    elif p.startswith("/api/chattts/"):
+        # ChatTTS 功能独立页：请求同样算页面存活与 TTS 活跃（防止看门狗把服务停掉）
+        with _tabs_lock:
+            for t in _tabs.values():
+                if t["left_at"] == 0.0:
+                    t["at"] = time.time()
+        _watchdog["done"] = False
+        _mark_ui_alive()
+        _touch_tts_activity()
+    elif p.startswith("/api/voicelib/"):
+        # ChatTTS 音色库独立页：同上，请求同样算页面存活与 TTS 活跃
+        with _tabs_lock:
+            for t in _tabs.values():
+                if t["left_at"] == 0.0:
+                    t["at"] = time.time()
+        _watchdog["done"] = False
+        _mark_ui_alive()
         _touch_tts_activity()
     return await call_next(request)
 
@@ -174,6 +193,30 @@ def _stop_everything_by_page_gone():
             logger.info(f"看门狗停止服务 | gptseed | 已请求停止 {n} 个 GPT 批量任务")
     except Exception:
         logger.exception("看门狗停止 GPT 批量找种子失败")
+    try:
+        n = chatseed.cancel_all()   # 网页关闭：取消运行中的 ChatTTS 专用找种子任务
+        if n:
+            logger.info(f"看门狗停止服务 | chatseed | 已请求停止 {n} 个 ChatTTS 找种子任务")
+    except Exception:
+        logger.exception("看门狗停止 ChatTTS 找种子失败")
+    try:
+        n = chatvoice.cancel_all()   # 网页关闭：取消运行中的 ChatTTS 随机音色探索任务
+        if n:
+            logger.info(f"看门狗停止服务 | chatvoice | 已请求停止 {n} 个随机音色探索任务")
+    except Exception:
+        logger.exception("看门狗停止 ChatTTS 随机音色探索失败")
+    try:
+        if chatlab.is_busy():
+            chatlab.interrupt()   # 独立页单条试听/文本优化预览正在跑：请求内核中止
+            logger.info("看门狗停止服务 | chatlab | 已请求中止独立页当前生成")
+    except Exception:
+        logger.exception("看门狗中止 ChatTTS 独立页生成失败")
+    try:
+        n = voicelib.cancel_all()   # 网页关闭：取消运行中的音色库批量试听任务
+        if n:
+            logger.info(f"看门狗停止服务 | voicelib | 已请求停止 {n} 个音色库试听任务")
+    except Exception:
+        logger.exception("看门狗停止音色库试听任务失败")
     for name in ("llm", "tts"):
         svc = modelctl.BOTH[name]
         try:
@@ -192,7 +235,7 @@ def _stop_everything_by_page_gone():
 def _maybe_idle_stop_tts():
     """TTS 空闲显存回收：任务运行/种子试听期间保持活跃；空闲超过阈值就停 TTS 进程，归还热态残留显存。"""
     j = pipeline.runner.job
-    if (j and j.status == "running") or _seed_audition_lock.locked() or gptseed.active_job_for():
+    if (j and j.status == "running") or _seed_audition_lock.locked() or gptseed.active_job_for() or chatseed.active_job_for() or chatvoice.active_job_for() or chatlab.is_busy() or voicelib.is_busy():
         _touch_tts_activity()
         return
     limit = config.TTS_IDLE_STOP_SEC
@@ -248,6 +291,18 @@ def index():
     return FileResponse(STATIC_DIR / "index.html")
 
 
+@app.get("/chattts")
+def chattts_lab_page():
+    """ChatTTS 功能独立页（不依赖某本书）：全部原生参数、单条试听、保存预置音色与正式配置。"""
+    return FileResponse(STATIC_DIR / "chattts.html")
+
+
+@app.get("/voicelib")
+def voicelib_page():
+    """ChatTTS 音色库独立页（不依赖某本书）：浏览本地音色库总表、批量试听、确认后再加入音色库。"""
+    return FileResponse(STATIC_DIR / "voicelib.html")
+
+
 # 健康检查缓存：网页每 1.2 秒轮询一次，服务离线时不能让每个请求都等超时
 _hc = {"at": 0.0, "llm": (False, None), "tts": (False, {})}
 _hc_lock = threading.Lock()
@@ -288,7 +343,7 @@ def api_overview():
     return {
         "llm_online": llm_ok, "llm_model": llm_model or config.LLM_MODEL, "llm_base_url": config.LLM_BASE_URL,
         "tts_label": adapter.label, "tts_online": tts_ok, "tts_info": tts_info,
-        "voices": adapter.voices(), "voice_default": config.VOICE_DEFAULT,
+        "voices": adapter.voices(), "voice_default": config.default_voice_for_engine(),
         "gpu": pipeline.gpu_memory(), "ffmpeg_ok": bool(config.ffmpeg_path()), "ffmpeg": config.ffmpeg_path() or "",
         "job": pipeline.runner.snapshot(), "library_total": library.library_count(),
         "min_free_vram_mb": config.TTS_MIN_FREE_VRAM_MB,
@@ -310,7 +365,14 @@ def api_overview():
         "tts_engine_choices": [
             {"id": "qwen3", "label": "Qwen3-TTS 1.7B 预置音色"},
             {"id": "sovits", "label": "GPT-SoVITS 样本克隆（程序切段）"},
+            {"id": "chattts", "label": "ChatTTS 多音色（PyTorch）"},
         ],
+        "chattts_config": {
+            **config.chattts_formal_params(),
+            "max_chars": config.CHATTTS_MAX_CHARS,
+            "base_url": config.CHATTTS_BASE_URL,
+            "model_dir": str(config.CHATTTS_MODEL_DIR),
+        },
         "clone_voices": config.clone_voice_options(),
         "clone_config": {
             "ref_audio": "",
@@ -346,8 +408,12 @@ async def api_service_tts_engine(request: Request):
     except ValueError as e:
         return _err(str(e))
     ok, msg = modelctl.tts_service.stop()
-    modelctl.tts_service.cur_model = (config.SOVITS_VITS_MODEL.name
-                                      if engine == "sovits" else config.SPEECHCPP_MODEL)
+    if engine == "sovits":
+        modelctl.tts_service.cur_model = config.SOVITS_VITS_MODEL.name
+    elif engine == "chattts":
+        modelctl.tts_service.cur_model = "ChatTTS · PyTorch（本地官方权重）"
+    else:
+        modelctl.tts_service.cur_model = config.SPEECHCPP_MODEL
     with _hc_lock:
         _hc["at"] = 0.0
     n_markers = 0
@@ -355,7 +421,9 @@ async def api_service_tts_engine(request: Request):
         p.unlink(missing_ok=True)
         n_markers += 1
     logger.info(f"切换语音引擎 | {engine} | 停止旧服务={ok} {msg} | 作废章节标记={n_markers}")
-    return {"ok": True, "engine": engine, "stop_msg": msg, "invalidated_markers": n_markers}
+    return {"ok": True, "engine": engine, "stop_msg": msg, "invalidated_markers": n_markers,
+            "voice_default": config.default_voice_for_engine(engine),
+            "voices": get_adapter().voices()}
 
 
 @app.post("/api/service/llm/model")
@@ -533,10 +601,12 @@ _seed_audition_lock = threading.Lock()
 
 
 def _seed_audition_voice_ok(adapter, voice: str) -> bool:
-    """种子试听可用音色校验：GPT-SoVITS 用 样本 目录动态克隆音色，Qwen3-TTS 用预置音色白名单。"""
+    """种子试听可用音色校验：GPT-SoVITS 用样本克隆音色，ChatTTS 用 speaker 目录音色，Qwen3-TTS 用预置白名单。"""
     if adapter.name.startswith("sovits:"):
         # 与主页面「朗读设置 → 音色」同一事实源（CloneSample:<样本相对路径>），不能再拿 Qwen3 白名单拦截
         return bool(config.is_clone_voice(voice) and voice in config.clone_voice_map())
+    if adapter.name.startswith("chattts:"):
+        return bool(config.is_chattts_voice(voice) and voice in config.chattts_voice_map())
     return voice in config.QWEN3_SPEAKERS
 
 
@@ -589,8 +659,8 @@ async def api_book_seed_set(bid: str, request: Request):
         synth.save_book_seed(wd, seed)
     except ValueError as e:
         return _err(str(e))
-    # 选定种子时把该种子试听时的 GPT 条件快照落盘，正式生成沿用同一套条件
-    if seed is not None:
+    # 选定种子时把该种子试听时的 GPT 条件快照落盘，正式生成沿用同一套条件（仅 GPT-SoVITS 引擎需要）
+    if seed is not None and get_adapter().name.startswith("sovits:"):
         job_id = str(body.get("job_id") or "").strip()
         job = gptseed.latest_seed_job(bid, job_id or None)
         if job is None and job_id:
@@ -706,6 +776,15 @@ def _run_seed_audition(bid: str, text: str, voice: str, seeds: list[int], adapte
                         "cut_punc": cond.get("cut_punc") or config.SOVITS_CUT_PUNC,
                         "seed": int(seed),
                     }
+                elif adapter.name.startswith("chattts:"):
+                    # 种子试听与正式合成同口径：ChatTTS 固定采样参数，只变 text_seed
+                    overrides = {
+                        "temperature": config.CHATTTS_TEMPERATURE,
+                        "top_p": config.CHATTTS_TOP_P,
+                        "top_k": config.CHATTTS_TOP_K,
+                        "speed": config.CHATTTS_SPEED,
+                        "skip_refine": 1 if config.CHATTTS_SKIP_REFINE else 0,
+                    }
                 else:
                     # 手动种子试听固定参数口径；不传 ref_audio/speed，code_predictor 使用引擎默认
                     overrides = {
@@ -750,6 +829,16 @@ def api_book_seed_audition_audio(bid: str, token: str, fname: str):
 def _qs_meta(bid: str) -> dict:
     adapter = get_adapter()
     voice = library.book_voice(bid)
+    if adapter.name.startswith("chattts:"):
+        info = config.chattts_voice_map().get(voice)
+        return {
+            "voice": voice,
+            "voice_label": info[0] if info else "",
+            "engine": adapter.name,
+            "model": str(config.CHATTTS_MODEL_DIR),
+            "model_label": "ChatTTS 官方预训练 · PyTorch（多音色种子）",
+            "model_caps": adapter.model_caps(),
+        }
     model_file = Path(str(modelctl.tts_service.cur_model or config.SPEECHCPP_MODEL)).name
     info = config.QWEN3_SPEAKERS.get(voice)
     return {
@@ -859,6 +948,8 @@ async def api_qs_start(bid: str, request: Request):
         return _err("找不到这本书", 404)
     if config.tts_engine() == "sovits":
         return _err("当前是 GPT-SoVITS 模式：请使用 GPT 专用批量找种子入口（与 Qwen3-TTS 链路完全分开）", 409)
+    if config.tts_engine() == "chattts":
+        return _err("当前是 ChatTTS 模式：请使用 ChatTTS 专用找种子入口（不使用样板音频与相似度评分）", 409)
     j = pipeline.runner.job
     if j and j.status == "running":
         return _err("有任务正在运行，等它结束或先停止任务再试听", 409)
@@ -931,6 +1022,8 @@ async def api_qs_screen_start(bid: str, request: Request):
         return _err("找不到这本书", 404)
     if config.tts_engine() == "sovits":
         return _err("当前是 GPT-SoVITS 模式：请使用 GPT 专用批量找种子入口（与 Qwen3-TTS 链路完全分开）", 409)
+    if config.tts_engine() == "chattts":
+        return _err("当前是 ChatTTS 模式：ChatTTS 不做样板相似度排序，不支持十批筛选，请使用 ChatTTS 专用找种子入口", 409)
     j = pipeline.runner.job
     if j and j.status == "running":
         return _err("有任务正在运行，等它结束或先停止任务再试听", 409)
@@ -1185,6 +1278,430 @@ def api_gp_audio(bid: str, job_id: str, fname: str):
     return FileResponse(p, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
 
+# ---------------- ChatTTS 专用快速找种子（与 quickseed / gptseed 完全隔离） ----------------
+def _cs_meta(bid: str) -> dict:
+    """ChatTTS 专用元信息：只读本书生产音色（ChatTTS:<名>）与 ChatTTS 当前正式配置。"""
+    return chatseed.voice_meta(bid)
+
+
+@app.get("/api/book/{bid}/chatseed")
+def api_cs_state(bid: str, job: str = ""):
+    """ChatTTS 找种子状态：当前正式配置（本面板可改参数试听）、预置音色列表、本书音色、当前书 latest 任务。不使用样板音频。"""
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    return {
+        "ok": True,
+        "config": chatseed.load_config(),
+        "job": chatseed.job_state(bid, job or None),
+        "seed_info": _seed_info(bid),
+        "defaults": {
+            "seed_min": chatseed.SEED_MIN,
+            "seed_max": chatseed.SEED_MAX,
+            "seed_default": chatseed.SEED_DEFAULT,
+        },
+        **_cs_meta(bid),
+    }
+
+
+@app.get("/api/book/{bid}/chatseed/testtext")
+def api_cs_testtext(bid: str, chapter: int | None = None):
+    """从当前书情绪稿/原文取一段试听文本（沿用 quickseed 的 200 字内取段；输入框本身不设字数上限）；不涉及样板。"""
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    try:
+        r = chatseed.suggest_test_text(bid, chapter)
+    except ValueError as e:
+        return _err(str(e))
+    return {"ok": True, **r}
+
+
+@app.post("/api/book/{bid}/chatseed/start")
+async def api_cs_start(bid: str, request: Request):
+    """开始 ChatTTS 专用批量找种子：试听文本 + 试听种子列表 + 本批参数（26 项可调）；只换 text_seed，不使用样板音频。"""
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    if config.tts_engine() != "chattts":
+        return _err("当前不是 ChatTTS 模式：请先在“朗读设置”里切换到 ChatTTS 引擎", 409)
+    j = pipeline.runner.job
+    if j and j.status == "running":
+        return _err("有任务正在运行，等它结束或先停止任务再试听", 409)
+    body = await request.json()
+    seeds = body.get("seeds")
+    if isinstance(seeds, str):
+        txt = seeds.replace("，", ",").replace("、", ",").replace(";", ",").replace("；", ",").replace(" ", ",")
+        seeds = [x.strip() for x in txt.split(",") if x.strip()]
+    params = body.get("params") if isinstance(body.get("params"), dict) else None
+    # 面板临时选择的 ChatTTS 预置音色（可选）；不传时沿用本书音色，均不改写本书音色
+    voice = str(body.get("voice") or "").strip() or None
+    try:
+        job = await asyncio.to_thread(
+            chatseed.start_job, bid,
+            str(body.get("test_text") or ""), seeds, body.get("count"), params, voice,
+        )
+    except chatseed.ChatSeedBusy as e:
+        return _err(str(e), 409)
+    except (ValueError, FileNotFoundError, chatseed.ChatSeedError) as e:
+        return _err(str(e))
+    except Exception as e:
+        logger.exception(f"ChatTTS 找种子启动异常 | {bid}")
+        return _err(f"ChatTTS 找种子启动失败：{type(e).__name__}: {e}", 500)
+    _touch_tts_activity()
+    return {"ok": True, "job": chatseed.public_job(job), **_cs_meta(bid)}
+
+
+@app.post("/api/book/{bid}/chatseed/stop")
+def api_cs_stop(bid: str):
+    if not chatseed.stop_job(bid):
+        return _err("当前没有正在运行的 ChatTTS 找种子任务", 409)
+    return {"ok": True}
+
+
+@app.get("/api/book/{bid}/chatseed/audio/{job_id}/{fname}")
+def api_cs_audio(bid: str, job_id: str, fname: str):
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    p = chatseed.job_audio_path(bid, job_id, fname)
+    if p is None:
+        return _err("试听音频不存在", 404)
+    return FileResponse(p, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+
+# ---------------- ChatTTS 功能独立页（/chattts，不依赖书目） ----------------
+@app.get("/api/chattts/lab")
+def api_chatlab_meta():
+    """独立页元信息：参数说明表、当前正式配置、预置音色、历史记录、语音服务在线状态。"""
+    m = chatlab.meta()
+    try:
+        ok, info = get_adapter().health() if config.tts_engine() == "chattts" else (False, {})
+    except Exception:
+        ok, info = False, {}
+    m["service_online"] = bool(ok)
+    m["service_info"] = info if isinstance(info, dict) else {}
+    return m
+
+
+@app.post("/api/chattts/lab/synth")
+async def api_chatlab_synth(request: Request):
+    body = await request.json()
+    try:
+        r = await asyncio.to_thread(chatlab.synthesize, body or {})
+    except chatlab.ChatLabBusy as e:
+        return _err(str(e), 409)
+    except ValueError as e:
+        return _err(str(e))
+    except chatlab.ChatLabError as e:
+        return _err(str(e), 409 if "当前不是 ChatTTS 模式" in str(e) else 500)
+    except Exception as e:
+        logger.exception("ChatTTS 独立页试听异常")
+        return _err(f"ChatTTS 独立页试听失败：{type(e).__name__}: {e}", 500)
+    _touch_tts_activity()
+    return r
+
+
+@app.post("/api/chattts/lab/refine")
+async def api_chatlab_refine(request: Request):
+    body = await request.json()
+    try:
+        r = await asyncio.to_thread(chatlab.refine_preview, body or {})
+    except chatlab.ChatLabBusy as e:
+        return _err(str(e), 409)
+    except ValueError as e:
+        return _err(str(e))
+    except chatlab.ChatLabError as e:
+        return _err(str(e), 409 if "当前不是 ChatTTS 模式" in str(e) else 500)
+    except Exception as e:
+        logger.exception("ChatTTS 独立页文本优化预览异常")
+        return _err(f"文本优化预览失败：{type(e).__name__}: {e}", 500)
+    _touch_tts_activity()
+    return r
+
+
+@app.post("/api/chattts/lab/interrupt")
+def api_chatlab_interrupt():
+    try:
+        return chatlab.interrupt()
+    except chatlab.ChatLabError as e:
+        return _err(str(e), 409)
+    except Exception as e:
+        return _err(f"中止失败：{type(e).__name__}: {e}", 500)
+
+
+@app.post("/api/chattts/lab/random-voice")
+async def api_chatlab_random_voice(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    try:
+        return chatlab.next_voice_id((body or {}).get("start"))
+    except ValueError as e:
+        return _err(str(e))
+
+
+@app.post("/api/chattts/lab/save-voice")
+async def api_chatlab_save_voice(request: Request):
+    body = await request.json()
+    try:
+        r = await asyncio.to_thread(chatlab.save_voice, body or {})
+    except ValueError as e:
+        return _err(str(e))
+    except chatlab.ChatLabError as e:
+        msg = str(e)
+        return _err(msg, 409 if ("当前不是 ChatTTS 模式" in msg or "旧进程" in msg) else 500)
+    except Exception as e:
+        logger.exception("ChatTTS 独立页保存预置音色异常")
+        return _err(f"保存预置音色失败：{type(e).__name__}: {e}", 500)
+    _touch_tts_activity()
+    return r
+
+
+@app.post("/api/chattts/lab/formal")
+async def api_chatlab_formal(request: Request):
+    body = await request.json()
+    try:
+        r = await asyncio.to_thread(chatlab.apply_formal, body or {})
+    except ValueError as e:
+        return _err(str(e))
+    except Exception as e:
+        logger.exception("ChatTTS 独立页保存正式配置异常")
+        return _err(f"保存正式配置失败：{type(e).__name__}: {e}", 500)
+    return r
+
+
+@app.post("/api/chattts/lab/formal/reset")
+def api_chatlab_formal_reset():
+    try:
+        return chatlab.reset_formal()
+    except Exception as e:
+        return _err(f"恢复默认失败：{type(e).__name__}: {e}", 500)
+
+
+@app.get("/api/chattts/lab/audio/{fname}")
+def api_chatlab_audio(fname: str):
+    p = chatlab.audio_path(fname)
+    if p is None:
+        return _err("试听音频不存在", 404)
+    return FileResponse(p, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+
+# ---------------- ChatTTS 本地音色库独立页（/voicelib，不依赖书目） ----------------
+@app.get("/api/voicelib/meta")
+def api_voicelib_meta():
+    """音色库独立页元信息：总表路径/条数、已加入数量、引擎、试听上限、最近试听任务。"""
+    try:
+        return voicelib.meta()
+    except voicelib.VoiceLibError as e:
+        return _err(str(e), 500)
+    except Exception as e:
+        logger.exception("音色库元信息异常")
+        return _err(f"音色库元信息失败：{type(e).__name__}: {e}", 500)
+
+
+@app.get("/api/voicelib/list")
+def api_voicelib_list(request: Request):
+    qp = request.query_params
+    try:
+        return voicelib.list_catalog(
+            q=qp.get("q") or "",
+            gender=qp.get("gender") or "",
+            age=qp.get("age") or "",
+            only_new=qp.get("only_new") in ("1", "true"),
+            sort=qp.get("sort") or "score",
+            order=qp.get("order") or "",
+            page=qp.get("page") or 1,
+            page_size=qp.get("page_size") or 50,
+        )
+    except voicelib.VoiceLibError as e:
+        return _err(str(e), 500)
+    except Exception as e:
+        logger.exception("音色库列表异常")
+        return _err(f"音色库列表失败：{type(e).__name__}: {e}", 500)
+
+
+@app.post("/api/voicelib/audition/start")
+async def api_voicelib_audition_start(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    try:
+        return await asyncio.to_thread(voicelib.start_audition, body or {})
+    except voicelib.VoiceLibBusy as e:
+        return _err(str(e), 409)
+    except ValueError as e:
+        return _err(str(e))
+    except voicelib.VoiceLibError as e:
+        return _err(str(e), 409)
+    except Exception as e:
+        logger.exception("音色库试听启动异常")
+        return _err(f"音色库试听启动失败：{type(e).__name__}: {e}", 500)
+
+
+@app.get("/api/voicelib/audition/status")
+def api_voicelib_audition_status():
+    try:
+        return {"ok": True, "job": voicelib.current_job(), "auditioned": sorted(voicelib._auditioned_seeds()),
+                "busy": voicelib.is_busy()}
+    except Exception as e:
+        logger.exception("音色库试听状态异常")
+        return _err(f"音色库试听状态失败：{type(e).__name__}: {e}", 500)
+
+
+@app.post("/api/voicelib/audition/stop")
+def api_voicelib_audition_stop():
+    try:
+        return {"ok": True, "stopping": voicelib.stop_audition()}
+    except Exception as e:
+        return _err(f"停止试听失败：{type(e).__name__}: {e}", 500)
+
+
+@app.post("/api/voicelib/add")
+async def api_voicelib_add(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    try:
+        return await asyncio.to_thread(voicelib.add_voice, (body or {}).get("seed"))
+    except ValueError as e:
+        return _err(str(e))
+    except voicelib.VoiceLibError as e:
+        return _err(str(e), 500)
+    except Exception as e:
+        logger.exception("音色库加入音色异常")
+        return _err(f"加入音色库失败：{type(e).__name__}: {e}", 500)
+
+
+@app.get("/api/voicelib/audio/{job_id}/{fname}")
+def api_voicelib_audio(job_id: str, fname: str):
+    p = voicelib.audio_path(job_id, fname)
+    if p is None:
+        return _err("试听音频不存在", 404)
+    return FileResponse(p, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+
+# ---------------- ChatTTS 随机音色探索（随机采样新说话人向量 → 样板文字合成 → 与样板对比排序） ----------------
+@app.get("/api/book/{bid}/chatvoice")
+def api_cv_state(bid: str, job: str = ""):
+    """随机音色探索状态：当前正式配置（本面板可改参数试听）、样板列表、本书音色、当前书 latest 任务。"""
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    meta = chatseed.voice_meta(bid)
+    return {
+        "ok": True,
+        "config": chatvoice.load_config(),
+        "job": chatvoice.job_state(bid, job or None),
+        "retest_job": chatvoice.retest_state(bid),
+        "samples": quickseed.list_samples(),
+        "samples_dir": str(quickseed.SAMPLES_DIR),
+        "defaults": chatvoice.defaults(),
+        "seed_info": _seed_info(bid),
+        **meta,
+    }
+
+
+@app.post("/api/book/{bid}/chatvoice/start")
+async def api_cv_start(bid: str, request: Request):
+    """开始随机音色探索：每个候选号随机采样一组新说话人向量，用样板文字合成后与样板对比打分。"""
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    if config.tts_engine() != "chattts":
+        return _err("当前不是 ChatTTS 模式：请先在“朗读设置”里切换到 ChatTTS 引擎", 409)
+    j = pipeline.runner.job
+    if j and j.status == "running":
+        return _err("有任务正在运行，等它结束或先停止任务再试听", 409)
+    body = await request.json()
+    params = body.get("params") if isinstance(body.get("params"), dict) else None
+    try:
+        job = await asyncio.to_thread(
+            chatvoice.start_job, bid,
+            str(body.get("sample") or ""), str(body.get("sample_text") or ""),
+            body.get("count"), body.get("start_voice"), body.get("text_seed"), params,
+        )
+    except chatvoice.ChatVoiceBusy as e:
+        return _err(str(e), 409)
+    except (ValueError, FileNotFoundError, chatvoice.ChatVoiceError) as e:
+        return _err(str(e))
+    except Exception as e:
+        logger.exception(f"ChatTTS 随机音色探索启动异常 | {bid}")
+        return _err(f"ChatTTS 随机音色探索启动失败：{type(e).__name__}: {e}", 500)
+    _touch_tts_activity()
+    return {"ok": True, "job": chatvoice.public_job(job), "samples": quickseed.list_samples()}
+
+
+@app.post("/api/book/{bid}/chatvoice/stop")
+def api_cv_stop(bid: str):
+    if not chatvoice.stop_job(bid):
+        return _err("当前没有正在运行的随机音色探索或文本种子复测任务", 409)
+    return {"ok": True}
+
+
+@app.post("/api/book/{bid}/chatvoice/retest/start")
+async def api_cv_retest_start(bid: str, request: Request):
+    """固定文本种子复测：锁定候选号（同一音色），只换 text_seed 逐条合成、对比打分并统计稳定性。"""
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    if config.tts_engine() != "chattts":
+        return _err("当前不是 ChatTTS 模式：请先在“朗读设置”里切换到 ChatTTS 引擎", 409)
+    j = pipeline.runner.job
+    if j and j.status == "running":
+        return _err("有任务正在运行，等它结束或先停止任务再试听", 409)
+    body = await request.json()
+    params = body.get("params") if isinstance(body.get("params"), dict) else None
+    try:
+        job = await asyncio.to_thread(
+            chatvoice.start_retest, bid,
+            str(body.get("sample") or ""), str(body.get("sample_text") or ""),
+            body.get("voice_id"), body.get("seeds"), body.get("count"), params,
+        )
+    except chatvoice.ChatVoiceBusy as e:
+        return _err(str(e), 409)
+    except (ValueError, FileNotFoundError, chatvoice.ChatVoiceError) as e:
+        return _err(str(e))
+    except Exception as e:
+        logger.exception(f"ChatTTS 文本种子复测启动异常 | {bid}")
+        return _err(f"ChatTTS 文本种子复测启动失败：{type(e).__name__}: {e}", 500)
+    _touch_tts_activity()
+    return {"ok": True, "job": chatvoice.public_job(job), "samples": quickseed.list_samples()}
+
+
+@app.get("/api/book/{bid}/chatvoice/audio/{job_id}/{fname}")
+def api_cv_audio(bid: str, job_id: str, fname: str):
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    p = chatvoice.job_audio_path(bid, job_id, fname)
+    if p is None:
+        return _err("试听音频不存在", 404)
+    return FileResponse(p, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/book/{bid}/chatvoice/save-voice")
+async def api_cv_save_voice(bid: str, request: Request):
+    """把选中的随机候选保存为本书朗读音色：先把该候选号向量落盘 speaker/<号>.csv，再写本书 voice.json。"""
+    if _job_running_on(bid) or chatvoice.active_job_for():
+        return _err("这本书正在跑任务，先停止再换音色")
+    if not library.get_meta(bid):
+        return _err("找不到这本书", 404)
+    if config.tts_engine() != "chattts":
+        return _err("当前不是 ChatTTS 模式：请先在“朗读设置”里切换到 ChatTTS 引擎", 409)
+    body = await request.json()
+    try:
+        vid = chatvoice.validate_voice_id(body.get("voice_id"))
+        vid = await asyncio.to_thread(chatvoice.save_speaker_vector, vid)
+        voice = f"{config.CHATTTS_VOICE_PREFIX}{vid}"
+        old = library.book_voice(bid)
+        new = library.save_book_voice(bid, voice)
+    except (ValueError, chatvoice.ChatVoiceError) as e:
+        return _err(str(e))
+    except Exception as e:
+        logger.exception(f"保存随机音色失败 | {bid} | {body.get('voice_id')}")
+        return _err(f"保存随机音色失败：{type(e).__name__}: {e}", 500)
+    _invalidate_after_voice_change(bid, old, new)
+    _touch_tts_activity()
+    logger.info(f"随机音色设为本书音色 | {bid} | 候选号 {vid} | {old} -> {new}")
+    return {"ok": True, "voice": new, "voice_id": vid}
+
+
 @app.get("/api/book/{bid}/chapter/{idx}")
 def api_chapter(bid: str, idx: int):
     wd = library.work_dir(bid)
@@ -1372,6 +1889,12 @@ async def api_scope_stats(bid: str, request: Request):
     chapters = body.get("chapters")
     if chapters is not None and not isinstance(chapters, list):
         return _err("chapters 必须是数组或 null")
+    # 与提交同口径：非整本时校验章号都属于本书，越界直接拒绝，避免统计到别的书的章号
+    if chapters is not None:
+        try:
+            chapters = _chapters_param(body, bid)
+        except ValueError as e:
+            return _err(str(e))
     try:
         return library.scope_stats(bid, chapters)
     except FileNotFoundError as e:
@@ -1477,27 +2000,57 @@ async def api_set_progress(bid: str, request: Request):
 
 
 # ---------------- 阶段任务 ----------------
-def _chapters_param(body: dict):
+def _chapters_param(body: dict, bid: str | None = None):
+    """解析章节范围：None = 整本；数组 = 只处理这些章。
+    传了 bid 时校验每个章号都属于这本书（读 chapters_index.json），
+    防止前端把别的书的旧勾选/残留章号提交进来误跑。"""
     chs = body.get("chapters")
     if chs in (None, "", "all"):
         return None
+    if not isinstance(chs, (list, tuple)):
+        raise ValueError("chapters 必须是章节号整数数组")
     try:
-        return [int(x) for x in chs]
+        vals = sorted({int(x) for x in chs})
     except (TypeError, ValueError):
         raise ValueError("chapters 必须是章节号整数数组")
+    if bid:
+        try:
+            valid = set(library._load_chapter_index(bid)["indices"])
+        except Exception:
+            valid = None
+        if valid is not None:
+            bad = [v for v in vals if v not in valid]
+            if bad:
+                head = "、".join(f"第{v}章" for v in bad[:5])
+                tail = f" 等 {len(bad)} 章" if len(bad) > 5 else ""
+                raise ValueError(f"章节范围不属于当前书《{bid}》：{head}{tail}，已拒绝提交")
+    return vals
+
+
+def _chapters_or_err(body: dict, bid: str):
+    try:
+        return _chapters_param(body, bid), None
+    except ValueError as e:
+        return None, _err(str(e))
 
 
 @app.post("/api/book/{bid}/script")
 async def api_run_script(bid: str, request: Request):
     body = await request.json() if await request.body() else {}
-    ok, msg = pipeline.runner.start("script", bid, {"chapters": _chapters_param(body), "force": bool(body.get("force"))})
+    chapters, bad = _chapters_or_err(body, bid)
+    if bad is not None:
+        return bad
+    ok, msg = pipeline.runner.start("script", bid, {"chapters": chapters, "force": bool(body.get("force"))})
     return {"ok": ok, "message": msg} if ok else _err(msg)
 
 
 @app.post("/api/book/{bid}/tts")
 async def api_run_tts(bid: str, request: Request):
     body = await request.json() if await request.body() else {}
-    ok, msg = pipeline.runner.start("tts", bid, {"chapters": _chapters_param(body), "force": bool(body.get("force"))})
+    chapters, bad = _chapters_or_err(body, bid)
+    if bad is not None:
+        return bad
+    ok, msg = pipeline.runner.start("tts", bid, {"chapters": chapters, "force": bool(body.get("force"))})
     return {"ok": ok, "message": msg} if ok else _err(msg)
 
 
@@ -1508,7 +2061,10 @@ async def api_run_mux(bid: str, request: Request):
     fmts = [str(x).lower() for x in fmts if str(x).lower() in ("m4b", "mp3")]
     if not fmts:
         return _err("至少选一种输出格式")
-    ok, msg = pipeline.runner.start("mux", bid, {"formats": fmts, "chapters": _chapters_param(body)})
+    chapters, bad = _chapters_or_err(body, bid)
+    if bad is not None:
+        return bad
+    ok, msg = pipeline.runner.start("mux", bid, {"formats": fmts, "chapters": chapters})
     return {"ok": ok, "message": msg} if ok else _err(msg)
 
 
@@ -1517,8 +2073,11 @@ async def api_run_auto(bid: str, request: Request):
     body = await request.json() if await request.body() else {}
     fmts = body.get("formats") or ["m4b"]
     fmts = [str(x).lower() for x in fmts if str(x).lower() in ("m4b", "mp3")] or ["m4b"]
+    chapters, bad = _chapters_or_err(body, bid)
+    if bad is not None:
+        return bad
     ok, msg = pipeline.runner.start("auto", bid, {
-        "chapters": _chapters_param(body),
+        "chapters": chapters,
         "force": bool(body.get("force_script")),
         "force_tts": bool(body.get("force_tts")),
         "formats": fmts,

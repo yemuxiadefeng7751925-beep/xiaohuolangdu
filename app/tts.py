@@ -402,8 +402,158 @@ class GPTSoVITSAdapter:
         return _wav_concat(chunks)
 
 
+# ---------------------------------------------------------------- ChatTTS 适配器（本地 ChatTTS-ui 服务）
+
+
+class ChatTTSAdapter:
+    """ChatTTS-ui 常驻服务适配器：POST /tts 取 wav=1 返回的 WAV（默认 24kHz 单声道）。
+
+    - 音色：speaker 目录下的预训练说话人向量（ChatTTS:<名>），不是短样本克隆；
+    - 种子：text_seed 固定，全书同一 seed 保证条间腔调/采样一致；
+    - 参数：默认跳过 refine_text，保持小说原文不被改写；超长文本按自然停顿二次切块后拼接。
+    """
+
+    label = "ChatTTS（多音色 · PyTorch）"
+
+    @property
+    def name(self) -> str:
+        return "chattts:ui-py"
+
+    def __init__(self, base_url: str | None = None):
+        self.base = (base_url or config.CHATTTS_BASE_URL).rstrip("/")
+
+    def health(self) -> tuple[bool, dict]:
+        try:
+            r = requests.get(self.base + "/health", timeout=2.5)
+            if r.status_code == 200:
+                info = r.json() if r.text.strip().startswith("{") else {"status": "ok"}
+                return True, dict(info)
+        except Exception:
+            pass
+        return False, {}
+
+    def voices(self) -> list[dict]:
+        return config.chattts_voice_options()
+
+    def model_caps(self) -> dict:
+        return {
+            "ok": True,
+            "model_id": "ChatTTS",
+            "finetune": "官方预训练（无 SFT）",
+            "voice_files": True,
+            "voice_recordings": False,
+            "sample_driven": False,
+            "supports_instructions": False,
+            "options": ["voice", "temperature", "top_p", "top_k", "repetition_penalty", "speed",
+                        "skip_refine", "text_seed", "refine_max_new_token", "infer_max_new_token",
+                        "infer_min_new_token", "refine_temperature", "refine_top_p", "refine_top_k",
+                        "refine_repetition_penalty", "refine_min_new_token", "refine_prompt",
+                        "use_decoder", "split_text", "max_split_batch", "preprocess",
+                        "do_text_normalization", "do_homophone_replacement", "lang",
+                        "is_stream", "stream_batch", "stream_speed", "pass_first_n_batches", "wav"],
+        }
+
+    @staticmethod
+    def max_seconds_for(text: str) -> float:
+        # ChatTTS-ui 输出上限由infer_max_new_token控制，此处仅沿用统一接口返回保守值
+        return SpeechCppAdapter.max_seconds_for(text)
+
+    @staticmethod
+    def _split_text(text: str) -> list[str]:
+        # 单条切段稿一般已在 160 字内；超限时按自然停顿再切，避免长输入触发 8GB 显存尾部爆显存
+        return split_gpt_natural(text, max(60, config.CHATTTS_MAX_CHARS))
+
+    @staticmethod
+    def _locked_params(overrides: dict | None = None) -> dict:
+        """ChatTTS 生成参数：默认取当前正式合成配置（.cache/chattts_formal.json 可覆盖），
+        试听/筛选/独立页只允许按 config.CHATTTS_DEFAULTS 内的键覆盖并逐项校验。"""
+        base = config.chattts_formal_params()
+        if not overrides:
+            return dict(base)
+        return config.normalize_chattts_params(overrides)
+
+    @staticmethod
+    def formal_params() -> dict:
+        """当前正式合成生效的 ChatTTS 参数（含独立页保存的覆盖）。"""
+        return config.chattts_formal_params()
+
+    def _post_tts(self, payload: dict) -> bytes:
+        try:
+            r = requests.post(self.base + "/tts", data=payload, timeout=config.CHATTTS_TIMEOUT)
+        except Exception as e:
+            raise TTSError(f"ChatTTS 服务请求失败: {type(e).__name__}: {e}") from e
+        if r.status_code != 200:
+            raise TTSError(f"ChatTTS 返回 {r.status_code}: {r.text[:300]}")
+        data = r.content
+        if data[:4] != b"RIFF":
+            raise TTSError(f"ChatTTS 返回的不是 WAV（前 80 字节: {data[:80]!r}）")
+        return data
+
+    def synth(self, text: str, voice: str, emotion: str, seed: int | None = None,
+              overrides: dict | None = None) -> bytes:
+        raw_voice = config.chattts_voice_raw(voice)
+        if not raw_voice or voice not in config.chattts_voice_map():
+            raise TTSError(f"不支持的 ChatTTS 音色：{voice}")
+        params = self._locked_params(overrides)
+        chunks: list[bytes] = []
+        for seg in self._split_text(text):
+            payload = {
+                "text": seg,
+                "voice": raw_voice,
+                "custom_voice": 0,
+                "wav": 1,
+                **params,
+            }
+            if seed is not None:
+                payload["text_seed"] = int(seed)
+            chunks.append(self._post_tts(payload))
+        if not chunks:
+            raise TTSError("ChatTTS 输入文本为空")
+        return _wav_concat(chunks)
+
+    def synth_random_voice(self, text: str, voice_id: int, seed: int | None = None,
+                           overrides: dict | None = None, save_speaker: int = 0) -> bytes:
+        """随机音色试听：voice_id 不在 speaker/ 目录时，ChatTTS-ui 以 torch.manual_seed(voice_id)
+        采样一组新的说话人向量；save_speaker=0 时不写 speaker/ 目录，避免污染主页面预置音色列表。
+        整段一次合成（调用方保证文本不超过 CHATTTS_MAX_CHARS），不再分块拼接，保证与样板整段可对比。"""
+        vid = int(voice_id)
+        if vid < 0:
+            raise TTSError(f"候选号不合法：{voice_id}")
+        payload = {
+            "text": text,
+            "voice": str(vid),
+            "custom_voice": 0,
+            "wav": 1,
+            "save_speaker": 1 if save_speaker else 0,
+            **self._locked_params(overrides),
+        }
+        if seed is not None:
+            payload["text_seed"] = int(seed)
+        return self._post_tts(payload)
+
+    def save_speaker_vector(self, voice_id: int) -> dict:
+        """把随机候选号的说话人向量落盘为 speaker/<voice_id>.csv（设为正式音色前调用）。"""
+        vid = int(voice_id)
+        try:
+            r = requests.post(self.base + "/speaker/save", data={"seed": str(vid)}, timeout=120)
+        except Exception as e:
+            raise TTSError(f"ChatTTS 服务请求失败: {type(e).__name__}: {e}") from e
+        if r.status_code == 404:
+            raise TTSError("ChatTTS 服务还是旧进程，未加载 /speaker/save 接口：请先通过网页重启语音服务后再设为本书音色")
+        try:
+            d = r.json()
+        except Exception:
+            d = {}
+        if r.status_code != 200 or not isinstance(d, dict) or d.get("code") != 0:
+            raise TTSError(f"保存音色向量失败: HTTP {r.status_code} {str(d)[:200]}")
+        return d
+
+
 def get_adapter():
-    """按当前引擎配置返回 TTS 适配器；两个引擎接口一致，缓存键由 adapter.name 隔离。"""
-    if config.tts_engine() == "sovits":
+    """按当前引擎配置返回 TTS 适配器；各引擎接口一致，缓存键由 adapter.name 隔离。"""
+    eng = config.tts_engine()
+    if eng == "sovits":
         return GPTSoVITSAdapter()
+    if eng == "chattts":
+        return ChatTTSAdapter()
     return SpeechCppAdapter()

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>小说朗读 · 工作台</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/static/ui.css?v=20261231h12">
+<link rel="stylesheet" href="/static/ui.css?v=20270101c13">
 </head>
 <body>
 <div id="appShell" class="nr-app">
@@ -15,6 +15,8 @@
       <div class="nr-brand" aria-label="小说朗读"><span class="nr-brand__mark"><span data-icon="headphones" data-icon-size="14"></span></span><span class="nr-brand__text">小说朗读</span></div>
       <button id="curBookBtn" class="nr-curbook" data-action="toggle-book-pop" aria-haspopup="true" aria-expanded="false" data-tip="切换当前书目"><span id="curBookLabel" class="nr-curbook__label is-empty">未打开书目</span><span data-icon="chevron-down" data-icon-size="12"></span></button>
       <span class="nr-cmdbar__spacer"></span>
+      <a id="btnChatttsLab" class="nr-btn nr-btn--secondary nr-btn--sm nr-cmdbar__lab" href="/chattts" data-tip="打开 ChatTTS 功能独立页：全部原生参数、单条试听、保存预置音色与正式合成配置"><span data-icon="waveform" data-icon-size="13"></span>ChatTTS 功能</a>
+      <a id="btnVoiceLib" class="nr-btn nr-btn--secondary nr-btn--sm nr-cmdbar__lab" href="/voicelib" target="_blank" rel="noopener" data-tip="打开音色库独立标签页：浏览本地音色库总表，勾选批量试听，确认后再加入音色库"><span data-icon="headphones" data-icon-size="13"></span>音色库</a>
       <button id="svcBtnTts" class="nr-svcbtn is-tts" data-action="open-svc" data-svc="tts" aria-haspopup="true" aria-expanded="false" data-tip="语音服务"><span class="nr-led nr-led--off"></span><span class="nr-svcbtn__name">TTS</span><span class="nr-svcbtn__state">检测中</span></button>
       <button id="btnRestartBackend" class="nr-btn nr-btn--secondary nr-btn--sm nr-cmdbar__restart" data-action="restart-backend" aria-label="重启后端并刷新网页" data-tip="重启后端并刷新网页"><span data-icon="rotate-ccw" data-icon-size="14"></span>重启后端</button>
     </div>
@@ -96,6 +98,7 @@
           <button class="nr-tab" role="tab" data-action="switch-tab" data-tab="read" aria-selected="true"><span data-icon="book" data-icon-size="13"></span>阅读</button>
           <button class="nr-tab" role="tab" data-action="switch-tab" data-tab="chapters" aria-selected="false"><span data-icon="list" data-icon-size="13"></span>章节管理<span id="tabChaptersCount" class="nr-tab__count"></span></button>
           <button class="nr-tab" role="tab" data-action="switch-tab" data-tab="batch" aria-selected="false"><span data-icon="zap" data-icon-size="13"></span>批量制作</button>
+          <button class="nr-tab" role="tab" data-action="switch-tab" data-tab="chatseed" aria-selected="false"><span data-icon="headphones" data-icon-size="13"></span>快速找种子</button>
           <button class="nr-tab" role="tab" data-action="switch-tab" data-tab="logs" aria-selected="false"><span data-icon="terminal" data-icon-size="13"></span>运行日志<span id="tabLogLed" class="nr-led nr-led--off"></span></button>
           <div class="nr-scope"><span>范围</span><span id="scopePill" class="nr-scope__pill is-all">未打开</span></div>
         </div>
@@ -143,6 +146,8 @@
             <section id="batchParams" class="nr-batch__params" aria-label="批量制作参数"></section>
             <section id="jobConsole" class="nr-batch__console" aria-label="任务控制台"></section>
           </section>
+
+          <section id="panelChatseed" class="nr-panel nr-chatseed-page" role="tabpanel" aria-label="快速找种子" hidden></section>
 
           <section id="panelLogs" class="nr-logs" role="tabpanel" aria-label="运行日志" hidden>
             <div class="nr-panel__head">
@@ -217,12 +222,14 @@
   <div id="seedModal" class="nr-modal" hidden></div>
   <div id="qseedModal" class="nr-modal" hidden></div>
   <div id="gptseedModal" class="nr-modal" hidden></div>
+  <div id="chatseedModal" class="nr-modal" hidden></div>
+  <div id="scopeModal" class="nr-modal" hidden></div>
   <div id="importModal" class="nr-modal" hidden></div>
 </div>
 <div id="confirmModal" class="nr-modal nr-modal--confirm" hidden></div>
 <div id="toastStack" class="nr-toaststack" aria-live="polite"></div>
 <div id="tooltip" class="nr-tooltip" role="tooltip" hidden></div>
 <datalist id="emoList"></datalist>
-<script src="/static/ui.js?v=20261231h25" defer></script>
+<script src="/static/ui.js?v=20270101c13" defer></script>
 </body>
 </html>

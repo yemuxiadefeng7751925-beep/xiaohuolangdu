@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChatTTS 音色库 · 独立页 · 小说朗读</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/ui.css?v=20270101c13">
+<link rel="stylesheet" href="/static/voicelib.css?v=20270101a06">
+</head>
+<body class="vl-body">
+<header class="vl-top">
+  <div class="vl-top__brand"><span class="vl-top__mark">音</span><span>ChatTTS 音色库 · 独立页</span></div>
+  <span id="svcLed" class="nr-led nr-led--off"></span>
+  <span id="svcText" class="vl-top__state">检测服务中…</span>
+  <span class="nr-spacer"></span>
+  <span id="engineTag" class="nr-tag">—</span>
+  <a class="nr-btn nr-btn--secondary nr-btn--sm" href="/chattts" data-tip="打开 ChatTTS 功能独立页">ChatTTS 功能</a>
+  <a class="nr-btn nr-btn--secondary nr-btn--sm" href="/" data-tip="返回工作台">返回工作台</a>
+</header>
+
+<div id="engineWarn" class="vl-warn" hidden></div>
+<div class="vl-notice">
+  <b>先试听、后加入：</b>总表里的性别 / 年龄 / 风格来自音色库自动标注，实测存在错标（例如标“女声”实际是男声），只能用来筛选候选，<b>不能代替试听</b>。勾选若干编号 → 点「试听选中」→ 听完逐个确认后再点「加入音色库」；没有试听音频的编号后端会拒绝加入。
+</div>
+
+<main class="vl-main">
+  <!-- ① 试听设置 -->
+  <section class="vl-card">
+    <div class="vl-card__head">
+      <span class="vl-card__title">① 试听设置</span>
+      <span class="nr-hint">所有选中音色共用同一段文本、同一个文本种子，方便横向对比音色本身</span>
+    </div>
+    <div class="vl-testrow">
+      <div class="vl-testrow__text">
+        <label class="vl-label" for="testText">试听文本（≤<span id="textMax">160</span> 字）</label>
+        <textarea id="testText" class="nr-textarea vl-text" rows="3" spellcheck="false"
+          placeholder="输入要试听的文本。所有选中音色都会用这段文本各合成一条，便于对比音色。"></textarea>
+        <div class="vl-testrow__meta">
+          <span id="textCount" class="nr-hint">0 字</span>
+          <span class="nr-spacer"></span>
+          <button id="btnSample" class="nr-btn nr-btn--ghost nr-btn--sm" type="button">填入示例</button>
+        </div>
+      </div>
+      <div class="vl-testrow__seed">
+        <label class="vl-label" for="seedInput">文本种子</label>
+        <div class="vl-seedin">
+          <input id="seedInput" class="nr-input" type="number" min="1" max="2147483647" step="1" value="42">
+          <button id="btnRandomSeed" class="nr-btn nr-btn--ghost nr-btn--sm" type="button">随机</button>
+        </div>
+        <div class="nr-hint">同音色 + 同文本种子 + 同参数结果可复现；比较不同音色时保持种子不变。试听沿用当前正式合成配置。</div>
+      </div>
+    </div>
+    <div class="vl-actions">
+      <button id="btnAudition" class="nr-btn nr-btn--primary" type="button">试听选中（0 个）</button>
+      <button id="btnStopAudition" class="nr-btn nr-btn--danger" type="button" disabled>停止试听</button>
+      <button id="btnClearSel" class="nr-btn nr-btn--ghost" type="button">清空勾选</button>
+      <span id="selInfo" class="nr-hint">已选 0 个</span>
+    </div>
+    <div id="audStatus" class="vl-status" role="status"></div>
+  </section>
+
+  <!-- ② 试听结果 -->
+  <section class="vl-card">
+    <div class="vl-card__head">
+      <span class="vl-card__title">② 试听结果</span>
+      <span id="audMeta" class="nr-hint"></span>
+    </div>
+    <div id="audList" class="vl-audlist">
+      <div class="nr-hint">还没有试听。先在下方总表勾选编号（可跨页、最多 50 个），再点「试听选中」。</div>
+    </div>
+  </section>
+
+  <!-- ③ 音色库总表 -->
+  <section class="vl-card">
+    <div class="vl-card__head">
+      <span class="vl-card__title">③ 音色库总表</span>
+      <span id="catStats" class="nr-hint"></span>
+      <span class="nr-spacer"></span>
+      <span class="nr-hint">来源：本地 .cache\chattts_speaker_evaluation_results.csv</span>
+    </div>
+    <div class="vl-toolbar">
+      <input id="qInput" class="nr-input vl-q" type="search" placeholder="多项搜索：女 / 青年 / 温柔，空格或斜杠分隔" aria-label="搜索音色库" autocomplete="off" spellcheck="false">
+      <select id="genderSel" class="nr-select" aria-label="筛选性别"><option value="">全部性别</option></select>
+      <select id="ageSel" class="nr-select" aria-label="筛选年龄"><option value="">全部年龄</option></select>
+      <label class="nr-check"><input id="onlyNew" type="checkbox"><span>只看未加入</span></label>
+      <select id="sortSel" class="nr-select" aria-label="排序方式">
+        <option value="score">评分从高到低</option>
+        <option value="seed">编号从小到大</option>
+        <option value="rank_long">长句排名靠前</option>
+        <option value="rank_multi">多句排名靠前</option>
+        <option value="rank_single">单句排名靠前</option>
+        <option value="gender_pct">性别百分比</option>
+        <option value="age_pct">年龄百分比</option>
+        <option value="feature_pct">风格百分比</option>
+      </select>
+      <select id="pageSizeSel" class="nr-select" aria-label="每页条数">
+        <option value="50">每页 50 条</option>
+        <option value="100">每页 100 条</option>
+        <option value="200">每页 200 条</option>
+      </select>
+    </div>
+    <div class="vl-tablewrap">
+      <table class="vl-table">
+        <thead>
+          <tr>
+            <th class="vl-col-check"><input id="checkPage" type="checkbox" aria-label="勾选本页未加入音色" title="勾选本页未加入的音色"></th>
+            <th>编号</th>
+            <th><button type="button" class="vl-sortbtn" data-sort="gender_pct" title="按性别标注百分比排序">性别（自动标注）<span class="vl-sortmark"></span></button></th>
+            <th><button type="button" class="vl-sortbtn" data-sort="age_pct" title="按年龄标注百分比排序">年龄（自动标注）<span class="vl-sortmark"></span></button></th>
+            <th><button type="button" class="vl-sortbtn" data-sort="feature_pct" title="按风格标注百分比排序">风格标签（自动标注）<span class="vl-sortmark"></span></button></th>
+            <th class="vl-col-num"><button type="button" class="vl-sortbtn" data-sort="score" title="按综合评分排序">综合评分<span class="vl-sortmark"></span></button></th>
+            <th class="vl-col-num"><button type="button" class="vl-sortbtn" data-sort="rank_long" title="按长句排名排序">长句排名<span class="vl-sortmark"></span></button></th>
+            <th class="vl-col-num"><button type="button" class="vl-sortbtn" data-sort="rank_multi" title="按多句排名排序">多句排名<span class="vl-sortmark"></span></button></th>
+            <th class="vl-col-num"><button type="button" class="vl-sortbtn" data-sort="rank_single" title="按单句排名排序">单句排名<span class="vl-sortmark"></span></button></th>
+            <th>状态</th>
+          </tr>
+        </thead>
+        <tbody id="catBody"></tbody>
+      </table>
+    </div>
+    <div class="vl-pager">
+      <button id="btnPrev" class="nr-btn nr-btn--secondary nr-btn--sm" type="button">上一页</button>
+      <span id="pageInfo" class="nr-hint">—</span>
+      <button id="btnNext" class="nr-btn nr-btn--secondary nr-btn--sm" type="button">下一页</button>
+      <span class="nr-spacer"></span>
+      <span id="selInfo2" class="nr-hint">已选 0 个</span>
+    </div>
+  </section>
+</main>
+
+<div id="toast" class="vl-toast" hidden></div>
+<script src="/static/voicelib.js?v=20270101a14" defer></script>
+</body>
+</html>

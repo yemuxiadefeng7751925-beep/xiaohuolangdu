@@ -36,7 +36,9 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 LLM_PORT = urlparse(config.LLM_BASE_URL).port or 8686
 TTS_PORT_QWEN3 = urlparse(config.SPEECHCPP_BASE_URL).port or 9967
 TTS_PORT_SOVITS = urlparse(config.SOVITS_BASE_URL).port or 9968
-TTS_PORT = TTS_PORT_SOVITS if config.tts_engine() == "sovits" else TTS_PORT_QWEN3
+TTS_PORT_CHATTTS = urlparse(config.CHATTTS_BASE_URL).port or 9966
+TTS_PORT = (TTS_PORT_SOVITS if config.tts_engine() == "sovits"
+            else TTS_PORT_CHATTTS if config.tts_engine() == "chattts" else TTS_PORT_QWEN3)
 
 
 # ---------------- 子进程随主进程退出（Windows 作业对象） ----------------
@@ -665,33 +667,69 @@ class TTSService(_Service):
         return config.tts_engine() == "sovits"
 
     @property
+    def _is_chattts(self) -> bool:
+        return config.tts_engine() == "chattts"
+
+    @property
     def label(self) -> str:
-        return "语音服务 GPT-SoVITS 克隆" if self._is_sovits else "语音服务 Qwen3-TTS"
+        if self._is_sovits:
+            return "语音服务 GPT-SoVITS 克隆"
+        if self._is_chattts:
+            return "语音服务 ChatTTS"
+        return "语音服务 Qwen3-TTS"
 
     @property
     def port(self) -> int:
-        return TTS_PORT_SOVITS if self._is_sovits else TTS_PORT_QWEN3
+        if self._is_sovits:
+            return TTS_PORT_SOVITS
+        if self._is_chattts:
+            return TTS_PORT_CHATTTS
+        return TTS_PORT_QWEN3
 
     @property
     def exe_name(self) -> str:
-        return "python.exe" if self._is_sovits else "speech.exe"
+        if self._is_sovits or self._is_chattts:
+            return "python.exe"
+        return "speech.exe"
 
     def __init__(self):
         super().__init__()
-        self.cur_model = config.SOVITS_VITS_MODEL.name if self._is_sovits else config.SPEECHCPP_MODEL
+        if self._is_sovits:
+            self.cur_model = config.SOVITS_VITS_MODEL.name
+        elif self._is_chattts:
+            self.cur_model = "ChatTTS · PyTorch（本地官方权重）"
+        else:
+            self.cur_model = config.SPEECHCPP_MODEL
 
     def _health_url(self) -> str:
-        base = config.SOVITS_BASE_URL if self._is_sovits else config.SPEECHCPP_BASE_URL
-        return base.rstrip("/") + "/health"
+        if self._is_sovits:
+            return config.SOVITS_BASE_URL.rstrip("/") + "/health"
+        if self._is_chattts:
+            return config.CHATTTS_BASE_URL.rstrip("/") + "/health"
+        return config.SPEECHCPP_BASE_URL.rstrip("/") + "/health"
 
     def _model_arg(self, cmd: list[str]) -> str:
-        return str(config.SOVITS_API_PY) if self._is_sovits else super()._model_arg(cmd)
+        if self._is_sovits:
+            return str(config.SOVITS_API_PY)
+        if self._is_chattts:
+            return str(config.CHATTTS_ROOT / "asset" / "gpt" / "model.safetensors")
+        return super()._model_arg(cmd)
 
     def list_models(self) -> list[dict]:
         if self._is_sovits:
             mp = config.SOVITS_VITS_MODEL
             return [{"name": mp.name, "label": "GPT-SoVITS v2ProPlus · 样本克隆",
                      "size_mb": round(mp.stat().st_size / 1048576) if mp.exists() else 0,
+                     "exists": mp.exists()}]
+        if self._is_chattts:
+            total = 0
+            try:
+                total = sum(p.stat().st_size for p in (config.CHATTTS_ROOT / "asset").rglob("*") if p.is_file())
+            except OSError:
+                pass
+            mp = config.CHATTTS_ROOT / "asset" / "gpt" / "model.safetensors"
+            return [{"name": "ChatTTS", "label": "ChatTTS 官方预训练 · PyTorch（多音色种子）",
+                     "size_mb": round(total / 1048576) if total else (round(mp.stat().st_size / 1048576) if mp.exists() else 0),
                      "exists": mp.exists()}]
         out = []
         d = config.SPEECHCPP_MODEL_DIR
@@ -705,6 +743,9 @@ class TTSService(_Service):
         if self._is_sovits:
             return {"model": self.cur_model, "models": self.list_models(),
                     "exe": str(config.SOVITS_PYTHON), "engine": "sovits"}
+        if self._is_chattts:
+            return {"model": self.cur_model, "models": self.list_models(),
+                    "exe": str(config.CHATTTS_PYTHON), "engine": "chattts"}
         return {"model": self.cur_model, "models": self.list_models(),
                 "exe": str(config.SPEECHCPP_EXE), "engine": "qwen3"}
 
@@ -730,8 +771,23 @@ class TTSService(_Service):
                    "-cp", config.SOVITS_CUT_PUNC]
             # api.py 与 sv.py 均按 os.getcwd() 构造 sys.path，cwd 必须是 SOVITS_ROOT
             return cmd, config.SOVITS_ROOT
+        if self._is_chattts:
+            if not config.CHATTTS_PYTHON.is_file():
+                raise RuntimeError(f"找不到 ChatTTS-ui Python：{config.CHATTTS_PYTHON}")
+            if not config.CHATTTS_APP_PY.is_file():
+                raise RuntimeError(f"找不到 ChatTTS-ui 服务脚本：{config.CHATTTS_APP_PY}")
+            for label, p in (("ChatTTS 主模型", config.CHATTTS_ROOT / "asset" / "gpt" / "model.safetensors"),
+                             ("ChatTTS 解码器", config.CHATTTS_ROOT / "asset" / "Decoder.safetensors"),
+                             ("ChatTTS 声码器", config.CHATTTS_ROOT / "asset" / "Vocos.safetensors"),
+                             ("ChatTTS 词表", config.CHATTTS_ROOT / "asset" / "tokenizer" / "tokenizer.json")):
+                if not p.is_file():
+                    raise RuntimeError(f"找不到{label}：{p}")
+            self.cur_model = "ChatTTS · PyTorch（本地官方权重）"
+            # uilib/cfg.py 用 Path.cwd() 定位 models/speaker/logs，cwd 必须是 CHATTTS_ROOT
+            cmd = [str(config.CHATTTS_PYTHON), str(config.CHATTTS_APP_PY)]
+            return cmd, config.CHATTTS_ROOT
         name = model or self.cur_model or config.SPEECHCPP_MODEL
-        # 允许传完整路径或文件名；从 sovits 切回 qwen3 时 cur_model 可能是 .pth，回退默认 GGUF
+        # 允许传完整路径或文件名；从 sovits/chattts 切回 qwen3 时 cur_model 可能是 .pth/文本，回退默认 GGUF
         mp = Path(name) if Path(name).is_absolute() else config.SPEECHCPP_MODEL_DIR / name
         if not mp.exists() or mp.suffix.lower() != ".gguf":
             name = config.SPEECHCPP_MODEL

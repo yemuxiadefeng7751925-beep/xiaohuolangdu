@@ -5,6 +5,7 @@
         → ffmpeg 按章拼接 → out/<书名>_<章节范围>.m4b / .mp3
 语音模型与引擎沿用 I:\\novel_reader 里的那一份（不重复占盘），可用环境变量指到别处。
 """
+import json
 import os
 import shutil
 import time
@@ -154,7 +155,7 @@ QWEN3_SPEAKERS = {
 
 # ---------------- 可切换的样本克隆引擎：GPT-SoVITS（api.py 常驻服务）----------------
 # 保留 Qwen3-TTS 原链路；TTS_ENGINE_FILE 支持网页切换并持久化，环境变量 TTS_ENGINE 作初始默认值。
-TTS_ENGINE = _env("TTS_ENGINE", "qwen3")   # qwen3 | sovits
+TTS_ENGINE = _env("TTS_ENGINE", "qwen3")   # qwen3 | sovits | chattts
 TTS_ENGINE_FILE = Path(_env("TTS_ENGINE_FILE", str(ROOT / ".cache" / "tts_engine.json")))
 SOVITS_ROOT = Path(_env("SOVITS_ROOT", str(ROOT / "GPT-SoVITS")))
 SOVITS_PYTHON = Path(_env("SOVITS_PYTHON", str(SOVITS_ROOT / ".venv" / "Scripts" / "python.exe")))
@@ -186,6 +187,194 @@ SOVITS_TIMEOUT = int(_env("SOVITS_TIMEOUT", "1800"))
 # 实测：164 字峰值 7787MiB（余 405MiB）为已验证上限附近，200 字峰值 8013MiB（余 179MiB）不安全；
 # 适配器切块上限收紧到 170 字，与 GPT_SEG_MAX=150 的安全区间一致，超限按标点切块、保留原文。
 SOVITS_MAX_CHARS = int(_env("SOVITS_MAX_CHARS", "170"))
+# ChatTTS（本地 ChatTTS-ui 服务，固定端口 9966；PyTorch 路径，不用 TensorRT）
+CHATTTS_ROOT = Path(_env("CHATTTS_ROOT", str(ROOT / "vendor" / "ChatTTS-ui")))
+CHATTTS_PYTHON = Path(_env("CHATTTS_PYTHON", str(CHATTTS_ROOT / ".venv" / "Scripts" / "python.exe")))
+CHATTTS_APP_PY = Path(_env("CHATTTS_APP_PY", str(CHATTTS_ROOT / "app.py")))
+CHATTTS_MODEL_DIR = Path(_env("CHATTTS_MODEL_DIR", str(CHATTTS_ROOT)))
+CHATTTS_SPEAKER_DIR = Path(_env("CHATTTS_SPEAKER_DIR", str(CHATTTS_ROOT / "speaker")))
+# 本地 ChatTTS 音色库总表（仅本地 .cache，不进 git）：编号/性别/年龄/风格/评分 + emb_data 向量
+CHATTTS_VOICE_CATALOG = Path(_env("CHATTTS_VOICE_CATALOG", str(ROOT / ".cache" / "chattts_speaker_evaluation_results.csv")))
+CHATTTS_BASE_URL = _env("CHATTTS_BASE_URL", "http://127.0.0.1:9966")
+CHATTTS_TEMPERATURE = float(_env("CHATTTS_TEMPERATURE", "0.3"))
+CHATTTS_TOP_P = float(_env("CHATTTS_TOP_P", "0.7"))
+CHATTTS_TOP_K = int(_env("CHATTTS_TOP_K", "20"))
+CHATTTS_SPEED = int(_env("CHATTTS_SPEED", "5"))
+# 小说正文必须原样朗读：默认跳过 refine_text（避免模型改写/增补原文）
+CHATTTS_SKIP_REFINE = _env("CHATTTS_SKIP_REFINE", "1") == "1"
+CHATTTS_REFINE_MAX_NEW_TOKEN = int(_env("CHATTTS_REFINE_MAX_NEW_TOKEN", "384"))
+CHATTTS_INFER_MAX_NEW_TOKEN = int(_env("CHATTTS_INFER_MAX_NEW_TOKEN", "2048"))
+CHATTTS_MAX_CHARS = int(_env("CHATTTS_MAX_CHARS", "160"))
+CHATTTS_START_TIMEOUT = int(_env("CHATTTS_START_TIMEOUT", "300"))
+CHATTTS_TIMEOUT = int(_env("CHATTTS_TIMEOUT", "1800"))
+CHATTTS_VOICE_PREFIX = "ChatTTS:"
+CHATTTS_VOICE_DEFAULT_SEED = _env("CHATTTS_VOICE", "2222")
+CHATTTS_FALLBACK_SEEDS = ("2222", "7869", "6653", "4099", "5099")
+
+# ---------------- ChatTTS 原生参数（内核 infer + ChatTTS-ui /tts 透传）----------------
+# 默认值即当前正式合成配置：temperature/top_p/top_k/speed/skip_refine 等来自上面的环境变量初值，
+# 新增项按 ChatTTS 内核 core.py 的默认值取值；独立页「保存为正式合成配置」写入 CHATTTS_FORMAL_FILE，
+# 正式合成、找种子、随机音色任务统一读取 chattts_formal_params()，保证筛选与生产条件一致。
+CHATTTS_FORMAL_FILE = Path(_env("CHATTTS_FORMAL_FILE", str(ROOT / ".cache" / "chattts_formal.json")))
+CHATTTS_DEFAULTS = {
+    # 文本预处理与规范化
+    "preprocess": 1,
+    "do_text_normalization": 0,
+    "do_homophone_replacement": 1,
+    "lang": "",
+    # 切分与解码
+    "split_text": 1,
+    "max_split_batch": 4,
+    "use_decoder": 1,
+    "is_stream": 0,
+    "stream_batch": 24,
+    "stream_speed": 12000,
+    "pass_first_n_batches": 2,
+    # 语音生成采样（params_infer_code）
+    "temperature": CHATTTS_TEMPERATURE,
+    "top_p": CHATTTS_TOP_P,
+    "top_k": CHATTTS_TOP_K,
+    "repetition_penalty": 1.05,
+    "speed": CHATTTS_SPEED,
+    "infer_max_new_token": CHATTTS_INFER_MAX_NEW_TOKEN,
+    "infer_min_new_token": 0,
+    # 文本优化阶段（params_refine_text，skip_refine=0 时生效）
+    "skip_refine": 1 if CHATTTS_SKIP_REFINE else 0,
+    "refine_prompt": "",
+    "refine_temperature": 0.7,
+    "refine_top_p": 0.7,
+    "refine_top_k": 20,
+    "refine_repetition_penalty": 1.0,
+    "refine_max_new_token": CHATTTS_REFINE_MAX_NEW_TOKEN,
+    "refine_min_new_token": 0,
+}
+CHATTTS_BOUNDS = {
+    "preprocess": (0, 1),
+    "do_text_normalization": (0, 1),
+    "do_homophone_replacement": (0, 1),
+    "split_text": (0, 1),
+    "max_split_batch": (1, 64),
+    "use_decoder": (0, 1),
+    "is_stream": (0, 1),
+    "stream_batch": (1, 200),
+    "stream_speed": (1000, 100000),
+    "pass_first_n_batches": (0, 50),
+    "temperature": (0.05, 2.0),
+    "top_p": (0.05, 1.0),
+    "top_k": (1, 200),
+    "repetition_penalty": (1.0, 5.0),
+    "speed": (1, 9),
+    "infer_max_new_token": (64, 8192),
+    "infer_min_new_token": (0, 2048),
+    "skip_refine": (0, 1),
+    "refine_temperature": (0.05, 2.0),
+    "refine_top_p": (0.05, 1.0),
+    "refine_top_k": (1, 200),
+    "refine_repetition_penalty": (1.0, 5.0),
+    "refine_max_new_token": (16, 8192),
+    "refine_min_new_token": (0, 2048),
+}
+CHATTTS_INT_KEYS = {
+    "preprocess", "do_text_normalization", "do_homophone_replacement", "split_text",
+    "max_split_batch", "use_decoder", "is_stream", "stream_batch", "stream_speed",
+    "pass_first_n_batches", "top_k", "speed", "infer_max_new_token", "infer_min_new_token",
+    "skip_refine", "refine_top_k", "refine_max_new_token", "refine_min_new_token",
+}
+CHATTTS_FLOAT_KEYS = {"temperature", "top_p", "repetition_penalty",
+                      "refine_temperature", "refine_top_p", "refine_repetition_penalty"}
+CHATTTS_STR_KEYS = {"lang", "refine_prompt"}
+
+
+def _coerce_chattts_value(key: str, value):
+    """单参数类型与范围校验：合法返回值，非法抛 ValueError（中文原因）。"""
+    if key == "lang":
+        s = str(value).strip().lower()
+        if s not in ("", "zh", "en"):
+            raise ValueError("参数 lang 只能是空（自动）、zh 或 en")
+        return s
+    if key == "refine_prompt":
+        s = str(value).strip()
+        if len(s) > 300:
+            raise ValueError("参数 refine_prompt 不能超过 300 个字符")
+        return s
+    lo, hi = CHATTTS_BOUNDS[key]
+    try:
+        if key in CHATTTS_INT_KEYS:
+            if isinstance(value, bool):
+                num = int(value)
+            else:
+                f = float(value)
+                if not f.is_integer():
+                    raise ValueError(f"参数 {key} 必须是整数")
+                num = int(f)
+        else:
+            num = float(value)
+    except (TypeError, ValueError) as e:
+        if isinstance(e, ValueError) and "必须是整数" in str(e):
+            raise
+        raise ValueError(f"参数 {key} 必须是数字")
+    if not (lo <= num <= hi):
+        raise ValueError(f"参数 {key}={num} 超出允许范围 {lo}~{hi}")
+    return num
+
+
+def chattts_formal_params() -> dict:
+    """当前正式合成生效的 ChatTTS 参数：.env/默认初值 + .cache/chattts_formal.json 覆盖。"""
+    out = dict(CHATTTS_DEFAULTS)
+    try:
+        if CHATTTS_FORMAL_FILE.is_file():
+            saved = json.loads(CHATTTS_FORMAL_FILE.read_text(encoding="utf-8"))
+            if isinstance(saved, dict) and isinstance(saved.get("params"), dict):
+                saved = saved["params"]
+            if isinstance(saved, dict):
+                for k in CHATTTS_DEFAULTS:
+                    if k in saved and saved[k] is not None:
+                        try:
+                            out[k] = _coerce_chattts_value(k, saved[k])
+                        except ValueError:
+                            pass  # 文件被手改坏时该键回落默认值，不影响启动
+    except (OSError, json.JSONDecodeError):
+        pass
+    return out
+
+
+def normalize_chattts_params(raw: dict | None, base: dict | None = None, strict: bool = True) -> dict:
+    """把外部传入的参数合并到 base（默认当前正式配置）上并逐项校验。"""
+    p = dict(base if base is not None else chattts_formal_params())
+    if not raw:
+        return p
+    for k, v in dict(raw).items():
+        if k not in CHATTTS_DEFAULTS:
+            if strict and v is not None and v != "":
+                raise ValueError(f"ChatTTS 不认识的参数: {k}")
+            continue
+        if v is None:
+            continue
+        # 字符串参数（lang / refine_prompt）允许显式传空：空是合法取值（自动 / 清空提示词）
+        if v == "" and k not in CHATTTS_STR_KEYS:
+            continue
+        p[k] = _coerce_chattts_value(k, v)
+    return p
+
+
+def save_chattts_formal_params(raw: dict) -> dict:
+    """保存独立页确认的正式合成配置（先合并当前正式配置，再原子写盘）。"""
+    merged = normalize_chattts_params(raw, strict=True)
+    payload = {"updated_at": time.strftime("%Y-%m-%d %H:%M:%S"), "params": merged}
+    CHATTTS_FORMAL_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CHATTTS_FORMAL_FILE.with_name(CHATTTS_FORMAL_FILE.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, CHATTTS_FORMAL_FILE)
+    return merged
+
+
+def reset_chattts_formal_params() -> dict:
+    """删除独立页保存的正式配置，回到 .env/默认初值。"""
+    try:
+        CHATTTS_FORMAL_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return dict(CHATTTS_DEFAULTS)
 # 首请求后非 PyTorch 工作区/驱动缓存（cuFFT 计划等）只有进程退出才归还；空闲超过该秒数自动停 TTS 释放整块显存（0=关闭）。
 TTS_IDLE_STOP_SEC = int(_env("TTS_IDLE_STOP_SEC", "300"))
 # GPT 专用模式：纯程序确定性切段（清洗→句子识别→切段→校验，不调用模型），逐段交 GPT-SoVITS 合成
@@ -291,15 +480,115 @@ def clone_voice_aliases() -> dict[str, str]:
     return out
 
 
+def _chattts_voice_files() -> list[str]:
+    """ChatTTS 音色即 speaker 目录下的预训练说话人向量（.csv/.pt），缺失时退回内置数字种子。"""
+    names: set[str] = set()
+    try:
+        if CHATTTS_SPEAKER_DIR.is_dir():
+            for p in CHATTTS_SPEAKER_DIR.iterdir():
+                # 跳过音色库批量试听用的临时向量文件（_vlpreview_*），避免试听期间出现在音色下拉里
+                if p.is_file() and p.suffix.lower() in (".csv", ".pt") and not p.stem.startswith("_vlpreview_"):
+                    names.add(p.stem)
+    except OSError:
+        pass
+    if not names:
+        names.update(CHATTTS_FALLBACK_SEEDS)
+    return sorted(names, key=lambda s: (0, int(s)) if s.isdigit() else (1, s))
+
+
+def _chattts_voice_group_key(name: str) -> str:
+    """同号音色的归并键：把一个带描述后缀的副本（1506_青年女声_温柔）与纯数字向量（1506）归为一组；
+    非数字前缀的文件保持独立，避免误并。"""
+    head = name
+    for sep in ("_", "-", " "):
+        if sep in head:
+            head = head.split(sep, 1)[0]
+    return head if head.isdigit() else name
+
+
+def _chattts_name_sort_key(name: str) -> tuple:
+    key = _chattts_voice_group_key(name)
+    return (0, int(key)) if key.isdigit() else (1, key)
+
+
+def chattts_voice_options() -> list[dict]:
+    """网页下拉与适配器 voices() 共用；音色 id 带 ChatTTS: 前缀，避免与 Qwen3/样本克隆音色混淆。
+
+    同号多文件（例如用户另存了一份 1506_青年女声_温柔.csv，原 1506.csv 仍在）合并成一条：
+    id 仍是 ChatTTS:<纯数字>（兼容历史 voice.json 与按音色计算的合成缓存），label 取带描述后缀
+    的文件名，界面直接显示「ChatTTS 音色 1506_青年女声_温柔」而不是「ChatTTS 音色 1506」。
+    """
+    groups: dict[str, list[str]] = {}
+    for name in _chattts_voice_files():
+        groups.setdefault(_chattts_voice_group_key(name), []).append(name)
+    out = []
+    for members in sorted(groups.values(), key=lambda ms: _chattts_name_sort_key(ms[0])):
+        pure = [n for n in members if n.isdigit()]
+        id_name = pure[0] if pure else members[0]
+        described = [n for n in members if not n.isdigit()]
+        label_name = max(described, key=len) if described else id_name
+        out.append({"id": CHATTTS_VOICE_PREFIX + id_name,
+                    "label": f"ChatTTS 音色 {label_name}", "gender": ""})
+    return out
+
+
+def is_chattts_voice(voice: str) -> bool:
+    return isinstance(voice, str) and voice.startswith(CHATTTS_VOICE_PREFIX)
+
+
+def chattts_voice_raw(voice: str) -> str:
+    """适配器发给 ChatTTS-ui /tts 的 voice 参数（去掉内部前缀）。"""
+    if not is_chattts_voice(voice):
+        return ""
+    return voice[len(CHATTTS_VOICE_PREFIX):]
+
+
+def chattts_voice_map() -> dict[str, tuple[str, str]]:
+    return {o["id"]: (o["label"], o["gender"]) for o in chattts_voice_options()}
+
+
+def default_chattts_voice() -> str:
+    opts = chattts_voice_options()
+    want = CHATTTS_VOICE_PREFIX + CHATTTS_VOICE_DEFAULT_SEED
+    ids = [o["id"] for o in opts]
+    if want in ids:
+        return want
+    return ids[0] if ids else ""
+
+
+def default_voice_for_engine(engine: str | None = None) -> str:
+    """当前引擎的默认书级音色；切换引擎时书里旧引擎音色不兼容，自动回退到本引擎默认值。"""
+    eng = engine or tts_engine()
+    if eng == "sovits":
+        return default_clone_voice()
+    if eng == "chattts":
+        return default_chattts_voice()
+    return VOICE_DEFAULT if VOICE_DEFAULT in QWEN3_SPEAKERS else "Serena"
+
+
 def valid_book_voice(voice: str) -> str:
-    """校验并归一化书级音色：预置音色 / 样本目录现存音频 / 旧固定 id 别名；无效返回空串。"""
+    """校验并归一化书级音色：预置音色 / 样本目录现存音频 / ChatTTS 音色 / 旧固定 id 别名；无效返回空串。"""
     if not isinstance(voice, str) or not voice:
         return ""
     if voice in QWEN3_SPEAKERS:
         return voice
+    if is_chattts_voice(voice):
+        return voice if voice in chattts_voice_map() else ""
     if is_clone_voice(voice):
         return voice if voice in clone_voice_map() else ""
     return clone_voice_aliases().get(voice, "")
+
+
+def voice_valid_for_engine(voice: str, engine: str | None = None) -> bool:
+    """该音色是否属于当前引擎（防止切换引擎后沿用到不兼容的旧音色导致合成报错）。"""
+    if not voice:
+        return False
+    eng = engine or tts_engine()
+    if eng == "sovits":
+        return bool(is_clone_voice(voice) and voice in clone_voice_map())
+    if eng == "chattts":
+        return bool(is_chattts_voice(voice) and voice in chattts_voice_map())
+    return voice in QWEN3_SPEAKERS
 
 
 def default_clone_voice() -> str:
@@ -316,17 +605,17 @@ def tts_engine() -> str:
     try:
         import json
         v = json.loads(TTS_ENGINE_FILE.read_text(encoding="utf-8")).get("engine")
-        if v in ("qwen3", "sovits"):
+        if v in ("qwen3", "sovits", "chattts"):
             return v
     except Exception:
         pass
-    return TTS_ENGINE if TTS_ENGINE in ("qwen3", "sovits") else "qwen3"
+    return TTS_ENGINE if TTS_ENGINE in ("qwen3", "sovits", "chattts") else "qwen3"
 
 
 def set_tts_engine(engine: str) -> str:
     """持久化网页切换的引擎选择，供后续进程沿用。"""
     import json
-    if engine not in ("qwen3", "sovits"):
+    if engine not in ("qwen3", "sovits", "chattts"):
         raise ValueError(f"未知 TTS 引擎: {engine}")
     TTS_ENGINE_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = TTS_ENGINE_FILE.with_suffix(".json.tmp")

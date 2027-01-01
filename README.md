@@ -44,6 +44,17 @@ TXT/EPUB/CHM → 按章分块（250~800 字）→ 35B 逐块标情绪（只输�
 
 > 跑批量任务和直接朗读共用 8G 显存 / 语音服务：任务运行时【开始朗读】会被禁用，点批量按钮会先停掉正在进行的朗读。
 
+## ChatTTS 功能独立页（`/chattts`，2027-01-01）
+
+顶栏「ChatTTS 功能」进入，独立于书目，单条试听 + 参数调试 + 保存预置音色 / 正式配置：
+
+- **原生参数全部接入**：ChatTTS 内核 `infer` 与 ChatTTS-ui `/tts` 层 26 个参数都能在页面上调，逐项带中文名、默认值、范围、实际作用说明：文本预处理（`preprocess`、`do_text_normalization`、`do_homophone_replacement`、`lang`）、切分与解码（`split_text`、`max_split_batch`、`use_decoder`、`is_stream`、`stream_batch`、`stream_speed`、`pass_first_n_batches`）、语音生成采样（`temperature`、`top_p`、`top_k`、`repetition_penalty`、`speed`、`infer_max_new_token`、`infer_min_new_token`）、文本优化阶段（`skip_refine`、`refine_prompt` 含 `[oral_x][laugh_x][break_x]` 标签、`refine_temperature`、`refine_top_p`、`refine_top_k`、`refine_repetition_penalty`、`refine_max_new_token`、`refine_min_new_token`）。
+- **其它原生能力**：文本内标记 `[laugh]` / `[uv_break]` / `[lbreak]` 一键插入；`refine_text_only` 文本优化预览；`chat.interrupt()` 中止当前合成；随机候选号采样与「保存为预置音色」（写 `speaker/<号>.csv`，不写盘试听）；`text_seed` 可填可随机。
+- **正式合成配置**：页面上「保存为正式合成配置」原子写 `.cache/chattts_formal.json`；`app/config.py` 的 `chattts_formal_params()` 是正式合成的唯一来源，`ChatTTSAdapter` 与 `/api/overview` 的 `chattts_config` 读这一份；「清除已保存的正式配置」恢复 `.env` 初值。默认参数与改造前正式合成一致（`skip_refine=1`），不自动提交或推送。
+- **快速找种子页（找种子 / 随机音色探索）**：顶部子页签切换两个工作区，每个都是「左侧固定设置栏 + 右侧结果区」各自独立滚动，结果区多列卡片网格，100 条也不用整页长滚；试听/候选设置与 26 项 ChatTTS 参数可自由调整（常用 6 项直显，其余 20 项折叠在高级参数里），默认值取当前正式合成配置；本批参数只进本批任务（`job.params` 快照），不影响正式配置。试听后满意点「保存为正式合成配置」写入 `.cache/chattts_formal.json`，正式合成与后续任务默认读这份。
+- **未接入项页面明示**：`sample_audio_speaker`（参考音频编码说话人）、`load()` 加载期开关、真流式回传、`.pt` 向量、批量随机音色+样板打分（用已有「随机音色探索」面板）。
+- **文件**：`app/chatlab.py`（参数表/校验/合成/预览/中止/候选号/保存/历史，`work/chatlab/` 仅本地）、`app/server.py`（`/chattts` 与 `/api/chattts/lab*`，独立页纳入看门狗心跳与 TTS 活跃计数）、`app/static/chattts.html|js|css`、`vendor/ChatTTS-ui/app.py`（`/tts` 透传全部参数 + `POST /interrupt` + `POST /refine_text` + 响应头 `X-Elapsed-Sec`/`X-Audio-Duration-Sec`，缺省值保持原行为；vendor 在 `.gitignore` 内只本地生效）。
+
 ## 目录
 
 ```
@@ -145,6 +156,12 @@ I:\novel_reader_lite\
 | GET | `/api/logs?lines=300&level=all` | 当前启动的统一日志尾部（最新在上，引擎来源行展示时中文化） |
 | GET/POST | `/api/logs/switches` | 日志分类开关：读/改各类日志开关，立即生效并持久化到 `.cache\log_switches.json` |
 | GET | `/api/book/{bid}/output/{m4b\|mp3}` | 下载成品 |
+| GET | `/chattts` | ChatTTS 功能独立页（不依赖书目） |
+| GET | `/api/chattts/lab` | 独立页元信息：参数说明表、当前正式配置、预置音色、历史记录、服务状态 |
+| POST | `/api/chattts/lab/synth`、`/refine`、`/interrupt` | 单条试听合成 / 文本优化预览（refine_text_only）/ 中止当前合成（chat.interrupt） |
+| POST | `/api/chattts/lab/random-voice`、`/save-voice` | 生成空闲随机候选号 / 保存为 `speaker/<号>.csv` 预置音色 |
+| POST | `/api/chattts/lab/formal`、`/formal/reset` | 保存/清除正式合成配置（`.cache/chattts_formal.json`） |
+| GET | `/api/chattts/lab/audio/{fname}` | 独立页试听音频（`work/chatlab/audio`） |
 
 ## 日志管理（`logs\`）
 

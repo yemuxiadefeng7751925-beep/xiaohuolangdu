@@ -4,10 +4,12 @@
 - 清洗层只删除明确的章首标题、作者/来源行、推广语/站点广告、页眉页脚和乱码行，
   保留小说正文、对白和原始措辞；每条删除都记录行号、命中规则和原文片段。
 - 句子识别层只记录完整句与自然停顿位置，不改写、不规范化标点。
-- 切段层先保留自然段并组合相邻完整句；完整句短段允许独立成段；
-  只有超过 GPT_SEG_MAX 的完整句才按逗号、顿号、分号等自然停顿拆，
-  没有可用自然停顿或单个分句超限时才做均衡硬切。
-- 校验层检查每段长度、切点合法性，以及所有段拼接后与清洗后正文逐字一致；
+- 切段层先保留自然段并组合相邻完整句；完整句短段允许独立成段；纯标点句并入相邻
+  有正文的完整句，不丢弃文本；只有超过 GPT_SEG_MAX 的完整句才按逗号、顿号、分号等
+  自然停顿拆，单个停顿单元超限、无可用自然停顿或停顿切法会产生低于下限的碎片时
+  才均衡硬切（硬切切点优先靠拢右引号/右括号收尾或词间空白）。
+- 校验层检查每段长度、切点合法性（超长句无标点切点仅在切点所在停顿单元超限或
+  该句无法按停顿切成合法长度段时放行），以及所有段拼接后与清洗后正文逐字一致；
   任何校验失败抛 SegValidationError，调用方必须停止任务，不得带病继续。
 """
 from __future__ import annotations
@@ -16,6 +18,7 @@ import hashlib
 import math
 import re
 import unicodedata
+from array import array
 from dataclasses import dataclass
 
 from . import config
@@ -337,32 +340,62 @@ def identify_sentences(paragraph: str) -> list[SentenceInfo]:
 
 
 # ---------------- 切段层 ----------------
-def _hard_parts(s: str, hi: int) -> list[str]:
-    """均衡硬切：按非空白字符数均分为不超过 hi 的最少段数；保留切片内原始空白。"""
+def _hard_parts(s: str, hi: int, lo: int = 0) -> list[str]:
+    """均衡硬切：按非空白字符数均分为不超过 hi 的最少段数；保留切片内原始空白。
+    切点优先在均分位附近，并优先落在右引号/右括号收尾或空白边界，避免劈开对白和英文词。"""
     total = _nlen(s)
     if total <= hi:
         return [s]
     pos = [i for i, ch in enumerate(s) if not ch.isspace()]
     m = max(2, math.ceil(total / hi))
-    parts: list[str] = []
-    prev = 0
+    # 特征切点（非空白序号 -> 优先级）：0=右引号/右括号收尾，1=词间空白
+    pref: dict[int, int] = {}
+    for oi in range(1, total):
+        ci, cj = pos[oi - 1], pos[oi]
+        if s[ci] in _CLOSE_PUNCT and s[cj] not in _CLOSE_PUNCT:
+            pref.setdefault(oi, 0)
+        elif cj > ci + 1:
+            pref.setdefault(oi, 1)
+    cuts: list[int] = [0]
+    prev_t = 0
     for k in range(1, m):
-        cut_pos = pos[min(total - 1, max(1, round(k * total / m)) - 1)] + 1
-        piece = s[prev:cut_pos]
+        ideal = k * total / m
+        rem = m - k
+        lo_t = max(prev_t + 1, total - rem * hi)
+        hi_t = min(prev_t + hi, total - rem)
+        if lo > 0:
+            lo2 = max(prev_t + lo, total - rem * hi)
+            hi2 = min(prev_t + hi, total - rem * lo)
+            if lo2 <= hi2:
+                lo_t, hi_t = lo2, hi2
+        target = min(max(int(round(ideal)), lo_t), hi_t)
+        window = max(2, int(round(total / m * 0.3)))
+        best = None
+        for t, pr in pref.items():
+            if lo_t <= t <= hi_t and abs(t - ideal) <= window:
+                score = (pr, abs(t - ideal))
+                if best is None or score < best:
+                    best = score
+                    target = t
+        cuts.append(target)
+        prev_t = target
+    cuts.append(total)
+    parts: list[str] = []
+    prev_ci = 0
+    for b in cuts[1:]:
+        cut_pos = pos[b - 1] + 1
+        piece = s[prev_ci:cut_pos]
         if piece.strip():
             parts.append(piece)
-        prev = cut_pos
-    tail = s[prev:]
-    if tail.strip():
-        parts.append(tail)
+        prev_ci = cut_pos
     if _nws("".join(parts)) != _nws(s):
         raise SegValidationError("均衡硬切结果与原文不一致")
     return parts
 
 
-def _partition_atoms(atoms: list[str], hi: int, lo: int) -> list[str]:
-    """把长句的自然停顿原子组合成不超过 hi 的段：段数最少，其次长度均衡；
-    优先满足每段不短于 lo，无法满足时取低于下限段数最少的方案。"""
+def _partition_atoms(atoms: list[str], hi: int, lo: int) -> list[str] | None:
+    """把长句的自然停顿原子组合成不超过 hi、且每段不短于 lo 的段：段数最少，其次长度均衡。
+    不存在满足长度约束的停顿分法时返回 None，由调用方整句均衡硬切（不输出低于下限的碎片）。"""
     n = len(atoms)
     if n == 0:
         return []
@@ -370,59 +403,70 @@ def _partition_atoms(atoms: list[str], hi: int, lo: int) -> list[str]:
     total = sum(lens)
     if total <= hi:
         return ["".join(atoms).strip()]
-    min_groups = max(2, math.ceil(total / hi))
-    best: tuple[tuple[int, float], list[str]] | None = None
+    if max(lens) > hi:
+        return None
+    INF_G = n + 1
+    # 最少段数 DP：每段非空白长度必须落在 [lo, hi]
+    min_dp = [INF_G] * (n + 1)
+    min_dp[0] = 0
+    for i in range(1, n + 1):
+        length = 0
+        for j in range(i - 1, -1, -1):
+            length += lens[j]
+            if length > hi:
+                break
+            if length < lo:
+                continue
+            if min_dp[j] + 1 < min_dp[i]:
+                min_dp[i] = min_dp[j] + 1
+    if min_dp[n] >= INF_G:
+        return None
+    groups = min_dp[n]
+    target = total / groups
     INF = float("inf")
-    max_groups = min(n, min_groups + 4)
-    for groups in range(min_groups, max_groups + 1):
-        target = total / groups
-        dp = [[INF] * (n + 1) for _ in range(groups + 1)]
-        prev = [[-1] * (n + 1) for _ in range(groups + 1)]
-        short_dp = [[10 ** 9] * (n + 1) for _ in range(groups + 1)]
-        dp[0][0] = 0.0
-        short_dp[0][0] = 0
-        for k in range(1, groups + 1):
-            for i in range(1, n + 1):
-                length = 0
-                for j in range(i - 1, -1, -1):
-                    length += lens[j]
-                    if length > hi:
-                        break
-                    if j > 0 and dp[k - 1][j] == INF:
-                        continue
-                    if j == 0 and k != 1:
-                        continue
-                    if k == groups and i != n:
-                        continue
-                    short = 1 if length < lo else 0
-                    cost = dp[k - 1][j] + (length - target) ** 2
-                    shorts = short_dp[k - 1][j] + short
-                    if (shorts, cost) < (short_dp[k][i], dp[k][i]):
-                        short_dp[k][i] = shorts
-                        dp[k][i] = cost
-                        prev[k][i] = j
-        if dp[groups][n] == INF:
-            continue
-        parts: list[str] = []
-        i = n
-        for k in range(groups, 0, -1):
-            j = prev[k][i]
-            parts.append("".join(atoms[j:i]).strip())
-            i = j
-        parts.reverse()
-        score = (short_dp[groups][n], dp[groups][n])
-        if best is None or score < best[0]:
-            best = (score, parts)
-        if short_dp[groups][n] == 0:
-            break
-    if best is not None:
-        return best[1]
-    return _hard_parts("".join(atoms), hi)
+    # 代价只需上一行滚动；前驱矩阵用 int 数组压缩，避免超长句 n/groups 很大时内存暴涨
+    prev = [array("i", [-1]) * (n + 1) for _ in range(groups + 1)]
+    dp_prev = [INF] * (n + 1)
+    dp_prev[0] = 0.0
+    for k in range(1, groups + 1):
+        dp_cur = [INF] * (n + 1)
+        prev_row = prev[k]
+        i_range = (n,) if k == groups else range(1, n + 1)
+        for i in i_range:
+            length = 0
+            best_cost = INF
+            best_j = -1
+            for j in range(i - 1, -1, -1):
+                length += lens[j]
+                if length > hi:
+                    break
+                if length < lo:
+                    continue
+                base = dp_prev[j]
+                if base == INF:
+                    continue
+                cost = base + (length - target) ** 2
+                if cost < best_cost:
+                    best_cost = cost
+                    best_j = j
+            dp_cur[i] = best_cost
+            prev_row[i] = best_j
+        dp_prev = dp_cur
+    if dp_prev[n] == INF:
+        return None
+    parts: list[str] = []
+    i = n
+    for k in range(groups, 0, -1):
+        j = prev[k][i]
+        parts.append("".join(atoms[j:i]).strip())
+        i = j
+    parts.reverse()
+    return parts
 
 
 def split_long_sentence(sentence: str, hi: int, lo: int) -> list[str]:
     """拆分超过 hi 字的完整句：优先自然停顿标点，只有单个停顿单元超限或
-    没有可用自然停顿时才在该单元/整句上均衡硬切。"""
+    没有可用自然停顿（或停顿切法会产生低于下限的碎片）时才在该单元/整句上均衡硬切。"""
     s = (sentence or "").strip()
     if _nlen(s) <= hi:
         return [s] if s else []
@@ -434,20 +478,52 @@ def split_long_sentence(sentence: str, hi: int, lo: int) -> list[str]:
         if not piece.strip():
             continue
         if _nlen(piece) > hi:
-            atoms.extend(_hard_parts(piece, hi))
+            atoms.extend(_hard_parts(piece, hi, lo))
         else:
             atoms.append(piece)
     if not atoms:
         return []
     parts = _partition_atoms(atoms, hi, lo)
+    if parts is None:
+        # 停顿分法无法满足每段不短于 lo：整句均衡硬切（段数最少、长度均衡、全部 ≥lo）
+        parts = _hard_parts(s, hi, lo)
     if _nws("".join(parts)) != _nws(s):
         raise SegValidationError("长句拆分结果与原文不一致")
     return parts
 
 
+def _attach_pure_punct_sentences(para: str, sents: list[SentenceInfo]) -> list[SentenceInfo]:
+    """纯标点/符号句不单独成段：作为前缀并入紧随其后的完整句；段末的并入前句末尾。
+    所有区间保持连续覆盖原文，不丢弃任何标点。"""
+    grouped: list[list[int]] = []
+    pending: list[int] | None = None
+    for sent in sents:
+        if not _canon_content(sent.text):
+            if pending is None:
+                pending = [sent.start, sent.end]
+            else:
+                pending[1] = sent.end
+            continue
+        start = pending[0] if pending is not None else sent.start
+        pending = None
+        grouped.append([start, sent.end])
+    if pending is not None:
+        if not grouped:
+            raise SegValidationError("自然段只有标点或符号，没有可朗读正文")
+        grouped[-1][1] = pending[1]
+    out: list[SentenceInfo] = []
+    for a, b in grouped:
+        text = para[a:b].strip()
+        n = _nlen(text)
+        if not n:
+            continue
+        out.append(SentenceInfo(a, b, text, n, natural_pause_cuts(para, a, b)))
+    return out
+
+
 def _merge_pure_punct_spans(para: str, spans: list[tuple[int, int]], hi: int) -> list[tuple[int, int]]:
-    """纯标点/符号句不能单独成段：并入相邻完整句（优先前一段，其次后一段）。
-    直接并入会超上限时，把前一段的最后一个完整句与纯标点一起组成新段，保持每段不超限。"""
+    """兜底：拆分长句后若仍出现纯标点/符号片段，并入相邻段且保证不超上限；
+    并入后超上限时把相邻段里的完整句拆出与它组成新段；实在无法并入则报错，不丢弃也不输出超限段。"""
     i = 0
     while i < len(spans):
         a, b = spans[i]
@@ -462,27 +538,30 @@ def _merge_pure_punct_spans(para: str, spans: list[tuple[int, int]], hi: int) ->
             spans[i + 1] = (a, spans[i + 1][1])
             del spans[i]
             continue
+        merged = False
         if i > 0:
             pa, pb = spans[i - 1]
             sub = sentence_spans(para[pa:pb])
             if len(sub) > 1:
                 cut = pa + sub[-1][0]
-                spans[i - 1] = (pa, cut)
-                spans[i] = (cut, b)
-                i += 1
-                continue
-            spans[i - 1] = (pa, b)
-        elif i + 1 < len(spans):
+                if _nlen(para[cut:b]) <= hi:
+                    spans[i - 1] = (pa, cut)
+                    spans[i] = (cut, b)
+                    i += 1
+                    merged = True
+        if not merged and i + 1 < len(spans):
             na, nb = spans[i + 1]
             sub = sentence_spans(para[na:nb])
             if len(sub) > 1:
                 cut = na + sub[1][0]
-                spans[i] = (a, cut)
-                spans[i + 1] = (cut, nb)
-                i += 1
-                continue
-            spans[i + 1] = (a, nb)
-        del spans[i]
+                if _nlen(para[a:cut]) <= hi:
+                    spans[i] = (a, cut)
+                    spans[i + 1] = (cut, nb)
+                    i += 1
+                    merged = True
+        if not merged:
+            raise SegValidationError(
+                f"纯标点片段 {para[a:b][:20]!r} 无法并入相邻段且不超上限 {hi} 字")
     return spans
 
 
@@ -494,7 +573,7 @@ def segment_text(text: str, hi: int | None = None, lo: int | None = None) -> lis
     segments: list[str] = []
     paras = merge_continuation_lines(re.split(r"\n+", text or ""))
     for para in paras:
-        sents = identify_sentences(para)
+        sents = _attach_pure_punct_sentences(para, identify_sentences(para))
         spans: list[tuple[int, int]] = []
         buf_start: int | None = None
         buf_end = 0
@@ -537,16 +616,41 @@ def segment_text(text: str, hi: int | None = None, lo: int | None = None) -> lis
 
 
 # ---------------- 校验层 ----------------
-def _sentence_has_usable_pause(s: str, ss: int, se: int, hi: int, lo: int) -> bool:
-    for i in range(ss, se):
-        cut = _pause_cut_at(s, i)
-        if cut is None or cut >= se:
-            continue
-        left = _nlen(s[ss:cut])
-        right = _nlen(s[cut:se])
-        if lo <= left <= hi and right >= lo:
-            return True
-    return False
+def _cut_in_overlong_clause(s: str, ss: int, se: int, cut: int, hi: int) -> bool:
+    """切点是否落在超过 hi 字的无停顿单元内（相邻自然停顿之间）。
+    切段层只在单个停顿单元本身超过 hi 字时才均衡硬切；
+    停顿单元不超过 hi 时的无标点切点属于非法硬切，必须拒绝。"""
+    a, b = ss, se
+    for c in natural_pause_cuts(s, ss, se):
+        if c < cut:
+            a = c
+        else:
+            b = c
+            break
+    return _nlen(s[a:b]) > hi
+
+
+def _pause_partition_feasible(s: str, ss: int, se: int, hi: int, lo: int) -> bool:
+    """该完整句只按自然停顿切分时，能否切成每段非空白长度都在 [lo, hi] 的合法段。"""
+    bounds = [ss] + natural_pause_cuts(s, ss, se) + [se]
+    lens = [_nlen(s[a:b]) for a, b in zip(bounds, bounds[1:])]
+    n = len(lens)
+    if not n:
+        return False
+    INF = n + 1
+    dp = [INF] * (n + 1)
+    dp[0] = 0
+    for i in range(1, n + 1):
+        length = 0
+        for j in range(i - 1, -1, -1):
+            length += lens[j]
+            if length > hi:
+                break
+            if length < lo:
+                continue
+            if dp[j] + 1 < dp[i]:
+                dp[i] = dp[j] + 1
+    return dp[n] < INF
 
 
 def _span_sentence_info(s: str, spans: list[tuple[int, int]], pos: int) -> tuple[int, int, int]:
@@ -622,17 +726,23 @@ def validate_segments(cleaned_text: str, segments: list[str], hi: int | None = N
             f"切段拼接后与清洗正文不一致（第 {pos + 1} 个字符附近，"
             f"原文 {len(expected)} 字 / 切段 {len(joined)} 字）")
 
-    # 逐段在清洗正文中定位，校验切点落在合法位置
+    # 逐段在清洗正文中定位：按非空白字符流一一对应，允许段内空白与清洗正文的续行/缩进差异
+    nw_pairs = [(i, ch) for i, ch in enumerate(cleaned) if not ch.isspace()]
+    nw_text = "".join(ch for _, ch in nw_pairs)
     spans: list[tuple[int, int]] = []
+    k = 0
     cursor = 0
     for j, seg in enumerate(segments, 1):
-        pos = cleaned.find(seg, cursor)
-        if pos < 0:
-            raise SegValidationError(f"第 {j} 段无法在清洗正文中原样定位")
-        if cleaned[cursor:pos].strip():
+        seg_nw = _nws(seg)
+        if not seg_nw or nw_text[k:k + len(seg_nw)] != seg_nw:
+            raise SegValidationError(f"第 {j} 段无法在清洗正文中逐字定位")
+        start = nw_pairs[k][0]
+        end = nw_pairs[k + len(seg_nw) - 1][0] + 1
+        if cleaned[cursor:start].strip():
             raise SegValidationError(f"第 {j} 段前存在未覆盖正文")
-        spans.append((pos, pos + len(seg)))
-        cursor = pos + len(seg)
+        spans.append((start, end))
+        cursor = end
+        k += len(seg_nw)
     if cleaned[cursor:].strip():
         raise SegValidationError("切段结束后仍有未覆盖正文")
 
@@ -658,10 +768,15 @@ def validate_segments(cleaned_text: str, segments: list[str], hi: int | None = N
             if slen <= hi:
                 raise SegValidationError(
                     f"第 {j + 1} 段切点没有落在完整句结束处或自然停顿标点后（该句共 {slen} 字）")
-            if _sentence_has_usable_pause(cleaned, ss, se, hi, lo):
-                raise SegValidationError(
-                    f"第 {j + 1} 段把超过 {hi} 字的完整句（共 {slen} 字）切在没有自然停顿标点的位置，"
-                    "且该句存在可用自然停顿")
+            # 超长完整句内：切点落在超过 hi 字的停顿单元（必须硬切）放行；
+            # 或者该句按自然停顿根本无法切成合法长度段（只能整句均衡硬切）时放行；
+            # 其余无标点切点说明本可在停顿处切成合法段，拒绝
+            cut_pos = spans[j][1]
+            if not _cut_in_overlong_clause(cleaned, ss, se, cut_pos, hi):
+                if _pause_partition_feasible(cleaned, ss, se, hi, lo):
+                    raise SegValidationError(
+                        f"第 {j + 1} 段把超过 {hi} 字的完整句（共 {slen} 字）切在没有自然停顿标点的位置，"
+                        f"且该句可按自然停顿切成合法长度段")
         complete_sentence = (kinds[j] in ("sentence", "para_pause") and kinds[j + 1] in ("sentence", "para_pause"))
         if not complete_sentence:
             n = _nlen(segments[j])

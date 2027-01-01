@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChatTTS 功能 · 独立页 · 小说朗读</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/ui.css?v=20270101c08">
+<link rel="stylesheet" href="/static/chattts.css?v=20270101a01">
+</head>
+<body class="ct-body">
+<header class="ct-top">
+  <div class="ct-top__brand"><span class="ct-top__mark">TT</span><span>ChatTTS 功能 · 独立页</span></div>
+  <span id="svcLed" class="nr-led nr-led--off"></span>
+  <span id="svcText" class="ct-top__state">检测服务中…</span>
+  <span class="nr-spacer"></span>
+  <span id="engineTag" class="nr-tag">—</span>
+  <a class="nr-btn nr-btn--secondary nr-btn--sm" href="/voicelib" target="_blank" rel="noopener">音色库</a>
+  <a class="nr-btn nr-btn--secondary nr-btn--sm" href="/">返回工作台</a>
+</header>
+
+<div id="engineWarn" class="ct-warn" hidden></div>
+
+<main class="ct-main">
+  <div class="ct-grid">
+    <div class="ct-col">
+      <!-- ① 文本 -->
+      <section class="ct-card">
+        <div class="ct-card__head">
+          <span class="ct-card__title">① 合成文本</span>
+          <span id="textCount" class="nr-hint">0 字</span>
+          <span class="nr-spacer"></span>
+          <button id="btnSample" class="nr-btn nr-btn--ghost nr-btn--sm" type="button">填入示例</button>
+          <button id="btnClearText" class="nr-btn nr-btn--ghost nr-btn--sm" type="button">清空</button>
+        </div>
+        <textarea id="labText" class="nr-textarea ct-text" rows="6" spellcheck="false"
+          placeholder="在这里输入要试听的小说文本。原样送给 ChatTTS（skip_refine=1 时不改写原文）；不设字数上限，但文本越长越耗时、越占显存。"></textarea>
+        <div class="ct-markers">
+          <span class="nr-hint">文本内韵律标记（光标处插入）：</span>
+          <span id="markerBtns" class="ct-markers__btns"></span>
+        </div>
+        <div id="markerHelp" class="ct-desc"></div>
+      </section>
+
+      <!-- ② 音色 -->
+      <section class="ct-card">
+        <div class="ct-card__head"><span class="ct-card__title">② 音色</span></div>
+        <div class="ct-voice">
+          <label class="nr-check"><input type="radio" name="voiceMode" value="preset" checked><span>预置音色</span></label>
+          <select id="voiceSelect" class="nr-select ct-voice__select"></select>
+          <label class="nr-check"><input type="radio" name="voiceMode" value="random"><span>随机采样新音色</span></label>
+          <div class="ct-voice__random" id="randomVoiceBox" hidden>
+            <input id="randomVoiceId" class="nr-input" type="number" min="10000" max="2147483647" step="1" placeholder="候选号 ≥10000">
+            <button id="btnPickVoice" class="nr-btn nr-btn--secondary nr-btn--sm" type="button">换一个候选号</button>
+            <button id="btnSaveVoice" class="nr-btn nr-btn--secondary nr-btn--sm" type="button">保存为预置音色</button>
+          </div>
+        </div>
+        <div class="ct-desc">随机采样：不给参考录音，直接按候选号（数字）从模型学到的海量嗓音里随机抽一组新的说话人向量；<b>同一个候选号在同一模型下就是同一个声音</b>，可复现。试听时不写盘，只有点「保存为预置音色」才会写入 speaker\&lt;号&gt;.csv，之后所有音色下拉可选。</div>
+      </section>
+
+      <!-- ③ 操作与结果 -->
+      <section class="ct-card">
+        <div class="ct-card__head"><span class="ct-card__title">③ 合成与试听</span></div>
+        <div class="ct-seedrow">
+          <span class="nr-hint">文本种子 text_seed</span>
+          <input id="seedInput" class="nr-input ct-seedrow__input" type="number" min="1" max="2147483647" step="1" value="42">
+          <button id="btnRandomSeed" class="nr-btn nr-btn--ghost nr-btn--sm" type="button">随机</button>
+          <span class="nr-hint">决定同音色下语气、停顿、韵律的随机结果；同音色+同种子+同参数可复现</span>
+        </div>
+        <div class="ct-actions">
+          <button id="btnSynth" class="nr-btn nr-btn--primary nr-btn--lg" type="button">开始合成试听</button>
+          <button id="btnRefine" class="nr-btn nr-btn--secondary" type="button">文本优化预览</button>
+          <button id="btnInterrupt" class="nr-btn nr-btn--danger" type="button">中止当前合成</button>
+        </div>
+        <div id="statusLine" class="ct-status" role="status"></div>
+        <div id="refineBox" class="ct-refine" hidden>
+          <div class="ct-refine__head">文本优化预览结果（refine_text_only，只改写文字、不生成音频）</div>
+          <pre id="refineText" class="ct-refine__pre"></pre>
+        </div>
+        <div id="resultBox" class="ct-result" hidden>
+          <div class="ct-result__head"><span class="ct-card__title">试听结果</span><span id="resultMeta" class="nr-hint"></span></div>
+          <audio id="resultAudio" class="ct-audio" controls preload="auto"></audio>
+          <div id="resultParams" class="ct-chips"></div>
+        </div>
+      </section>
+
+      <!-- ④ 最近记录 -->
+      <section class="ct-card">
+        <div class="ct-card__head">
+          <span class="ct-card__title">④ 最近记录</span>
+          <span class="nr-hint">音频保存在 work\chatlab\audio，仅本机</span>
+        </div>
+        <div id="historyList" class="ct-history"></div>
+      </section>
+    </div>
+
+    <div class="ct-col">
+      <!-- 参数 -->
+      <section class="ct-card">
+        <div class="ct-card__head">
+          <span class="ct-card__title">⑤ 全部参数</span>
+          <span class="nr-hint">默认值 = 当前正式合成配置；留空的数字项在保存时沿用现值</span>
+        </div>
+        <div id="paramGroups" class="ct-params"></div>
+      </section>
+
+      <!-- 正式配置 -->
+      <section class="ct-card">
+        <div class="ct-card__head"><span class="ct-card__title">⑥ 正式合成配置</span></div>
+        <div class="ct-formal__row">
+          <button id="btnSaveFormal" class="nr-btn nr-btn--primary" type="button">保存为正式合成配置</button>
+          <button id="btnFillDefaults" class="nr-btn nr-btn--secondary" type="button">填入 .env 默认值</button>
+          <button id="btnResetFormal" class="nr-btn nr-btn--danger" type="button" hidden>清除已保存的正式配置</button>
+        </div>
+        <div id="formalSummary" class="ct-chips"></div>
+        <div class="ct-desc">保存后写入 <code id="formalFile">.cache\chattts_formal.json</code>：正式合成、找种子、随机音色任务全部改用这一份，主页面「朗读设置」里显示的参数芯片与总览也同步变化；不改 .env，不影响其他语音引擎。</div>
+      </section>
+
+      <!-- 说明 -->
+      <section class="ct-card">
+        <div class="ct-card__head"><span class="ct-card__title">⑦ 已接入 / 未接入清单</span></div>
+        <div id="exposeInfo" class="ct-desc"></div>
+      </section>
+    </div>
+  </div>
+</main>
+
+<div id="toast" class="ct-toast" hidden></div>
+<script src="/static/chattts.js?v=20270101a01" defer></script>
+</body>
+</html>

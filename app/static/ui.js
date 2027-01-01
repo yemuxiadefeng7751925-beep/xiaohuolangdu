@@ -96,7 +96,7 @@ const LS_KEYS = {
   bid: 'nr_lite_bid', sel: 'nr_lite_sel', prefetch: 'nr_lite_prefetch_ahead', rate: 'nr_lite_playback_rate',
   tab: 'nr_lite_tab', sidebar: 'nr_lite_sidebar', theme: 'nr_lite_reader_theme', synthOpen: 'nr_lite_synth_open'
 };
-const TABS = ['read', 'chapters', 'batch', 'logs'];
+const TABS = ['read', 'chapters', 'batch', 'chatseed', 'logs'];
 const SIDE_PAGE = 100, DET_PAGE = 100;
 const PREFETCH_DEFAULT = 3, PREFETCH_MIN = 1, PREFETCH_MAX = 99999, HOT_KEEP = 3;
 const PLAY_RATE_MIN = 0.01, PLAY_RATE_MAX = 3.00, PLAY_RATE_DEFAULT = 1.00, PLAY_RATE_STEP = 0.01;
@@ -127,8 +127,16 @@ const S = {
   edit: null, editError: '', editSaving: false,
   // GPT-SoVITS 专用批量找种子（与 Qwen3-TTS quickseed 状态完全分开）
   gseed: { open: false, loading: false, loadError: '', token: 0, bid: '', config: null, defaults: null, ref: null, refSaving: false, refMsg: '', voice: '', voiceLabel: '', engine: '', model: '', gptModel: '', modelLabel: '', params: { temperature: '0.92', top_p: '0.98', top_k: '50', speed: '1.0' }, savedParams: null, paramsDirty: false, saving: false, savedMsg: '', savedAt: 0, testText: '', seedsText: '', count: '12', job: null, pollTimer: null, error: '', starting: false, stopping: false, selectedSeed: null },
+  // ChatTTS 参数说明与正式配置（/api/chattts/lab 缓存；找种子与随机音色探索共用参数编辑器）
+  chatlab: { meta: null, loading: null, failed: '', rev: 0 },
+  // ChatTTS 专用找种子（独立面板：不使用白洁样板与相似度评分，只换 text_seed；参数可调，调好可保存为正式配置）
+  cseed: { open: false, loading: false, loadError: '', token: 0, bid: '', config: null, defaults: { seed_min: 10, seed_max: 20, seed_default: 12 }, voice: '', voiceLabel: '', voiceCount: 0, voices: [], bookVoice: '', bookVoiceLabel: '', bookVoiceOk: false, engine: '', adapter: '', model: '', modelLabel: '', params: { temperature: '0.3', top_p: '0.7', top_k: '20', speed: '5', skip_refine: '1' }, paramForm: null, paramFormRev: 0, view: 'seed', fixed: null, testText: '', testLoading: false, testMsg: '', seedsText: '', count: '12', job: null, pollTimer: null, error: '', starting: false, stopping: false },
+  // ChatTTS 随机音色探索（随机采样新说话人向量 → 样板文字合成 → 与样板对比排序）
+  // retest*：固定文本种子复测（锁定一个候选号 = 同一音色，只换 text_seed 逐条对比并统计稳定性）
+  cv: { loading: false, loadError: '', token: 0, bid: '', samples: [], samplesDir: '', sample: '', sampleText: '', sampleTextDirty: false, count: '', startVoice: '', textSeed: '', defaults: null, config: null, paramForm: null, paramFormRev: 0, job: null, pollTimer: null, error: '', starting: false, stopping: false, saving: '', bookVoice: '', retestVoice: '', retestSeeds: '', retestCount: '', retestJob: null, retestStarting: false, retestStopping: false, retestError: '', retestMissing: false },
   imp: { open: false, tab: 'upload', file: null, uploading: false, ctl: null, token: 0, path: '', loading: false, error: '', aborted: false },
   batch: { forceScript: false, forceTts: false, formats: ['m4b'], submitting: null, error: '', jobPending: null },
+  scopeModal: { open: false, q: '' },
   jobBar: { key: '', showUntil: 0 },
   jobConsole: { sig: '', pointerDown: false, pending: false, pendingJob: null },
   bookPop: { open: false, loaded: false, loading: false, error: '', items: [], at: 0, kbIdx: 0, requestId: 0 },
@@ -425,6 +433,7 @@ function fmtNum(n) { return Number(n || 0).toLocaleString('zh-CN'); }
 function ttsModelFile() { return (S.ov && S.ov.tts_model) || ''; }
 function ttsModelLabel() {
   const f = ttsModelFile();
+  if (S.ov && S.ov.tts_engine === 'chattts') return 'ChatTTS 官方预训练 · PyTorch（多音色种子）';
   if (/1\.7B-CustomVoice-Q8_0/i.test(f)) return '1.7B Q8_0 · 质量优先';
   if (/1\.7B-CustomVoice-Q4_K/i.test(f)) return '1.7B Q4_K · 速度优先';
   if (/0\.6B-CustomVoice-Q8_0/i.test(f)) return '0.6B Q8_0 · 小模型';
@@ -780,7 +789,7 @@ function updateSvcPopover() {
   const svc = (ov.services || {})[which] || { state: 'stopped' };
   const job = ov.job; const jobRunning = !!(job && job.status === 'running');
   const isLlm = which === 'llm';
-  const title = isLlm ? '模型服务' : (ov.tts_engine === 'sovits' ? '语音服务 · GPT-SoVITS' : '语音服务 · TTS');
+  const title = isLlm ? '模型服务' : (ov.tts_engine === 'sovits' ? '语音服务 · GPT-SoVITS' : (ov.tts_engine === 'chattts' ? '语音服务 · ChatTTS' : '语音服务 · TTS'));
   $('svcPopTitle').textContent = title;
   setLed($('svcPopLed'), STATE_LED[svc.state] || 'off', svc.state === 'starting' || svc.state === 'loading');
   const tw = $('svcPopTaskWarn');
@@ -928,6 +937,9 @@ async function changeBookVoice(voice) {
     renderBatchParams();
     // GPT 找种子弹窗若正打开，参考样本跟随本书音色一起刷新
     if (S.gseed.open) await loadGseedState(++S.gseed.token);
+    // ChatTTS 找种子弹窗若正打开，音色标签一起刷新
+    if (S.cseed.open) await loadChatseedState(++S.cseed.token);
+    if (S.cseed.open) await loadChatvoiceState();
   } catch (e) {
     toast('切换音色失败：' + e.message, 'error');
     renderBatchParams();
@@ -938,19 +950,28 @@ async function changeBookVoice(voice) {
 async function changeTtsEngine(engine) {
   try {
     const r = await api('/api/service/tts/engine', { method: 'POST', body: { engine: engine } });
-    // 引擎切换后两个快速找种子弹窗的参数/任务容易串，直接关掉重开
+    // 引擎切换后快速找种子弹窗的参数/任务容易串，直接关掉重开
     if (S.gseed.open) closeGseedModal();
+    if (S.cseed.open) closeCseedModal();
     if (S.qseed.open) closeQseedModal();
-    toast('已切换语音引擎：' + (engine === 'sovits' ? 'GPT-SoVITS 样本克隆' : 'Qwen3-TTS 预置音色') + '（点击“启动”加载模型）', 'success');
+    toast('已切换语音引擎：' + (engine === 'sovits' ? 'GPT-SoVITS 样本克隆' : (engine === 'chattts' ? 'ChatTTS 多音色' : 'Qwen3-TTS 预置音色')) + '（点击“启动”加载模型）', 'success');
     const cloneVoice = ((S.ov && S.ov.clone_voices) || [])[0];
-    if (S.bid && engine === 'sovits' && cloneVoice && !(S.book && String(S.book.voice || '').startsWith('Clone'))) {
+    const curVoice = String((S.book && S.book.voice) || '');
+    if (S.bid && engine === 'sovits' && cloneVoice && !curVoice.startsWith('Clone')) {
       await api('/api/book/' + encodeURIComponent(S.bid) + '/voice', { method: 'POST', body: { voice: cloneVoice.id } });
       await refreshBook(true);
-    } else if (S.bid && engine === 'qwen3' && S.book && String(S.book.voice || '').startsWith('Clone')) {
+    } else if (S.bid && engine === 'chattts') {
+      const targetVoice = r.voice_default || '';
+      if (targetVoice && !curVoice.startsWith('ChatTTS:')) {
+        await api('/api/book/' + encodeURIComponent(S.bid) + '/voice', { method: 'POST', body: { voice: targetVoice } });
+        await refreshBook(true);
+      }
+    } else if (S.bid && engine === 'qwen3' && (curVoice.startsWith('Clone') || curVoice.startsWith('ChatTTS:'))) {
       await api('/api/book/' + encodeURIComponent(S.bid) + '/voice', { method: 'POST', body: { voice: 'Serena' } });
       await refreshBook(true);
     }
     renderBatchParams();
+    if (S.tab === 'chatseed' && S.bid) await openChatseedPage();
   } catch (e) {
     toast('切换语音引擎失败：' + e.message, 'error');
     renderBatchParams();
@@ -1350,8 +1371,9 @@ async function continueListening(id) {
     const ok = await openBook(id);
     if (!ok) return;
   }
+  ensureSelForCurrentBook();
   const hadPartial = !(S.sel === null);
-  S.sel = null; S.selVer += 1; S.lastSelIdx = null; saveSel();
+  S.selBid = S.bid; S.sel = null; S.selVer += 1; S.lastSelIdx = null; saveSel();
   syncScopeUI();
   if (S.tab === 'read') renderBook(); else if (S.tab === 'chapters') renderChaptersPanel();
   if (hadPartial) toast('已切换为整本续播', 'info');
@@ -1371,6 +1393,9 @@ async function openBook(bid) {
 }
 function setBook(bid, d) {
   if (S.bid !== bid) {
+    // 换书第一步：先丢弃上一本书的内存勾选（selBid 置空并清空集合），
+    // 期间任何写入都会被 saveSel 的归属校验拦住，绝不会把旧书章号写进新书的存储键
+    resetSelOnBookChange();
     stopPlay(false);
     P.chapter = null; P.line = 0;
     S.pick.clear(); S.lastPickKey = null;
@@ -1387,6 +1412,7 @@ function setBook(bid, d) {
     if (S.seed.open) closeSeedModal();
     if (S.qseed.open) closeQseedModal();
     if (S.gseed.open) closeGseedModal();
+    if (S.cseed.open) closeCseedModal();
     if (S.edit) closeEditNow();
     S.pageIndices = [];
   }
@@ -1400,9 +1426,9 @@ function setBook(bid, d) {
   rootKids.forEach(function (c) { S.lazy.nodeMap.set(c.path, Object.assign({}, c)); });
   S.book.chapters = d.chapters || [];
   saveLS(LS_KEYS.bid, bid);
-  if (S.selBid !== bid || S.sel === null) {
-    if (S.selBid !== bid) { S.selBid = bid; S.sel = loadSel(bid, d.indices || []); S.selVer += 1; S.lastSelIdx = null; }
-  }
+  // 勾选状态严格绑定当前书：S.selBid 与当前书不一致时一律按当前书重新加载，
+  // 不沿用上一本书的 S.sel（上一本书的勾选只保留在它自己的 localStorage 键里）
+  syncSelAfterBookSet(bid, d);
   const m = d.meta || {};
   const title = m.display_title || m.title || bid;
   const lbl = $('curBookLabel');
@@ -1410,6 +1436,7 @@ function setBook(bid, d) {
   showBook();
   refreshSeedInfo();
   updatePlayInfo();
+  if (S.tab === 'chatseed') openChatseedPage();
 }
 function showBook() {
   const ev = $('emptyView'), main = $('main');
@@ -1420,7 +1447,7 @@ function showBook() {
 function voiceLabelOf(id) {
   const all = ((S.ov && S.ov.voices) || []).concat((S.ov && S.ov.clone_voices) || []);
   const v = all.find(function (x) { return x && x.id === id; });
-  if (v) return String(v.id).indexOf('CloneSample:') === 0 ? (v.label || v.id) : (v.id + ' · ' + v.label);
+  if (v) return (String(v.id).indexOf('CloneSample:') === 0 || String(v.id).indexOf('ChatTTS:') === 0) ? (v.label || v.id) : (v.id + ' · ' + v.label);
   return id || config_voice_default();
 }
 function config_voice_default() { return (S.ov && S.ov.voice_default) || 'Serena'; }
@@ -2233,8 +2260,34 @@ function highlightPlaying(force) {
   if (S.ui.inspectorOpen) renderInspector();
 }
 
-/* ---------------- 章节勾选 ---------------- */
-function isSel(idx) { return S.sel === null ? true : S.sel.has(idx); }
+/* ---------------- 章节勾选（严格绑定当前书） ---------------- */
+function selKey(bid) { return 'nr_lite_sel_' + bid; }
+// 换书时调用：丢弃上一本书的内存勾选并把归属置空（此后任何 saveSel 都会被归属校验拒绝）
+function resetSelOnBookChange() {
+  S.sel = new Set(); S.selBid = null; S.selVer += 1; S.lastSelIdx = null;
+  if (S.scopeModal && S.scopeModal.open && typeof closeScopeModal === 'function') closeScopeModal();
+}
+// 换书后调用：按当前书自己的存储重载勾选（无记录 = 该书整本全选），不沿用上一本书的 S.sel
+function syncSelAfterBookSet(bid, d) {
+  if (S.selBid === bid) return;
+  S.sel = new Set(); S.selBid = bid;
+  S.selVer += 1; S.lastSelIdx = null;
+  S.sel = loadSel(bid, (d && d.indices) || []);
+}
+// 勾选归属当前书的唯一判定：S.selBid 必须等于 S.bid。
+// 任何异步/异常导致归属不一致时，立即丢弃旧书选择并按当前书重新加载，
+// 后续读取 / 写入 / 提交都只认 S.sel + S.selBid === S.bid 这一份状态。
+function ensureSelForCurrentBook() {
+  if (!S.bid) return;
+  if (S.selBid === S.bid) return;
+  S.sel = new Set(); S.selBid = S.bid;
+  S.selVer += 1; S.lastSelIdx = null;
+  S.sel = loadSel(S.bid, allIndices());
+}
+function isSel(idx) {
+  ensureSelForCurrentBook();
+  return S.sel === null ? true : S.sel.has(Number(idx));
+}
 function allIndices() {
   const b = S.book;
   if (!b) return [];
@@ -2242,31 +2295,75 @@ function allIndices() {
   if (Array.isArray(b.chapters) && b.chapters.length) return b.chapters.map(function (c) { return c.index; });
   return [];
 }
-function selIndices() { return allIndices().filter(isSel); }
-function chaptersParam() {
-  const all = allIndices(), sel = selIndices();
-  if (sel.length === all.length) return null;
-  return sel;
+function selIndices() {
+  ensureSelForCurrentBook();
+  const all = allIndices();
+  if (S.sel === null) return all.slice();
+  return all.filter(function (idx) { return S.sel.has(Number(idx)); });
 }
-function selKey(bid) { return 'nr_lite_sel_' + bid; }
+// 内存里混入了不属于当前书的章号（异常/手工改写）时的数量：读时忽略、写时剔除、提交永不带上
+function selResidualCount() {
+  if (!S.bid || S.sel === null || S.selBid !== S.bid) return 0;
+  const valid = new Set(allIndices().map(Number));
+  let n = 0;
+  S.sel.forEach(function (x) { if (!valid.has(Number(x))) n += 1; });
+  return n;
+}
+function pruneSelToBook() {
+  if (S.sel === null) return;
+  const valid = new Set(allIndices().map(Number));
+  Array.from(S.sel).forEach(function (x) { if (!valid.has(Number(x))) S.sel.delete(x); });
+}
+function selSnapshot() {
+  ensureSelForCurrentBook();
+  const all = allIndices();
+  const sel = selIndices();
+  const bid = S.bid;
+  const meta = (S.book && S.book.meta) || {};
+  return {
+    bid: bid,
+    title: (S.bid === bid && (meta.display_title || meta.title)) || bid || '未命名',
+    total: all.length,
+    // all=true：整本全选（无记录或显式全选）；chapters 永远只包含当前书内的章号
+    all: S.sel === null || (all.length > 0 && sel.length === all.length),
+    chapters: sel,
+    residual: selResidualCount()
+  };
+}
+function chaptersParam() {
+  const snap = selSnapshot();
+  if (!snap.total || snap.all || snap.chapters.length === snap.total) return null;
+  return snap.chapters.slice();
+}
 function loadSel(bid, validList) {
   try {
     const raw = localStorage.getItem(selKey(bid));
+    // 无记录 = 该书整本全选（既有语义）；记录按书 ID 单独存放，互不共用
     if (raw === null) return null;
     const arr = JSON.parse(raw);
-    if (!Array.isArray(arr)) return null;
-    const valid = new Set((validList || []).map(function (c) { return typeof c === 'number' ? c : c.index; }));
-    return new Set(arr.map(Number).filter(function (i) { return valid.has(i); }));
-  } catch (e) { return null; }
+    // 有记录但内容损坏/不是数组：按“未勾选”处理，宁可提示用户勾选，也不能默认整本误跑
+    if (!Array.isArray(arr)) return new Set();
+    const valid = new Set((validList || []).map(function (c) { return Number(typeof c === 'number' ? c : c.index); }));
+    return new Set(arr.map(Number).filter(function (i) { return Number.isFinite(i) && valid.has(i); }));
+  } catch (e) { return new Set(); }
 }
 function saveSel() {
   if (!S.bid) return;
+  // 归属校验：选择不属于当前书时拒绝写入，避免把上一本书的章号写进当前书的存储键
+  if (S.selBid !== S.bid) return;
   try {
     if (S.sel === null) localStorage.removeItem(selKey(S.bid));
-    else localStorage.setItem(selKey(S.bid), JSON.stringify(Array.from(S.sel).sort(function (a, b) { return a - b; })));
+    else {
+      const valid = new Set(allIndices().map(Number));
+      const arr = [];
+      S.sel.forEach(function (x) { const n = Number(x); if (valid.has(n)) arr.push(n); });
+      arr.sort(function (a, b) { return a - b; });
+      localStorage.setItem(selKey(S.bid), JSON.stringify(arr));
+    }
   } catch (e) {}
 }
 function syncScopeUI() {
+  ensureSelForCurrentBook();
   const all = allIndices(), n = all.filter(isSel).length;
   const pill = $('scopePill');
   if (pill) {
@@ -2292,21 +2389,25 @@ function syncChapterChecks() {
   syncPanelChecks();
 }
 function toggleAll(checked) {
+  ensureSelForCurrentBook();
   S.sel = checked ? null : new Set();
   S.selVer += 1;
   saveSel();
   syncScopeUI();
   renderBook();
+  if (S.scopeModal.open) renderScopeModal();
 }
 function toggleOne(idx, checked, shift) {
+  ensureSelForCurrentBook();
   if (S.sel === null) S.sel = new Set(allIndices());
+  pruneSelToBook();
   const all = allIndices();
   if (shift && S.lastSelIdx != null && all.indexOf(S.lastSelIdx) >= 0) {
     const a = all.indexOf(S.lastSelIdx), b = all.indexOf(idx);
     const lo = Math.min(a, b), hi = Math.max(a, b);
     for (let i = lo; i <= hi; i++) { if (checked) S.sel.add(all[i]); else S.sel.delete(all[i]); }
   } else {
-    if (checked) S.sel.add(idx); else S.sel.delete(idx);
+    if (checked) S.sel.add(Number(idx)); else S.sel.delete(Number(idx));
   }
   S.lastSelIdx = idx;
   S.selVer += 1;
@@ -2314,16 +2415,21 @@ function toggleOne(idx, checked, shift) {
   syncScopeUI();
   syncChapterChecks();
   if (S.tab === 'batch') renderBatchParams();
+  if (S.scopeModal.open) renderScopeModal();
 }
 function togglePageAll(checked) {
+  ensureSelForCurrentBook();
   const page = S.pageIndices || [];
   if (!page.length) return;
   if (S.sel === null) S.sel = new Set(allIndices());
-  page.forEach(function (idx) { if (checked) S.sel.add(idx); else S.sel.delete(idx); });
+  pruneSelToBook();
+  page.forEach(function (idx) { if (checked) S.sel.add(Number(idx)); else S.sel.delete(Number(idx)); });
   S.selVer += 1;
   saveSel();
   syncScopeUI();
   syncPanelChecks();
+  if (S.tab === 'batch') renderBatchParams();
+  if (S.scopeModal.open) renderScopeModal();
 }
 
 /* ---------------- 直接朗读与预取（原逻辑保留） ---------------- */
@@ -2534,6 +2640,7 @@ function chapterByIndex(idx) {
 function playable(ch) { return !!(ch && ch.script && (ch.lines || 0) > 0); }
 let _scopeKey = '', _scopeBookRef = null, _scopeList = [], _scopeNext = new Map(), _scopeFirst = null;
 function scopeMemo() {
+  ensureSelForCurrentBook();
   const key = S.bid + '#' + S.selVer + '#' + (S.sel === null ? 'all' : 'sel');
   if (_scopeKey === key && _scopeBookRef === S.book) return;
   // 可朗读清单由后端按已切段章节生成，前端不必持有全部两万多章对象
@@ -2787,6 +2894,7 @@ async function togglePlay(skipJobCheck) {
     return;
   }
   if (!S.bid || !S.book) return;
+  ensureSelForCurrentBook();
   if (!skipJobCheck && jobBlocksPlayback()) { toast('有任务正在运行，等它结束或先停止再朗读', 'warning'); return; }
   const scope = playScope().filter(playable);
   if (!scope.length) {
@@ -3317,12 +3425,14 @@ function updateTabLogLed(job) {
 
 /* ---------------- 批量制作 ---------------- */
 function batchScopeStats() {
-  const total = Number((S.book && S.book.chapter_count) || 0);
-  const selCount = selIndices().length;
-  const allSel = S.sel === null || (total > 0 && selCount === total);
-  const sig = S.bid + '#' + S.selVer + '#' + (allSel ? 'all' : selCount);
+  // 统计口径与提交口径共用 selSnapshot()：同一本书、同一份勾选
+  const snap = selSnapshot();
+  const total = snap.total;
+  const selCount = snap.chapters.length;
+  const allSel = snap.all;
+  const sig = snap.bid + '#' + S.selVer + '#' + (allSel ? 'all' : selCount);
   if (!S.lazy.stats || S.lazy.statsSig !== sig) {
-    ensureScopeStats(sig, allSel);
+    ensureScopeStats(sig, snap);
     return { pending: true, chars: 0, scriptHave: 0, scriptTodo: 0, synthHave: 0, synthTodo: 0, estS: 0, estT: 0, estKnown: false };
   }
   const r = S.lazy.stats;
@@ -3333,11 +3443,11 @@ function batchScopeStats() {
     estS: Number(r.est_s || 0), estT: Number(r.est_t || 0), estKnown: !!r.est_known
   };
 }
-function ensureScopeStats(sig, allSel) {
+function ensureScopeStats(sig, snap) {
   if (!S.bid || !S.book || S.lazy.statsPending === sig) return;
-  const bid = S.bid;
+  const bid = snap.bid;
   S.lazy.statsPending = sig;
-  const body = allSel ? { chapters: null } : { chapters: selIndices() };
+  const body = snap.all ? { chapters: null } : { chapters: snap.chapters.slice() };
   api('/api/book/' + encodeURIComponent(bid) + '/scope_stats', { method: 'POST', body: body })
     .then(function (r) {
       if (S.bid !== bid || S.lazy.statsPending !== sig) return;
@@ -3395,7 +3505,7 @@ function renderBatchParams() {
   const d = S.book;
   const ov = S.ov || {};
   const eng = ov.tts_engine || 'qwen3';
-  // 音色选项随引擎切换：sovits 模式 = 样本目录动态扫描结果（voices() 与 clone_voices 同源，按 id 去重）；qwen3 模式只列预置音色
+  // 音色选项随引擎切换：sovits = 样本目录动态扫描；chattts = speaker 目录；qwen3 = 预置音色
   const _voiceSeen = {};
   const _voiceSrc = eng === 'sovits' ? (ov.voices || []).concat(ov.clone_voices || []) : (ov.voices || []);
   const voiceOpts = _voiceSrc.filter(function (v) {
@@ -3407,18 +3517,27 @@ function renderBatchParams() {
     el.innerHTML = '<div class="nr-panel__head"><span class="nr-panel__title">' + icon('zap', 13) + '制作参数</span></div><div class="nr-panel__body">' + emptyHtml('sliders', '还没有打开书目', '先从书库选择一本小说。') + '</div>';
     return;
   }
-  const all = allIndices(), total = all.length, selCount = selIndices().length;
+  const snap = selSnapshot();
+  const total = snap.total, selCount = snap.chapters.length;
+  const bookTitle = snap.title;
   const st = batchScopeStats();
   let rangeHtml = '';
   if (!total) rangeHtml = '<span class="nr-kv__v is-warn" id="batchRangeVal">没有章节</span>';
   else if (!selCount) rangeHtml = '<span class="nr-kv__v is-warn" id="batchRangeVal" data-empty="1">未勾选</span>';
-  else if (S.sel === null || selCount === total) rangeHtml = '<span class="nr-kv__v" id="batchRangeVal">全部 ' + total + ' 章</span>';
+  else if (snap.all) rangeHtml = '<span class="nr-kv__v" id="batchRangeVal">整本全部 ' + total + ' 章</span>';
   else {
-    const selected = selIndices().map(function (idx) { return chapterByIndex(idx); }).filter(Boolean);
+    const selected = snap.chapters.map(function (idx) { return chapterByIndex(idx); }).filter(Boolean);
     const names = selected.map(function (c) { return '第' + c.index + '章《' + c.title + '》'; });
     const shown = names.slice(0, 3).join('、') + (names.length > 3 ? ' 等' + names.length + '章' : '');
     rangeHtml = '<span class="nr-kv__v is-ok nr-batch-rangeval" id="batchRangeVal" title="' + esc(names.join('\n')) + '">已选 ' + selCount + '/' + total + ' 章' + (shown ? '：' + esc(shown) : '') + '</span>';
   }
+  const otherStores = selStoreEntries().filter(function (e) { return !e.current; });
+  const otherHint = otherStores.length
+    ? '<div class="nr-hint" id="batchOtherHint">其它书另有 ' + otherStores.length + ' 份勾选记录，不参与本次批量；点「查看 / 调整」可核对或清除。</div>'
+    : '';
+  const residualHint = snap.residual
+    ? '<div class="nr-inlinewarn" role="alert">' + icon('alert-triangle', 13) + '<span>已忽略 ' + snap.residual + ' 个不属于本书的旧章号，不会提交。</span></div>'
+    : '';
   const charsTxt = selCount ? (st.pending ? '统计中…' : fmtChars(st.chars)) : '0 字';
   const doneSuffix = st.pending ? '正在统计所选章节…' : ('已标 ' + st.scriptHave + ' 章 · 已合成 ' + st.synthHave + ' 章');
   let estTxt, estCls = '';
@@ -3434,13 +3553,15 @@ function renderBatchParams() {
   const ffTitle = ffOk === true ? (S.ov.ffmpeg || '') : (ffOk === false ? '未检测到 ffmpeg，封装功能不可用' : '');
   const seedInfo = S.seedInfo && S.seedInfo._bid === S.bid ? S.seedInfo : null;
   const fp = (S.ov && S.ov.tts_fixed_params) || { temperature: 0.92, top_p: 0.98, top_k: 50, repetition_penalty: 1.05, max_seconds: 60 };
-  const html = '<div class="nr-panel__head"><span class="nr-panel__title">' + icon('zap', 13) + '制作参数</span><span class="nr-spacer"></span><span class="nr-hint">仅对勾选章节生效</span></div>' +
+  const html = '<div class="nr-panel__head"><span class="nr-panel__title">' + icon('zap', 13) + '制作参数</span><span class="nr-spacer"></span><span class="nr-hint">仅对当前书《' + esc(bookTitle) + '》的勾选章节生效</span></div>' +
     '<div class="nr-panel__body">' +
       '<div id="batchRunningBanner" class="nr-inlinewarn" role="status" hidden></div>' +
       '<div class="nr-section">' +
         '<div class="nr-section__title">处理范围</div>' +
         '<div class="nr-kv">' +
-          '<div class="nr-kv__row"><span class="nr-kv__k">范围</span>' + rangeHtml + '<button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="goto-chapters">调整</button></div>' +
+          '<div class="nr-kv__row"><span class="nr-kv__k">本书</span><span class="nr-kv__v" id="batchBookVal" title="' + esc(snap.bid || '') + '">' + esc(bookTitle) + '</span></div>' +
+          '<div class="nr-kv__row"><span class="nr-kv__k">范围</span>' + rangeHtml + '<button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="open-scope-modal" id="btnScopeDetail" title="查看本书全部已选章节并逐章调整，同时核对其它书的勾选记录">查看 / 调整</button></div>' +
+          otherHint + residualHint +
           '<div class="nr-kv__row"><span class="nr-kv__k">字数</span><span class="nr-kv__v">约 ' + esc(charsTxt) + ' <span class="nr-hint">' + esc(doneSuffix) + '</span></span></div>' +
           '<div class="nr-kv__row"><span class="nr-kv__k">预计</span><span class="nr-kv__v ' + estCls + '" title="按剩余字数 ÷ 11 估算，仅作参考">' + esc(estTxt) + '</span></div>' +
         '</div>' +
@@ -3479,7 +3600,9 @@ function renderBatchParams() {
           '</select>' +
           '<div class="nr-readcard__hint">' + (eng === 'sovits'
             ? '程序切段：纯程序确定性切段（不调用模型；仅清洗明确推广/页眉页脚/乱码行，保留正文原词），按完整句与自然停顿切段，单段不超过 ' + esc(String((ov.clone_config && ov.clone_config.gpt_seg_max) || 160)) + ' 字（完整句短段可独立），逐段交样本克隆合成；参考音频 ' + esc((ov.clone_config && ov.clone_config.ref_audio) || String(d.voice || '').replace('CloneSample:', '') || '随音色选择（样本目录）') + '，权重 ' + esc((ov.clone_config && ov.clone_config.sovits_model) || '') + '。'
-            : 'Qwen3-TTS 1.7B 预置音色，固定声纹，不是声音克隆。') + '</div>' +
+            : (eng === 'chattts'
+              ? 'ChatTTS 多音色（PyTorch，本地离线）：按程序切段后的整条文本合成，单条上限 ' + esc(String((ov.chattts_config && ov.chattts_config.max_chars) || 160)) + ' 字；默认跳过 refine（不改写原文），音色来自 speaker 目录的说话人向量，种子固定。'
+              : 'Qwen3-TTS 1.7B 预置音色，固定声纹，不是声音克隆。')) + '</div>' +
         '</div>' +
         '<div class="nr-readcard nr-mt8">' +
           '<div class="nr-readcard__title">音色 <span class="nr-tag">全书统一</span></div>' +
@@ -3488,23 +3611,23 @@ function renderBatchParams() {
               return '<option value="' + esc(v.id) + '"' + (v.id === d.voice ? ' selected' : '') + '>' + esc(v.label || v.id) + '</option>';
             }).join('') +
           '</select>' +
-          '<div class="nr-readcard__hint">' + (eng === 'sovits' ? '按参考样本克隆说话人音色；换音色会作废已合成章节标记。' : '预置音色，与 15 秒样板说话人本色不同，不是声音克隆。') + '</div>' +
+          '<div class="nr-readcard__hint">' + (eng === 'sovits' ? '按参考样本克隆说话人音色；换音色会作废已合成章节标记。' : (eng === 'chattts' ? 'ChatTTS 预训练多音色（不是样本克隆，也不能用白洁样本克隆）；换音色会作废已合成章节标记。' : '预置音色，与 15 秒样板说话人本色不同，不是声音克隆。')) + '</div>' +
         '</div>' +
         '<div class="nr-readcard nr-mt8">' +
           '<div class="nr-readcard__title">TTS 模型</div>' +
           '<div class="nr-readcard__value nr-readcard__value--mono">' + esc(ttsModelFile() || '未检测到模型') + '</div>' +
-          '<div class="nr-readcard__hint">' + esc(ttsModelLabel()) + ' · 引擎 ' + esc((seedInfo && seedInfo.engine) || 'qwen3_tts:1.7b-customvoice-q8_0') + '</div>' +
+          '<div class="nr-readcard__hint">' + esc(ttsModelLabel()) + ' · 引擎 ' + esc((seedInfo && seedInfo.engine) || ov.tts_engine || '') + '</div>' +
         '</div>' +
         '<div class="nr-readcard nr-mt8">' +
           '<div class="nr-readcard__title">固定种子</div>' +
           '<div class="nr-seedbox__row" id="batchSeedRow"><div id="batchSeedVal" class="nr-seedbox__body">' + batchSeedHtml() + '</div></div>' +
-          '<div class="nr-seedbox__actions"><button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="open-seed">' + icon('headphones', 12) + '试听 / 更换种子</button><button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="open-qseed" title="' + (eng === 'sovits' ? 'GPT-SoVITS 专用批量找种子：独立采样参数、参考白洁样本与准确参考文本固定、测试文本自行填写、批量换 seed 试听' : '固定样板音频、样板文本和当前小说测试文本，只变化种子批量试听并按相似度排序') + '">' + icon('zap', 12) + (eng === 'sovits' ? 'GPT 批量找种子' : '快速找种子') + '</button></div>' +
+          '<div class="nr-seedbox__actions"><button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="open-seed">' + icon('headphones', 12) + '试听 / 更换种子</button><button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="open-qseed" title="' + (eng === 'sovits' ? 'GPT-SoVITS 专用批量找种子：独立采样参数、参考白洁样本与准确参考文本固定、测试文本自行填写、批量换 seed 试听' : (eng === 'chattts' ? 'ChatTTS 专用找种子：可从 24 个预置音色中选择试听音色，采样参数固定，只换 text_seed 批量试听（不使用白洁样板、不做相似度评分）' : '固定样板音频、样板文本和当前小说测试文本，只变化种子批量试听并按相似度排序')) + '">' + icon('zap', 12) + (eng === 'sovits' ? 'GPT 批量找种子' : (eng === 'chattts' ? 'ChatTTS 找种子' : '快速找种子')) + '</button></div>' +
           '<div class="nr-readcard__hint">自选后全书统一按该种子合成，已合成章节会作废；同一条重试只改文本，不换 seed。</div>' +
         '</div>' +
         '<div class="nr-readcard nr-mt8">' +
           '<div class="nr-readcard__title">手动生成固定参数</div>' +
           '<div class="nr-paramchips">' +
-            '<span class="nr-paramchip">voice <b>' + esc(String(d.voice || (eng === 'sovits' ? ((ov.clone_voices || [])[0] || {}).id || '' : 'Serena'))) + '</b></span>' +
+            '<span class="nr-paramchip">voice <b>' + esc(String(d.voice || (eng === 'sovits' ? ((ov.clone_voices || [])[0] || {}).id || '' : config_voice_default()))) + '</b></span>' +
             (eng === 'sovits' && ov.clone_config ? (
               '<span class="nr-paramchip">ref_audio <b>样本</b></span>' +
               '<span class="nr-paramchip">sample_steps <b>' + esc(String(ov.clone_config.sample_steps)) + '</b></span>' +
@@ -3514,6 +3637,13 @@ function renderBatchParams() {
               '<span class="nr-paramchip">top_k <b>' + esc(String(ov.clone_config.top_k)) + '</b></span>' +
               '<span class="nr-paramchip">text_language <b>' + esc(String(ov.clone_config.text_language)) + '</b></span>' +
               '<span class="nr-paramchip">prompt_text <b>' + (String(ov.clone_config.ref_text || '').trim() ? ('已填 ' + String(ov.clone_config.ref_text).trim().length + ' 字') : '空（ref_free）') + '</b></span>'
+            ) : (eng === 'chattts' && ov.chattts_config ? (
+              '<span class="nr-paramchip">temperature <b>' + esc(String(ov.chattts_config.temperature)) + '</b></span>' +
+              '<span class="nr-paramchip">top_p <b>' + esc(String(ov.chattts_config.top_p)) + '</b></span>' +
+              '<span class="nr-paramchip">top_k <b>' + esc(String(ov.chattts_config.top_k)) + '</b></span>' +
+              '<span class="nr-paramchip">speed <b>' + esc(String(ov.chattts_config.speed)) + '</b></span>' +
+              '<span class="nr-paramchip">skip_refine <b>' + (ov.chattts_config.skip_refine ? '是（不改写原文）' : '否') + '</b></span>' +
+              '<span class="nr-paramchip">max_chars <b>' + esc(String(ov.chattts_config.max_chars)) + '</b></span>'
             ) : (
               '<span class="nr-paramchip">temperature <b>' + esc(String(fp.temperature)) + '</b></span>' +
               '<span class="nr-paramchip">top_p <b>' + esc(String(fp.top_p)) + '</b></span>' +
@@ -3522,7 +3652,7 @@ function renderBatchParams() {
               '<span class="nr-paramchip">max_seconds <b>' + esc(String(fp.max_seconds)) + '</b></span>' +
               '<span class="nr-paramchip">code_predictor <b>默认</b></span>' +
               '<span class="nr-paramchip">ref_audio/speed <b>不传</b></span>'
-            )) +
+            ))) +
           '</div>' +
           '<div class="nr-readcard__hint">种子试听与手动测试按此固定；长章仍按文本时长上限兜底。音高守卫只检测告警，不重合成、不自动换 seed。</div>' +
         '</div>' +
@@ -3578,26 +3708,28 @@ async function startJob(kind, body) {
   }
 }
 function batchRangeLabel() {
-  const all = allIndices(), n = selIndices().length;
-  if (!all.length) return '0 章';
-  if (S.sel === null || n === all.length) return '全部 ' + all.length + ' 章';
-  return '已选 ' + n + ' 章';
+  const snap = selSnapshot();
+  if (!snap.total) return '0 章';
+  if (snap.all) return '整本全部 ' + snap.total + ' 章';
+  return '已选 ' + snap.chapters.length + ' 章';
 }
 async function batchAction(kind) {
   if (!S.bid || !S.book) return;
+  ensureSelForCurrentBook();
   if (S.batch.submitting) return;
   if (S.ov && S.ov.job && S.ov.job.status === 'running') { toast('有任务正在运行，等它结束或先停止再发起', 'warning'); return; }
   const fmts = S.batch.formats || [];
   if (kind !== 'script' && kind !== 'tts' && !fmts.length) { toast('请至少选择一种输出格式', 'warning'); const w = $('batchFormatWarn'); if (w) w.scrollIntoView({ block: 'nearest' }); return; }
-  if (kind === 'mux' && !fmts.length) { toast('请至少选择一种输出格式', 'warning'); return; }
-  const sel = selIndices();
+  // 提交范围只取当前书的快照：bid + 当前书内的勾选章节（换过书就是新书自己的勾选）
+  const snap = selSnapshot();
+  const sel = snap.chapters;
   if (!sel.length) {
     toast('请先在章节列表里勾选要处理的章节', 'warning');
     const e = $('batchEmptyWarn'); if (e) e.scrollIntoView({ block: 'nearest' });
     return;
   }
   if ((kind === 'auto' || kind === 'mux') && S.ov && S.ov.ffmpeg_ok === false) { toast('未检测到 ffmpeg，无法封装', 'warning'); return; }
-  const rangeTxt = batchRangeLabel();
+  const rangeTxt = batchRangeLabel() + '（《' + snap.title + '》）';
   const formatsTxt = fmts.map(function (x) { return String(x).toUpperCase(); }).join(' + ');
   const forceScript = !!S.batch.forceScript, forceTts = !!S.batch.forceTts;
   let title = '', bodyTxt = '', okText = '', danger = true;
@@ -3628,21 +3760,27 @@ async function batchAction(kind) {
     const ok = await confirmDlg({ title: title, body: bodyTxt, okText: okText, danger: danger });
     if (!ok) return;
   }
+  // 确认框关闭后重新取当前书快照：书已切换则放弃提交，保证提交范围与界面此刻显示一致
+  const submitSnap = selSnapshot();
+  if (submitSnap.bid !== snap.bid) return;
+  const selNow = submitSnap.chapters;
+  if (!selNow.length) { toast('当前书未勾选任何章节', 'warning'); return; }
+  const chaptersPayload = (submitSnap.all || selNow.length === submitSnap.total) ? null : selNow.slice();
   S.batch.error = '';
   S.batch.submitting = kind;
   renderBatchParams();
   let payload;
-  if (kind === 'auto') payload = { formats: fmts, chapters: chaptersParam(), force_script: forceScript, force_tts: forceTts };
-  else if (kind === 'script') payload = { chapters: chaptersParam(), force: forceScript };
-  else if (kind === 'tts') payload = { chapters: chaptersParam(), force: forceTts };
-  else payload = { formats: fmts, chapters: chaptersParam() };
+  if (kind === 'auto') payload = { formats: fmts, chapters: chaptersPayload, force_script: forceScript, force_tts: forceTts };
+  else if (kind === 'script') payload = { chapters: chaptersPayload, force: forceScript };
+  else if (kind === 'tts') payload = { chapters: chaptersPayload, force: forceTts };
+  else payload = { formats: fmts, chapters: chaptersPayload };
   stopPlay(false);
   const label = { auto: '批量生成有声书', script: '仅程序切段', tts: '仅合成语音', mux: '仅封装成品' }[kind];
   try {
-    const r = await api('/api/book/' + encodeURIComponent(S.bid) + '/' + kind, { method: 'POST', body: payload });
+    const r = await api('/api/book/' + encodeURIComponent(submitSnap.bid) + '/' + kind, { method: 'POST', body: payload });
     if (r && r.ok === false) throw new Error(r.message || '启动失败');
     S.batch.submitting = null;
-    toast('已启动：' + label, 'success');
+    toast('已启动：' + label + '（《' + submitSnap.title + '》' + (chaptersPayload === null ? '整本全部 ' + submitSnap.total + ' 章' : '已选 ' + selNow.length + ' 章') + '）', 'success');
     pollOnce();
   } catch (e) {
     S.batch.submitting = null;
@@ -3651,6 +3789,138 @@ async function batchAction(kind) {
   }
   if (S.tab === 'batch') renderBatchParams();
   else renderBatchParams();
+}
+
+/* ---------------- 批量范围明细弹窗（核对/调整本书全部已选章节 + 其它书记录） ---------------- */
+function knownBookTitle(bid) {
+  if (!bid) return '—';
+  if (bid === S.bid && S.book) {
+    const m = S.book.meta || {};
+    return m.display_title || m.title || bid;
+  }
+  const pools = [(S.lib && S.lib.items) || [], (S.synth && S.synth.items) || []];
+  for (let i = 0; i < pools.length; i++) {
+    const arr = pools[i];
+    for (let j = 0; j < arr.length; j++) {
+      const it = arr[j];
+      if (it && it.id === bid) return it.display_title || it.title || it.name || bid;
+    }
+  }
+  return bid;
+}
+// 读取本地存储里所有书的勾选记录（nr_lite_sel_<bid>），只用来展示/清理，不参与当前书提交
+function selStoreEntries() {
+  const out = [];
+  try {
+    const prefix = 'nr_lite_sel_';
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k || k.indexOf(prefix) !== 0) continue;
+      const bid = k.slice(prefix.length);
+      let arr = [];
+      try {
+        const raw = localStorage.getItem(k);
+        const v = raw == null ? null : JSON.parse(raw);
+        arr = Array.isArray(v) ? v.map(Number).filter(Number.isFinite) : [];
+      } catch (e) { arr = []; }
+      out.push({ bid: bid, chapters: arr, current: bid === S.bid });
+    }
+  } catch (e) {}
+  out.sort(function (a, b) { return (b.current ? 1 : 0) - (a.current ? 1 : 0) || String(a.bid).localeCompare(String(b.bid)); });
+  return out;
+}
+const SCOPE_LIST_CAP = 400;
+function scopeModalListModel() {
+  ensureSelForCurrentBook();
+  const snap = selSnapshot();
+  const q = String((S.scopeModal && S.scopeModal.q) || '').trim().toLowerCase();
+  let list = snap.chapters;
+  if (q) {
+    list = list.filter(function (idx) {
+      const c = chapterByIndex(idx);
+      return String(idx).indexOf(q) >= 0 || String((c && c.title) || '').toLowerCase().indexOf(q) >= 0;
+    });
+  }
+  return { snap: snap, q: q, total: snap.chapters.length, filtered: list.length, rows: list.slice(0, SCOPE_LIST_CAP) };
+}
+function scopeModalRowsHtml(m) {
+  if (!m.snap.total) return '<div class="nr-empty nr-empty--small"><div class="nr-empty__desc">这本书没有章节。</div></div>';
+  if (!m.total) return '<div class="nr-empty nr-empty--small"><div class="nr-empty__desc">本书当前未勾选任何章节，批量制作不会处理任何章节。</div></div>';
+  if (!m.rows.length) return '<div class="nr-empty nr-empty--small"><div class="nr-empty__desc">没有匹配「' + esc(S.scopeModal.q || '') + '」的已选章节。</div></div>';
+  let h = m.rows.map(function (idx) {
+    const c = chapterByIndex(idx) || { index: idx, title: '', chars: 0, script: false, synth: false };
+    const scriptLed = '<span class="nr-led nr-led--sm ' + (c.script ? 'nr-led--ok' : 'nr-led--off') + '" title="' + (c.script ? '已切段' : '未切段') + '"></span>';
+    const synthLed = '<span class="nr-led nr-led--sm ' + (c.synth ? 'nr-led--ok' : 'nr-led--off') + '" title="' + (c.synth ? '已合成' : '未合成') + '"></span>';
+    return '<label class="nr-scoperow" title="' + esc('第' + idx + '章 ' + (c.title || '')) + '">' +
+      '<input type="checkbox" checked data-change="scope-row-toggle" data-idx="' + idx + '" aria-label="批量范围包含第' + idx + '章">' +
+      '<span class="nr-scoperow__idx nr-num">第 ' + idx + ' 章</span>' +
+      '<span class="nr-scoperow__title">' + esc(c.title || ('第 ' + idx + ' 章')) + '</span>' +
+      '<span class="nr-scoperow__meta">' + Number(c.chars || 0) + ' 字</span>' + scriptLed + synthLed + '</label>';
+  }).join('');
+  if (m.filtered > m.rows.length) {
+    h += '<div class="nr-scopehint">共 ' + m.filtered + ' 章匹配，只列出前 ' + m.rows.length + ' 章；可用上方筛选框按章号或篇名查找后逐章调整。</div>';
+  }
+  return h;
+}
+function renderScopeModal() {
+  const m = $('scopeModal');
+  if (!m || !S.scopeModal || !S.scopeModal.open) return;
+  ensureSelForCurrentBook();
+  const model = scopeModalListModel();
+  const snap = model.snap;
+  const others = selStoreEntries().filter(function (e) { return !e.current; });
+  const stateTxt = !snap.total ? '本书没有章节'
+    : (snap.all ? '本书整本全部 ' + snap.total + ' 章' : (snap.chapters.length ? '本书已选 ' + snap.chapters.length + '/' + snap.total + ' 章' : '本书未勾选任何章节'));
+  const stateCls = (!snap.total || (!snap.all && !snap.chapters.length)) ? ' is-empty' : (snap.all ? '' : ' is-partial');
+  const othersHtml = others.length ? others.map(function (e) {
+    const title = knownBookTitle(e.bid);
+    const preview = e.chapters.slice(0, 12).map(function (i) { return '第' + i + '章'; }).join('、') + (e.chapters.length > 12 ? ' 等' + e.chapters.length + ' 章' : '');
+    return '<div class="nr-scopeother">' +
+      '<div class="nr-scopeother__row"><span class="nr-scopeother__name" title="' + esc(e.bid) + '">' + esc(title) + '</span>' +
+      '<span class="nr-tag">不参与本次批量</span><span class="nr-hint">' + (e.chapters.length ? ('记录：已选 ' + e.chapters.length + ' 章') : '记录：未勾选（已清空）') + '</span></div>' +
+      (preview ? '<div class="nr-scopeother__preview">' + esc(preview) + '</div>' : '') +
+      '<div class="nr-scopeother__acts">' +
+        '<button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="scope-open-book" data-bid="' + esc(e.bid) + '">打开这本书</button>' +
+        '<button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="scope-other-empty" data-bid="' + esc(e.bid) + '" title="把这本书的勾选记录改为未勾选（下次打开不会整本全选）">设为未勾选</button>' +
+        '<button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="scope-other-all" data-bid="' + esc(e.bid) + '" title="删除这本书的勾选记录（下次打开恢复整本全选）">删除记录（整本）</button>' +
+      '</div></div>';
+  }).join('') : '<div class="nr-scopehint">没有其它书的勾选记录。</div>';
+  m.innerHTML = '<div class="nr-dialog nr-dialog--scope" role="dialog" aria-modal="true" aria-labelledby="scopeTitle" tabindex="-1">' +
+    '<div class="nr-dialog__head"><h3 class="nr-dialog__title" id="scopeTitle">批量制作范围</h3><span class="nr-dialog__meta" title="' + esc(snap.bid || '') + '">' + esc(snap.title) + '</span><span class="nr-spacer"></span><button class="nr-iconbtn nr-iconbtn--sm" data-action="close-scope-modal" aria-label="关闭批量范围" data-tip="关闭">' + icon('x', 13) + '</button></div>' +
+    '<div class="nr-dialog__body">' +
+      '<div class="nr-scopesum"><span class="nr-scopesum__book">《' + esc(snap.title) + '》</span><span class="nr-scopesum__val' + stateCls + '">' + esc(stateTxt) + '</span>' +
+        (snap.residual ? '<span class="nr-inlinewarn">已忽略 ' + snap.residual + ' 个不属于本书的旧章号（不会提交）</span>' : '') + '</div>' +
+      '<div class="nr-scopehint">批量生成 / 仅程序切段 / 仅合成语音 / 仅封装成品只提交上面这本书（《' + esc(snap.title) + '》）列出的范围；换书时勾选按各自的书重新读取，不沿用上一本书。</div>' +
+      '<div class="nr-scopebar"><input id="scopeFilter" class="nr-input" type="search" placeholder="筛选：章号或篇名…" aria-label="筛选已选章节" value="' + esc(S.scopeModal.q || '') + '" autocomplete="off" spellcheck="false">' +
+        '<button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="scope-modal-all">全选整本</button>' +
+        '<button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="scope-modal-none">清空</button></div>' +
+      '<div id="scopeList" class="nr-scopelist">' + scopeModalRowsHtml(model) + '</div>' +
+      '<div class="nr-scopebar"><span class="nr-scopehint">本书已选 ' + snap.chapters.length + ' 章 · 列表勾选框可逐章移出/移回批量范围</span></div>' +
+      '<div class="nr-scopeothers"><div class="nr-section__title">其它书的勾选记录（只在打开对应书时生效，不参与本次批量）</div>' + othersHtml + '</div>' +
+    '</div>' +
+    '<div class="nr-dialog__foot"><span class="nr-hint">勾选变化即时保存到当前书</span><span class="nr-spacer"></span>' +
+      '<button class="nr-btn nr-btn--ghost nr-btn--sm" data-action="scope-goto-chapters">到章节管理逐章调整</button>' +
+      '<button class="nr-btn nr-btn--primary nr-btn--sm" data-action="close-scope-modal">完成</button></div>' +
+  '</div>';
+}
+function openScopeModal() {
+  if (!S.bid || !S.book) return;
+  ensureSelForCurrentBook();
+  S.scopeModal = { open: true, q: '' };
+  renderScopeModal();
+  showModalEl($('scopeModal'), '#scopeFilter');
+}
+function closeScopeModal() {
+  if (!S.scopeModal || !S.scopeModal.open) return;
+  S.scopeModal.open = false; S.scopeModal.q = '';
+  const m = $('scopeModal');
+  if (m) { hideModalEl(m); m.innerHTML = ''; }
+}
+function updateScopeModalList() {
+  if (!S.scopeModal || !S.scopeModal.open) return;
+  const box = $('scopeList');
+  if (!box) { renderScopeModal(); return; }
+  box.innerHTML = scopeModalRowsHtml(scopeModalListModel());
 }
 async function redoScript(idx) {
   if (!S.bid) return;
@@ -4015,6 +4285,7 @@ function applySeedInfo(r, bid) {
     updateBatchSeedUI();
     if (S.seed.open) updateSeedModalDynamic();
     if (S.qseed.open) updateQseedDynamic();
+    if (S.cseed.open) updateChatseedDynamic();
   }
 }
 async function refreshSeedInfo() {
@@ -5790,6 +6061,1490 @@ async function stopGseedBatch() {
   g.stopping = false; updateGseedDynamic();
 }
 
+/* ---------------- ChatTTS 参数编辑器（找种子 / 随机音色探索共用；说明与范围来自 /api/chattts/lab） ---------------- */
+const CL_CORE_KEYS = ['temperature', 'top_p', 'top_k', 'repetition_penalty', 'speed', 'skip_refine'];
+function clMeta() { return (S.chatlab && S.chatlab.meta) ? S.chatlab.meta : null; }
+function loadChatlabMeta(force) {
+  if (!S.chatlab) S.chatlab = { meta: null, loading: null, failed: '', rev: 0 };
+  if (!force && S.chatlab.meta) return Promise.resolve(S.chatlab.meta);
+  if (!force && S.chatlab.loading) return S.chatlab.loading;
+  S.chatlab.failed = '';
+  S.chatlab.loading = api('/api/chattts/lab').then(function (m) {
+    S.chatlab.meta = m; S.chatlab.loading = null; S.chatlab.rev = (S.chatlab.rev || 0) + 1;
+    // 正式配置更新后，如果当前没有改过表单，同步一次默认值
+    return m;
+  }).catch(function (e) {
+    S.chatlab.loading = null; S.chatlab.failed = e.message || String(e);
+    throw e;
+  });
+  return S.chatlab.loading;
+}
+function clAllParams() {
+  const m = clMeta(); if (!m) return [];
+  const out = [];
+  (m.schema || []).forEach(function (g) { (g.params || []).forEach(function (p) { out.push(p); }); });
+  return out;
+}
+function clInitForm(prefix, holder, params) {
+  const all = clAllParams();
+  if (!all.length) return;
+  const form = {};
+  all.forEach(function (p) {
+    const v = params && params[p.key] !== undefined ? params[p.key] : ((S.chatlab.meta && S.chatlab.meta.formal && S.chatlab.meta.formal[p.key] !== undefined) ? S.chatlab.meta.formal[p.key] : p.default);
+    form[p.key] = p.kind === 'bool' ? (Number(v) ? 1 : 0) : String(v == null ? '' : v);
+  });
+  holder.paramForm = form;
+  holder.paramFormRev = (holder.paramFormRev || 0) + 1;
+}
+function clFieldHtml(p, form, prefix) {
+  const key = p.key, id = 'cl_' + prefix + '_' + key, val = form[key];
+  let ctrl;
+  if (p.kind === 'bool') {
+    ctrl = '<label class="nr-check"><input type="checkbox" id="' + id + '" data-change="clparam" data-clparam="' + esc(key) + '" data-clprefix="' + esc(prefix) + '"' + (Number(val) ? ' checked' : '') + '><span>' + (Number(val) ? '开启（1）' : '关闭（0）') + '</span></label>';
+  } else if (p.kind === 'select') {
+    ctrl = '<select id="' + id + '" class="nr-select nr-clparam__select" data-change="clparam" data-clparam="' + esc(key) + '" data-clprefix="' + esc(prefix) + '">' +
+      (p.options || []).map(function (o) {
+        const ov = String(o[0] == null ? '' : o[0]);
+        return '<option value="' + esc(ov) + '"' + (ov === String(val) ? ' selected' : '') + '>' + esc(o[1]) + '</option>';
+      }).join('') + '</select>';
+  } else if (p.kind === 'text') {
+    ctrl = '<input type="text" id="' + id + '" class="nr-input nr-clparam__text" data-change="clparam" data-clparam="' + esc(key) + '" data-clprefix="' + esc(prefix) + '" value="' + esc(val) + '" placeholder="留空 = 默认" autocomplete="off" spellcheck="false">';
+  } else {
+    const step = p.kind === 'float' ? '0.01' : '1';
+    ctrl = '<input type="number" id="' + id + '" class="nr-input nr-clparam__num" min="' + esc(p.min) + '" max="' + esc(p.max) + '" step="' + step + '" data-change="clparam" data-clparam="' + esc(key) + '" data-clprefix="' + esc(prefix) + '" value="' + esc(val) + '">';
+  }
+  let metaTxt;
+  if (p.kind === 'int' || p.kind === 'float') metaTxt = '默认 ' + p.default + ' · 范围 ' + p.min + '~' + p.max;
+  else if (p.kind === 'bool') metaTxt = '取值 0/1 · 默认 ' + (Number(p.default) ? '1' : '0');
+  else if (p.kind === 'select') metaTxt = '默认 ' + (String(p.default) ? p.default : '空（自动）');
+  else metaTxt = '自由文本 · 留空 = 默认';
+  return '<div class="nr-clparam"><div class="nr-clparam__head"><label class="nr-clparam__label" for="' + id + '">' + esc(p.label) + '<code>' + esc(key) + '</code></label><span class="nr-clparam__ctrl">' + ctrl + '</span><span class="nr-clparam__meta">' + esc(metaTxt) + '</span></div><div class="nr-clparam__desc">' + esc(p.desc) + '</div></div>';
+}
+function clEditorHtml(prefix, form) {
+  const all = clAllParams();
+  if (!all.length) {
+    if (S.chatlab && S.chatlab.failed) return '<div class="nr-inlineerr" role="alert">' + icon('alert-circle', 13) + '<span>读取参数说明失败：' + esc(S.chatlab.failed) + '（点「读回正式配置值」重试）</span></div>';
+    return '<div class="nr-hint">正在读取 ChatTTS 参数说明…</div>';
+  }
+  const core = all.filter(function (p) { return CL_CORE_KEYS.indexOf(p.key) >= 0; });
+  const adv = all.filter(function (p) { return CL_CORE_KEYS.indexOf(p.key) < 0; });
+  function rows(list) { return list.map(function (p) { return clFieldHtml(p, form, prefix); }).join(''); }
+  return '<div class="nr-clparam-grid">' + rows(core) + '</div>' +
+    '<details class="nr-clparams-adv"><summary>高级参数：切分 / 解码 / 文本规范化 / 文本优化 refine / 流式，共 ' + adv.length + ' 项（点开调整）</summary><div class="nr-clparam-grid">' + rows(adv) + '</div></details>' +
+    '<div class="nr-hint">默认值来自当前正式合成配置；这里改只影响本批试听，不改正式配置。调好后点「保存为正式合成配置」才会给正式合成用。</div>';
+}
+function clRenderEditor(boxId, prefix, holder) {
+  const box = $(boxId); if (!box) return;
+  if (!clMeta()) {
+    if (!S.chatlab || (!S.chatlab.loading && !S.chatlab.failed)) {
+      loadChatlabMeta(false).then(function () {
+        if (prefix === 'cv') updateChatvoiceDynamic(); else updateChatseedDynamic();
+      }).catch(function () { if (prefix === 'cv') updateChatvoiceDynamic(); else updateChatseedDynamic(); });
+    }
+    const errSig = 'wait|' + ((S.chatlab && S.chatlab.failed) || '');
+    if (box.dataset.sig !== errSig) { box.dataset.sig = errSig; box.innerHTML = clEditorHtml(prefix, {}); }
+    return;
+  }
+  if (!holder.paramForm) clInitForm(prefix, holder, (clMeta().formal || {}));
+  const sig = String(holder.paramFormRev || 0) + ':' + String(S.chatlab.rev || 0) + ':' + prefix;
+  if (box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
+  box.innerHTML = clEditorHtml(prefix, holder.paramForm);
+}
+function clCollectParams(prefix) {
+  const meta = clMeta(); if (!meta) throw new Error('ChatTTS 参数说明尚未加载完成，请稍后重试');
+  const holder = prefix === 'cv' ? S.cv : S.cseed;
+  const form = holder.paramForm || {};
+  const out = {};
+  (meta.schema || []).forEach(function (g) {
+    (g.params || []).forEach(function (p) {
+      const v = form[p.key];
+      if (p.kind === 'bool') { out[p.key] = Number(v) ? 1 : 0; return; }
+      if (p.kind === 'select') { out[p.key] = (v == null ? '' : String(v)); return; }
+      if (p.kind === 'text') { out[p.key] = (v == null ? '' : String(v)); return; }
+      const fv = (meta.formal && meta.formal[p.key] !== undefined) ? meta.formal[p.key] : p.default;
+      if (v === '' || v == null) { out[p.key] = fv; return; }
+      const n = Number(v);
+      if (!isFinite(n)) throw new Error('参数「' + p.label + '」必须是数字');
+      if (p.kind === 'int') {
+        if (!Number.isInteger(n)) throw new Error('参数「' + p.label + '」必须是整数');
+        if (p.min != null && p.max != null && (n < p.min || n > p.max)) throw new Error('参数「' + p.label + '」超出范围 ' + p.min + '~' + p.max);
+        out[p.key] = n;
+      } else {
+        if (p.min != null && p.max != null && (n < p.min || n > p.max)) throw new Error('参数「' + p.label + '」超出范围 ' + p.min + '~' + p.max);
+        out[p.key] = n;
+      }
+    });
+  });
+  return out;
+}
+function clParamSummary(prefix) {
+  const holder = prefix === 'cv' ? S.cv : S.cseed;
+  const f = holder.paramForm || {};
+  if (f.temperature === undefined) return '';
+  return 'T' + f.temperature + ' · top_p ' + f.top_p + ' · top_k ' + f.top_k + ' · 重复惩罚 ' + f.repetition_penalty + ' · speed ' + f.speed + ' · skip_refine ' + f.skip_refine;
+}
+function clOnParamInput(t, fromChange) {
+  const prefix = t.dataset.clprefix === 'cv' ? 'cv' : 'cs';
+  const key = t.dataset.clparam;
+  const holder = prefix === 'cv' ? S.cv : S.cseed;
+  if (!holder || !key) return;
+  if (!holder.paramForm) clInitForm(prefix, holder, (clMeta() && clMeta().formal) || {});
+  if (!holder.paramForm) return;
+  if (t.type === 'checkbox') {
+    holder.paramForm[key] = t.checked ? 1 : 0;
+    const sp = t.nextElementSibling; if (sp) sp.textContent = t.checked ? '开启（1）' : '关闭（0）';
+  } else {
+    holder.paramForm[key] = t.value;
+  }
+  if (fromChange) {
+    if (prefix === 'cv') updateChatvoiceDynamic(); else updateChatseedDynamic();
+  } else if (prefix === 'cv') {
+    const hint = $('cvFixedHint');
+    if (hint) hint.textContent = '本批表单参数：' + (clParamSummary('cv') || '—') + '（只影响本批候选；点「保存为正式合成配置」才会给正式合成用）';
+  } else {
+    const hint = $('cseedFormHint');
+    if (hint) hint.textContent = '本次表单参数：' + (clParamSummary('cs') || '—') + '（只影响本批试听；点「保存为正式合成配置」才会给正式合成用）';
+  }
+}
+async function clResetForm(prefix) {
+  let meta;
+  try { meta = await loadChatlabMeta(true); } catch (e) { toast('读取正式配置失败：' + e.message, 'error'); return; }
+  const holder = prefix === 'cv' ? S.cv : S.cseed;
+  clInitForm(prefix, holder, meta.formal || {});
+  if (prefix === 'cv') updateChatvoiceDynamic(); else updateChatseedDynamic();
+  toast('已读回当前正式合成配置值（尚未保存）', 'info');
+}
+async function clSaveFormal(prefix) {
+  let params;
+  try { params = clCollectParams(prefix); } catch (e) { toast(e.message, 'error'); return; }
+  const meta = clMeta() || {};
+  const formal = meta.formal || {};
+  const labelMap = {};
+  clAllParams().forEach(function (p) { labelMap[p.key] = p.label; });
+  const diffs = [];
+  Object.keys(params).forEach(function (k) {
+    if (String(formal[k]) !== String(params[k])) diffs.push('· ' + (labelMap[k] || k) + '（' + k + '）：' + formal[k] + ' → ' + params[k]);
+  });
+  const ok = await confirmDlg({
+    title: '把这套参数保存为正式合成配置？',
+    body: '保存后正式合成（批量制作）与后续找种子、随机音色任务都用这份配置（写入 .cache\\chattts_formal.json，不改 .env）。\n\n' + (diffs.length ? ('与当前正式配置的差异：\n' + diffs.join('\n')) : '（与当前正式配置相同）'),
+    okText: '保存为正式配置'
+  });
+  if (!ok) return;
+  try {
+    const r = await api('/api/chattts/lab/formal', { method: 'POST', body: { params: params } });
+    if (S.chatlab && S.chatlab.meta) { S.chatlab.meta.formal = r.formal; S.chatlab.meta.formal_saved = true; S.chatlab.rev = (S.chatlab.rev || 0) + 1; }
+    if (S.cseed.config) { S.cseed.config.params = r.formal; S.cseed.params = r.formal; }
+    if (S.cv.config) S.cv.config.params = r.formal;
+    if (S.cseed.paramForm) clInitForm('cs', S.cseed, r.formal);
+    if (S.cv.paramForm) clInitForm('cv', S.cv, r.formal);
+    toast('已保存为正式合成配置：正式合成、找种子、随机音色任务都会使用它', 'success');
+    updateChatseedDynamic(); updateChatvoiceDynamic();
+  } catch (e) { toast('保存正式配置失败：' + e.message, 'error'); }
+}
+function updateChatseedView() {
+  const view = (S.cseed && S.cseed.view) || 'seed';
+  const ws = $('cseedWorkspace'), vw = $('cvWorkspace');
+  if (ws) ws.hidden = view !== 'seed';
+  if (vw) vw.hidden = view !== 'voice';
+  const p = $('panelChatseed');
+  if (p) p.querySelectorAll('.nr-cs-subtab').forEach(function (b) {
+    const on = b.dataset.view === view;
+    b.classList.toggle('is-on', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+}
+
+/* ---------------- ChatTTS 专用找种子（独立面板：不使用白洁样板与相似度评分，只换 text_seed） ---------------- */
+function chatSeedAvailable() { return !!(S.ov && S.ov.tts_engine === 'chattts'); }
+function cseedProgressHtml() {
+  const c = S.cseed, job = c.job;
+  if (c.loading) return '<span class="nr-seedstatus is-loading"><span class="nr-led nr-led--warn nr-led--pulse nr-led--sm"></span><span>正在读取 ChatTTS 固定参数与本书音色…</span></span>';
+  if (!job || !job.job_id) return '<span class="nr-seedstatus"><span class="nr-led nr-led--off nr-led--sm"></span><span>准备就绪：填写试听文本与种子后开始（ChatTTS 独立链路）</span></span>';
+  const running = job.status === 'running';
+  const cls = running ? 'is-loading' : (job.status === 'done' ? 'is-ok' : (job.status === 'cancelled' ? '' : 'is-err'));
+  const led = running ? 'warn' : (job.status === 'done' ? 'ok' : (job.status === 'cancelled' ? 'off' : 'err'));
+  const pct = job.total ? Math.round((job.done || 0) * 100 / job.total) : 0;
+  return '<div class="nr-qseed-prog"><div class="nr-qseed-prog__row"><span class="nr-seedstatus ' + cls + '" role="status" aria-live="polite"><span class="nr-led nr-led--' + led + (running ? ' nr-led--pulse' : '') + ' nr-led--sm"></span><span>' + esc(job.message || (running ? 'ChatTTS 批量合成中…' : '')) + '</span></span><span class="nr-qseed-prog__num">' + (job.done || 0) + '/' + (job.total || 0) + '</span></div>' +
+    '<div class="nr-qseed-prog__bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + pct + '"><i style="width:' + pct + '%"></i></div></div>';
+}
+function cseedResultsSig(job) {
+  if (!job || !job.job_id) return 'none';
+  const info = seedInfoValid();
+  const curSeed = info ? info.seed : '';
+  const items = job.items || [];
+  return [job.job_id, job.status, 'cur:' + curSeed, items.map(function (it) { return [it.seed, it.error ? 'e' : '', it.url || '', it.duration_s == null ? '-' : it.duration_s].join(':'); }).join(',')].join('|');
+}
+function cseedResultsHtml() {
+  const job = S.cseed.job;
+  if (!job || !job.job_id) return '<div class="nr-empty nr-empty--small"><div class="nr-empty__desc">ChatTTS 试听结果会显示在这里：每个种子对应一条真实传 text_seed 的合成音频，按生成顺序列出，不做样板相似度打分</div></div>';
+  if (job.status === 'error') return '<div class="nr-inlineerr" role="alert">' + icon('alert-circle', 13) + '<span>' + esc(job.error || job.message || '上一批 ChatTTS 任务失败') + '</span></div>';
+  if (job.status === 'cancelled') return '<div class="nr-hint">上一批 ChatTTS 任务已停止，结果未完成；请重新开始。</div>';
+  const items = (job.items || []).slice();
+  if (!items.length) return job.status === 'running' ? '<div class="nr-hint">正在等待第一条合成结果…</div>' : '<div class="nr-hint">没有返回试听音频</div>';
+  const info = seedInfoValid();
+  const rows = [];
+  items.forEach(function (it, idx) {
+    if (it.error != null || !it.url) {
+      rows.push('<div class="nr-qseedres is-error"><div class="nr-qseedres__head"><span class="nr-qseedres__seed">种子 ' + esc(String(it.seed)) + '</span><span class="nr-tag nr-tag--err">合成失败</span></div><div class="nr-qseedres__err">' + esc(it.error || '（未返回音频）') + '</div></div>');
+      return;
+    }
+    const isCur = !!(info && Number(info.seed) === Number(it.seed));
+    const busy = S.seed.selecting != null;
+    let badges = '';
+    if (isCur) badges += '<span class="nr-tag nr-tag--seed">当前使用中</span>';
+    const metas = [];
+    metas.push('时长 ' + (it.duration_s != null ? esc(String(it.duration_s)) + ' 秒' : '—'));
+    metas.push('语速 ' + (it.rate != null ? esc(String(it.rate)) + ' 字/秒' : '—'));
+    metas.push('基频 ' + (it.f0 != null ? esc(String(it.f0)) + ' Hz' : '—'));
+    if (it.elapsed_s != null) metas.push('合成耗时 ' + esc(String(it.elapsed_s)) + ' 秒');
+    rows.push('<div class="nr-qseedres"><div class="nr-qseedres__head">' +
+      '<span class="nr-qseedres__rank" title="生成顺序">' + (idx + 1) + '</span>' +
+      '<span class="nr-qseedres__seed">种子 ' + esc(String(it.seed)) + '</span>' + badges +
+      '<span class="nr-spacer"></span>' +
+      '<button class="nr-btn ' + (isCur ? 'nr-btn--secondary' : 'nr-btn--primary') + ' nr-btn--sm" data-action="cseed-use" data-seed="' + esc(String(it.seed)) + '"' + (isCur || busy ? ' disabled' : '') + '>' +
+      (S.seed.selecting === it.seed ? '<span class="nr-spin"></span>设为全书种子…' : (isCur ? '当前使用中' : '使用此种子')) + '</button></div>' +
+      '<div class="nr-qseedres__meta">' + metas.join(' · ') + '</div>' +
+      '<audio controls preload="none" data-qseed-audio="1" data-src="' + esc(it.url) + '" src="' + esc(it.url) + '"></audio></div>');
+  });
+  return rows.join('');
+}
+function renderChatseedModal() {
+  const m = $('chatseedModal'); if (!m || !S.cseed.open) return;
+  const c = S.cseed;
+  m.innerHTML = '<div class="nr-dialog nr-dialog--qseed" role="dialog" aria-modal="true" aria-labelledby="cseedTitle" tabindex="-1">' +
+    '<div class="nr-dialog__head"><h3 class="nr-dialog__title" id="cseedTitle">ChatTTS 专用找种子（独立链路）</h3><span class="nr-spacer"></span><button class="nr-iconbtn nr-iconbtn--sm" data-action="close-cseed" aria-label="关闭 ChatTTS 找种子" data-tip="关闭">' + icon('x', 13) + '</button></div>' +
+    '<div class="nr-dialog__body">' +
+      '<div id="cseedLoading" class="nr-hint" hidden></div>' +
+      '<div class="nr-seedgroup"><div class="nr-seedgroup__title">' + icon('waveform', 13) + '① 试听音色与固定参数（ChatTTS 预训练多音色 · 不使用样板音频）</div>' +
+        '<div class="nr-seedrow"><span class="nr-kv__k">试听音色</span><select id="cseedVoice" class="nr-select nr-qseed-grow" data-change="cseed-voice" aria-label="ChatTTS 试听音色"><option value="">正在读取预置音色…</option></select><span id="cseedVoiceHint" class="nr-hint"></span></div>' +
+        '<div class="nr-qseed-fixed">' +
+          '<span class="nr-qseed-chip">本书当前种子 <b id="cseedCurSeedChip">—</b></span>' +
+          '<span class="nr-qseed-chip">本书当前音色 <b id="cseedBookVoiceChip">—</b></span>' +
+          '<span class="nr-qseed-chip">实际模型 <b id="cseedModelChip">—</b></span>' +
+          '<span class="nr-qseed-chip">温度 temperature（控制语音生成的随机性，越低越稳定、越高变化越明显） <b id="cseedTempChip">—</b></span>' +
+          '<span class="nr-qseed-chip">累计采样范围 top_p（按概率从高到低累计到 0.7 的候选词中选择，越小越集中） <b id="cseedTopPChip">—</b></span>' +
+          '<span class="nr-qseed-chip">候选词数量 top_k（每一步最多考虑 20 个候选词） <b id="cseedTopKChip">—</b></span>' +
+          '<span class="nr-qseed-chip">语速 speed <b id="cseedSpeedChip">—</b></span>' +
+          '<span class="nr-qseed-chip">跳过文本改写 skip_refine <b id="cseedRefineChip">—</b></span>' +
+          '<span class="nr-qseed-chip">文本字数 <b id="cseedMaxCharsChip">不设上限</b></span>' +
+        '</div>' +
+        '<div class="nr-qseed-fixed">' +
+          '<span class="nr-qseed-chip">种子传递 <b>text_seed 请求级随机种子</b></span>' +
+          '<span class="nr-qseed-chip">参考样本 <b>不使用（ChatTTS 不接收参考录音）</b></span>' +
+          '<span class="nr-qseed-chip">相似度评分 <b>不做（按耳朵试听比较）</b></span>' +
+        '</div>' +
+        '<div class="nr-seedgroup__hint">ChatTTS 是预训练多音色种子模型：音色由 speaker 目录的预置说话人向量决定（共 24 个预置音色），本面板可临时选择本次试听用哪个音色，默认跟随本书当前音色；选择只影响本次试听，不改写本书朗读音色（正式合成请在主页面「朗读设置 → 音色」切换）。不会拿白洁样板克隆声音。采样参数与正式合成统一锁定（temperature=0.3、top_p=0.7、top_k=20、speed=5、skip_refine=1 不改写原文），不随页面其他输入框变化。种子只改 text_seed，影响语气、停顿和韵律细节，不会把所选音色变成另一个人。</div>' +
+      '</div>' +
+      '<div class="nr-seedgroup"><div class="nr-seedgroup__title">' + icon('file-text', 13) + '② 试听文本（原样送 ChatTTS，不改写）</div>' +
+        '<textarea id="cseedTestText" class="nr-textarea nr-mt4" rows="6" style="display:block;width:100%;max-width:100%;min-width:0;box-sizing:border-box;resize:horizontal" placeholder="在此填写本次试听的小说正文，不设字数上限；仅用于这一批种子试听，不修改小说原文、切段稿或生产标注" aria-label="ChatTTS 试听文本"></textarea>' +
+        '<div class="nr-seedrow nr-seedrow--end"><span id="cseedTestCount" class="nr-seedcounter">0 字</span></div>' +
+        '<div class="nr-seedrow"><button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="cseed-load-test" id="btnCseedLoadTest">' + icon('file-text', 12) + '<span>从本书取一段正文</span></button><span id="cseedTestMsg" class="nr-hint"></span></div>' +
+      '</div>' +
+      '<div class="nr-seedgroup"><div class="nr-seedgroup__title">' + icon('zap', 13) + '③ 批量种子（只换 text_seed，音色和采样参数固定）</div>' +
+        '<div class="nr-seedrow"><span class="nr-kv__k">指定种子</span><input id="cseedSeeds" class="nr-input nr-qseed-grow" type="text" placeholder="如 12345, 54321, 777（逗号或空格分隔，最多 20 个）；留空则按右侧数量随机" aria-label="指定种子列表"></div>' +
+        '<div class="nr-seedrow"><span class="nr-kv__k">随机数量</span><div class="nr-stepper"><button id="cseedCountDec" data-action="cseed-count" data-delta="-1" aria-label="减少随机种子数量">−</button><input id="cseedCount" type="number" min="10" max="20" step="1" data-change="cseed-count" aria-label="随机种子数量"><button id="cseedCountInc" data-action="cseed-count" data-delta="1" aria-label="增加随机种子数量">+</button></div><span id="cseedCountHint" class="nr-hint"></span></div>' +
+        '<div class="nr-seedrow"><button id="btnCseedStart" class="nr-btn nr-btn--primary nr-btn--sm" data-action="cseed-start">' + icon('zap', 12) + '<span>开始 ChatTTS 找种子</span></button><button id="btnCseedStop" class="nr-btn nr-btn--danger nr-btn--sm" data-action="cseed-stop" hidden>' + icon('stop', 11) + '<span>停止</span></button></div>' +
+        '<div id="cseedStatus" class="nr-mt6"></div>' +
+        '<div id="cseedErr" class="nr-inlineerr" role="alert" hidden></div>' +
+      '</div>' +
+      '<div class="nr-seedgroup"><div class="nr-seedgroup__title">' + icon('headphones', 13) + '④ 试听结果（按生成顺序列出，不做相似度排名）</div>' +
+        '<div id="cseedRefInfo" class="nr-seedgroup__hint"></div>' +
+        '<div id="cseedResults" class="nr-qseedresults"></div>' +
+        '<div class="nr-seedgroup__hint">每个种子都以 text_seed 真实调用 ChatTTS-ui /tts 重新推理，文件保存在 work\\&lt;书号&gt;\\chatseed\\jobs\\&lt;任务号&gt;\\cs_&lt;种子&gt;.wav，不复用旧音频，也不与 Qwen3 quickseed、GPT gptseed 目录混放。ChatTTS 在 GTX 1080 上逐条推理较慢，10~20 个种子需要几分钟，等整批结束或边出边试听都可以。</div>' +
+      '</div>' +
+      cvSectionHtml() +
+    '</div>' +
+    '<div class="nr-dialog__foot"><span id="cseedFootMeta" class="nr-seedfootbar"></span><span class="nr-spacer"></span><button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="close-cseed">关闭</button></div>' +
+    '</div>';
+  updateChatseedDynamic();
+  updateChatvoiceDynamic();
+}
+function renderChatseedPage() {
+  const p = $('panelChatseed'); if (!p || !S.cseed.open) return;
+  const view = S.cseed.view || 'seed';
+  p.innerHTML = '<div class="nr-panel__head">' +
+    '<span class="nr-panel__title">' + icon('headphones', 13) + '快速找种子</span>' +
+    '<div class="nr-cs-subtabs" role="tablist" aria-label="快速找种子视图">' +
+      '<button class="nr-cs-subtab' + (view === 'seed' ? ' is-on' : '') + '" role="tab" aria-selected="' + (view === 'seed') + '" data-action="cseed-view" data-view="seed">找种子（text_seed）</button>' +
+      '<button class="nr-cs-subtab' + (view === 'voice' ? ' is-on' : '') + '" role="tab" aria-selected="' + (view === 'voice') + '" data-action="cseed-view" data-view="voice">随机音色探索</button>' +
+    '</div>' +
+    '<span class="nr-spacer"></span>' +
+    '<button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="goto-batch">前往批量制作</button>' +
+    '</div>' +
+    '<div id="cseedPageBody" class="nr-panel__body nr-chatseedpage__body">' +
+      '<div id="cseedLoading" class="nr-hint" hidden></div>' +
+      '<div id="cseedWorkspace" class="nr-cs-work"' + (view === 'seed' ? '' : ' hidden') + '>' +
+        '<aside class="nr-cs-side" aria-label="找种子设置">' +
+          '<div class="nr-cs-side__scroll">' +
+            '<div class="nr-seedgroup"><div class="nr-seedgroup__title">' + icon('waveform', 13) + '① 试听音色（ChatTTS 预置 · 不使用样板音频）</div>' +
+              '<div class="nr-seedrow"><span class="nr-kv__k">试听音色</span><select id="cseedVoice" class="nr-select nr-qseed-grow" data-change="cseed-voice" aria-label="ChatTTS 试听音色"><option value="">正在读取预置音色…</option></select></div>' +
+              '<div id="cseedVoiceHint" class="nr-seedgroup__hint nr-mt4"></div>' +
+              '<div class="nr-qseed-fixed nr-mt6">' +
+                '<span class="nr-qseed-chip">本书当前种子 <b id="cseedCurSeedChip">—</b></span>' +
+                '<span class="nr-qseed-chip">本书当前音色 <b id="cseedBookVoiceChip">—</b></span>' +
+                '<span class="nr-qseed-chip">实际模型 <b id="cseedModelChip">—</b></span>' +
+                '<span class="nr-qseed-chip">种子传递 <b>text_seed</b></span>' +
+                '<span class="nr-qseed-chip">参考样本 <b>不使用</b></span>' +
+                '<span class="nr-qseed-chip">相似度评分 <b>不做</b></span>' +
+              '</div>' +
+              '<div class="nr-seedgroup__hint">ChatTTS 预训练多音色：音色由 speaker 目录的预置说话人向量决定，这里选只影响本次试听，不改本书朗读音色（正式音色在「批量制作 → 朗读设置 → 音色」切换）。不会拿白洁样板克隆声音。</div>' +
+            '</div>' +
+            '<div class="nr-seedgroup"><div class="nr-seedgroup__title">' + icon('file-text', 13) + '② 试听文本（原样送 ChatTTS，不改写）</div>' +
+              '<textarea id="cseedTestText" class="nr-textarea nr-mt4" rows="4" style="display:block;width:100%;max-width:100%;min-width:0;box-sizing:border-box;resize:vertical" placeholder="填写本次试听的小说正文，不设字数上限；只用于本批试听，不修改小说原文、切段稿或生产标注" aria-label="ChatTTS 试听文本"></textarea>' +
+              '<div class="nr-seedrow nr-seedrow--end"><span id="cseedTestCount" class="nr-seedcounter">0 字</span></div>' +
+              '<div class="nr-seedrow"><button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="cseed-load-test" id="btnCseedLoadTest">' + icon('file-text', 12) + '<span>从本书取一段正文</span></button><span id="cseedTestMsg" class="nr-hint"></span></div>' +
+            '</div>' +
+            '<div class="nr-seedgroup"><div class="nr-seedgroup__title">' + icon('sliders', 13) + '③ ChatTTS 参数（26 项可自由调整）</div>' +
+              '<div id="cseedParamEditor" class="nr-clparams"></div>' +
+              '<div class="nr-clparams-actions">' +
+                '<button class="nr-btn nr-btn--secondary nr-btn--sm" type="button" data-action="cl-reset" data-prefix="cs">' + icon('refresh', 11) + '<span>读回正式配置值</span></button>' +
+                '<button class="nr-btn nr-btn--secondary nr-btn--sm" type="button" data-action="cl-save-formal" data-prefix="cs">' + icon('check', 11) + '<span>保存为正式合成配置</span></button>' +
+              '</div>' +
+            '</div>' +
+            '<div class="nr-seedgroup"><div class="nr-seedgroup__title">' + icon('zap', 13) + '④ 批量种子（只换 text_seed，不换音色）</div>' +
+              '<div class="nr-seedrow"><span class="nr-kv__k">指定种子</span><input id="cseedSeeds" class="nr-input nr-qseed-grow" type="text" placeholder="如 12345, 54321, 777（逗号或空格分隔，最多 20 个）；留空则按数量随机" aria-label="指定种子列表"></div>' +
+              '<div class="nr-seedrow"><span class="nr-kv__k">随机数量</span><div class="nr-stepper"><button id="cseedCountDec" data-action="cseed-count" data-delta="-1" aria-label="减少随机种子数量">−</button><input id="cseedCount" type="number" min="10" max="20" step="1" data-change="cseed-count" aria-label="随机种子数量"><button id="cseedCountInc" data-action="cseed-count" data-delta="1" aria-label="增加随机种子数量">+</button></div><span id="cseedCountHint" class="nr-hint"></span></div>' +
+              '<div class="nr-seedgroup__hint">每个种子都以 text_seed 真实调用 ChatTTS-ui /tts 重新推理，音频存 work\\&lt;书号&gt;\\chatseed\\jobs\\&lt;任务号&gt;\\cs_&lt;种子&gt;.wav，不复用旧音频。GTX 1080 上逐条推理较慢，10~20 个种子需要几分钟，可以边出边试听。</div>' +
+            '</div>' +
+          '</div>' +
+          '<div class="nr-cs-side__foot">' +
+            '<div class="nr-cs-side__acts"><button id="btnCseedStart" class="nr-btn nr-btn--primary nr-btn--sm" data-action="cseed-start">' + icon('zap', 12) + '<span>开始 ChatTTS 找种子</span></button><button id="btnCseedStop" class="nr-btn nr-btn--danger nr-btn--sm" data-action="cseed-stop" hidden>' + icon('stop', 11) + '<span>停止</span></button></div>' +
+            '<div id="cseedFormHint" class="nr-seedgroup__hint"></div>' +
+            '<div id="cseedErr" class="nr-inlineerr" role="alert" hidden></div>' +
+          '</div>' +
+        '</aside>' +
+        '<section class="nr-cs-main" aria-label="找种子试听结果">' +
+          '<div class="nr-cs-main__head">' +
+            '<div class="nr-cs-main__headrow"><span class="nr-panel__title">试听结果</span><span id="cseedResultCount" class="nr-tag">0 条</span><span class="nr-spacer"></span><span class="nr-hint">按生成顺序 · 不做相似度排名</span></div>' +
+            '<div id="cseedStatus"></div>' +
+            '<div id="cseedRefInfo" class="nr-seedgroup__hint"></div>' +
+          '</div>' +
+          '<div id="cseedResults" class="nr-cs-results"></div>' +
+        '</section>' +
+      '</div>' +
+      '<div id="cvWorkspace" class="nr-cs-work"' + (view === 'voice' ? '' : ' hidden') + '>' +
+        cvWorkspaceHtml() +
+      '</div>' +
+    '</div>';
+  updateChatseedView();
+  updateChatseedDynamic();
+  updateChatvoiceDynamic();
+}
+function cseedCaptureAudio() {
+  const m = $('chatseedModal'), p = $('panelChatseed');
+  const roots = [m, p].filter(function (x) { return !!x; });
+  for (let i = 0; i < roots.length; i++) {
+    const a = Array.from(roots[i].querySelectorAll('audio')).find(function (x) { return !x.paused && !x.ended && x.dataset && x.dataset.src; });
+    if (a) return { src: a.dataset.src, t: a.currentTime || 0 };
+  }
+  return null;
+}
+function cseedRestoreAudio(root, p) {
+  if (!p || !root) return;
+  const a = Array.from(root.querySelectorAll('audio')).find(function (x) { return x.dataset && x.dataset.src === p.src; });
+  if (!a) return;
+  try { a.currentTime = p.t || 0; a.play().catch(function () {}); } catch (e) {}
+}
+function updateChatseedDynamic() {
+  const pageEl = $('panelChatseed'); if (!pageEl || !S.cseed.open) return;
+  const c = S.cseed;
+  const loadingEl = $('cseedLoading');
+  if (loadingEl) {
+    loadingEl.hidden = !(c.loading || c.loadError);
+    loadingEl.innerHTML = c.loading ? '<span class="nr-seedstatus is-loading"><span class="nr-led nr-led--warn nr-led--pulse nr-led--sm"></span><span>正在读取 ChatTTS 参数与本书音色…</span></span>'
+      : (c.loadError ? '<div class="nr-inlineerr" role="alert">' + icon('alert-circle', 13) + '<span>读取失败：' + esc(c.loadError) + '</span></div>' : '');
+  }
+  const job = c.job;
+  const running = !!(job && job.status === 'running');
+  const busy = !!(c.starting || running);
+  const p = c.params || {};
+  const voices = c.voices || [];
+  const vsel = $('cseedVoice');
+  if (vsel) {
+    const sig = voices.map(function (v) { return v.id; }).join(',') + '|' + (c.bookVoice || '');
+    if (vsel.dataset.sig !== sig) {
+      vsel.dataset.sig = sig;
+      vsel.innerHTML = voices.length ? voices.map(function (v) {
+        return '<option value="' + esc(v.id) + '">' + esc(v.label || v.id) + (v.id === c.bookVoice ? '（本书当前音色）' : '') + '</option>';
+      }).join('') : '<option value="">没有可用的 ChatTTS 预置音色</option>';
+    }
+    if (document.activeElement !== vsel) vsel.value = c.voice || '';
+    vsel.disabled = !!(busy || c.loading || !voices.length);
+  }
+  const vh = $('cseedVoiceHint');
+  if (vh) {
+    if (c.loading) vh.textContent = '正在读取预置音色…';
+    else if (!voices.length) vh.textContent = '未读到 ChatTTS 预置音色';
+    else if (!c.bookVoiceOk) vh.textContent = '本书当前音色不是 ChatTTS，仅本次试听使用所选音色；正式合成前请先到朗读设置切换';
+    else if (c.voice === c.bookVoice) vh.textContent = '跟随本书当前音色（共 ' + voices.length + ' 个预置音色可选）';
+    else vh.textContent = '仅本次试听临时切换（共 ' + voices.length + ' 个预置音色）；正式合成仍用本书音色';
+  }
+  const curSeedEl = $('cseedCurSeedChip');
+  if (curSeedEl) { const si = seedInfoValid(); curSeedEl.textContent = si ? (String(si.seed) + (si.custom ? '（自选）' : '（默认）')) : '—'; }
+  const bvc = $('cseedBookVoiceChip');
+  if (bvc) bvc.textContent = c.bookVoice ? (c.bookVoice + (c.bookVoiceLabel ? ' · ' + c.bookVoiceLabel : '') + (c.bookVoiceOk ? '' : '（非 ChatTTS）')) : '未设置（非 ChatTTS）';
+  const mc = $('cseedModelChip'); if (mc) mc.textContent = c.modelLabel || '—';
+  const tc = $('cseedTempChip'); if (tc) tc.textContent = String(p.temperature);
+  const pc = $('cseedTopPChip'); if (pc) pc.textContent = String(p.top_p);
+  const kc = $('cseedTopKChip'); if (kc) kc.textContent = String(p.top_k);
+  const sc = $('cseedSpeedChip'); if (sc) sc.textContent = String(p.speed);
+  const rc = $('cseedRefineChip'); if (rc) rc.textContent = String(p.skip_refine) === '1' ? '1（跳过改写，保持原文）' : String(p.skip_refine);
+  const xc = $('cseedMaxCharsChip'); if (xc) xc.textContent = '不设上限';
+  const tt = $('cseedTestText');
+  if (tt) {
+    if (document.activeElement !== tt) tt.value = c.testText || '';
+    tt.removeAttribute('maxlength');
+  }
+  const ttc = $('cseedTestCount');
+  if (ttc) { const n = (c.testText || '').length; ttc.textContent = n + ' 字'; ttc.className = 'nr-seedcounter'; }
+  const tmsg = $('cseedTestMsg'); if (tmsg) tmsg.textContent = c.testLoading ? '正在读取本书正文…' : (c.testMsg || '');
+  const blt = $('btnCseedLoadTest'); if (blt) blt.disabled = !!(c.testLoading || busy || c.loading);
+  const sd = $('cseedSeeds'); if (sd && document.activeElement !== sd) sd.value = c.seedsText || '';
+  const cnt = $('cseedCount'); if (cnt && document.activeElement !== cnt) cnt.value = c.count;
+  const lo = (c.defaults && c.defaults.seed_min) || 10, hi = (c.defaults && c.defaults.seed_max) || 20;
+  const chint = $('cseedCountHint');
+  if (chint) chint.textContent = '随机 ' + lo + '~' + hi + ' 个；指定种子时忽略随机数量';
+  const cdec = $('cseedCountDec'), cinc = $('cseedCountInc');
+  if (cdec) cdec.disabled = busy; if (cinc) cinc.disabled = busy;
+  const btnStart = $('btnCseedStart');
+  const voiceOk = !!(c.voice && (c.voices || []).some(function (v) { return v.id === c.voice; }));
+  if (btnStart) {
+    const canStart = !!(chatSeedAvailable() && voiceOk && c.testText && String(c.testText).trim() && clMeta());
+    btnStart.disabled = !(canStart && !busy && !c.loading);
+    btnStart.title = !chatSeedAvailable() ? '当前不是 ChatTTS 模式' : (!clMeta() ? 'ChatTTS 参数说明尚未加载完成' : (!voiceOk ? '请先选择本次试听用的 ChatTTS 预置音色' : (!String(c.testText || '').trim() ? '请先填写本次试听文本' : '')));
+    btnStart.innerHTML = c.starting ? '<span class="nr-spin"></span><span>正在启动…</span>' : (running ? '<span class="nr-spin"></span><span>ChatTTS 批量合成中 ' + (job.done || 0) + '/' + (job.total || 0) + '…</span>' : icon('zap', 12) + '<span>开始 ChatTTS 找种子</span>');
+  }
+  const btnStop = $('btnCseedStop');
+  if (btnStop) { btnStop.hidden = !running; btnStop.disabled = !!c.stopping; btnStop.innerHTML = c.stopping ? '<span class="nr-spin"></span><span>停止中…</span>' : icon('stop', 11) + '<span>停止</span>'; }
+  const errEl = $('cseedErr');
+  if (errEl) {
+    const em = !chatSeedAvailable() ? '当前不是 ChatTTS 模式：请先在「批量制作 → 朗读设置」里切换 TTS 引擎'
+      : (c.error || (job && job.status === 'error' ? (job.error || 'ChatTTS 批量试听失败') : ''));
+    errEl.hidden = !em; errEl.innerHTML = em ? icon('alert-circle', 13) + '<span>' + esc(em) + '</span>' : '';
+  }
+  const stEl = $('cseedStatus'); if (stEl) stEl.innerHTML = cseedProgressHtml();
+  const riEl = $('cseedRefInfo');
+  if (riEl) {
+    if (job && job.params && job.params.test_text) {
+      const jp = job.params;
+      riEl.textContent = '上批音色：' + (jp.voice || '—') + (jp.voice_label ? '（' + jp.voice_label + '）' : '')
+        + ' · 上批参数 T' + jp.temperature + ' top_p ' + jp.top_p + ' top_k ' + jp.top_k + ' 重复惩罚 ' + (jp.repetition_penalty != null ? jp.repetition_penalty : '—') + ' speed ' + jp.speed + ' skip_refine ' + jp.skip_refine
+        + ' · 上批试听文本：' + jp.test_text;
+    } else riEl.textContent = '试听音色取 ① 下拉框（默认跟随本书当前 ChatTTS 音色），试听文本取 ② 输入框，参数取 ③ 表单（默认当前正式配置，可临时改）；尚未跑过 ChatTTS 找种子任务。';
+  }
+  const rcEl = $('cseedResultCount');
+  if (rcEl) rcEl.textContent = (job && job.job_id ? ((job.items || []).length + ' 条' + (job.total ? ' / 计划 ' + job.total : '')) : '0 条');
+  clRenderEditor('cseedParamEditor', 'cs', c);
+  const resEl = $('cseedResults');
+  if (resEl) {
+    const sig = cseedResultsSig(job);
+    if (resEl.dataset.sig !== sig) {
+      const playing = cseedCaptureAudio();
+      resEl.dataset.sig = sig;
+      resEl.innerHTML = cseedResultsHtml();
+      cseedRestoreAudio(resEl, playing);
+    }
+  }
+  const formHint = $('cseedFormHint');
+  if (formHint) formHint.textContent = '本次表单参数：' + (clParamSummary('cs') || '—') + '（只影响本批试听，不改正式配置；调好可点 ③ 里的「保存为正式合成配置」）';
+  updateChatvoiceDynamic();
+}
+async function loadChatseedState(token) {
+  const c = S.cseed, bid = S.bid;
+  try {
+    const r = await api('/api/book/' + encodeURIComponent(bid) + '/chatseed');
+    if (token !== c.token || !c.open || S.bid !== bid) return;
+    c.loading = false; c.loadError = '';
+    c.config = r.config || null;
+    c.defaults = r.defaults || c.defaults;
+    c.fixed = (r.config && r.config.fixed) || null;
+    c.voices = r.voices || [];
+    c.voiceCount = r.voice_count || c.voices.length;
+    c.bookVoice = r.book_voice || '';
+    c.bookVoiceLabel = r.book_voice_label || '';
+    c.bookVoiceOk = !!r.book_voice_ok;
+    c.engine = r.engine || 'chattts'; c.adapter = r.adapter || ''; c.model = r.model || ''; c.modelLabel = r.model_label || '';
+    if (r.config && r.config.params) {
+      const lp = r.config.params;
+      c.params = lp;
+      if (!c.paramForm && clMeta()) clInitForm('cs', c, lp);
+    }
+    c.job = r.job && r.job.job_id ? r.job : null;
+    if (c.job && c.job.params && c.job.params.test_text && !c.testText) c.testText = c.job.params.test_text;
+    // 试听音色：保留面板已选且仍有效的；否则优先上次任务用的音色；再否则按服务端默认（本书音色或默认预置音色）
+    const vids = c.voices.map(function (v) { return v.id; });
+    const jobVoice = (c.job && c.job.params && c.job.params.voice) || '';
+    const pick = (vids.indexOf(c.voice) >= 0) ? c.voice : (vids.indexOf(jobVoice) >= 0 ? jobVoice : (vids.indexOf(r.voice) >= 0 ? r.voice : (vids[0] || '')));
+    c.voice = pick;
+    const pickedVoice = c.voices.find(function (v) { return v.id === pick; });
+    c.voiceLabel = pickedVoice ? (pickedVoice.label || '') : (pick ? (r.voice_label || '') : '');
+    c.error = '';
+    if (r.seed_info) applySeedInfo(r.seed_info, bid);
+    updateChatseedDynamic();
+    if (c.job && c.job.status === 'running') startCseedPoll();
+  } catch (e) {
+    if (token !== c.token || !c.open) return;
+    c.loading = false; c.loadError = e.message || String(e);
+    updateChatseedDynamic();
+  }
+}
+async function loadCseedTestText(showToast) {
+  const c = S.cseed, bid = S.bid;
+  if (!bid || c.testLoading) return;
+  c.testLoading = true; c.testMsg = ''; c.error = '';
+  updateChatseedDynamic();
+  try {
+    const ch = (S.readChapter != null ? ('?chapter=' + encodeURIComponent(S.readChapter)) : '');
+    const r = await api('/api/book/' + encodeURIComponent(bid) + '/chatseed/testtext' + ch);
+    if (S.bid !== bid || !c.open) return;
+    c.testLoading = false;
+    c.testText = String(r.text || '');
+    c.testMsg = '已取：' + (r.title || '') + '（' + (r.source_label || '') + '，' + String(c.testText.length) + ' 字）';
+    updateChatseedDynamic();
+    if (showToast) toast('已从本书取一段试听文本', 'success');
+  } catch (e) {
+    if (S.bid !== bid || !c.open) return;
+    c.testLoading = false;
+    c.testMsg = '取正文失败：' + e.message;
+    updateChatseedDynamic();
+    if (showToast) toast(c.testMsg, 'error');
+  }
+}
+async function openChatseedPage() {
+  if (!S.bid) return;
+  const c = S.cseed;
+  if (c.open && c.bid === S.bid) {
+    if (!$('cseedPageBody')) renderChatseedPage();
+    const token = ++c.token;
+    await loadChatseedState(token);
+    await loadChatvoiceState();
+    return;
+  }
+  // 首次打开或切换到另一本书时重置 ChatTTS 任务状态，避免跨书复用旧结果
+  stopCseedPoll();
+  c.bid = S.bid; c.job = null; c.testText = ''; c.error = ''; c.testMsg = '';
+  c.voices = []; c.voice = ''; c.voiceLabel = ''; c.bookVoice = ''; c.bookVoiceLabel = ''; c.bookVoiceOk = false;
+  c.paramForm = null; c.paramFormRev = 0;
+  const cv = S.cv;
+  stopCvPoll();
+  cv.bid = S.bid; cv.job = null; cv.samples = []; cv.sample = ''; cv.sampleText = ''; cv.sampleTextDirty = false;
+  cv.error = ''; cv.starting = false; cv.stopping = false; cv.saving = '';
+  cv.retestJob = null; cv.retestVoice = ''; cv.retestSeeds = ''; cv.retestCount = ''; cv.retestStarting = false; cv.retestStopping = false; cv.retestError = '';
+  cv.paramForm = null; cv.paramFormRev = 0;
+  c.open = true;
+  const token = ++c.token;
+  c.loading = true; c.loadError = ''; c.starting = false; c.stopping = false; c.testLoading = false;
+  renderChatseedPage();
+  await loadChatseedState(token);
+  await loadChatvoiceState();
+}
+function pauseCseedAudio() {
+  const p = $('panelChatseed'); if (!p) return;
+  p.querySelectorAll('audio').forEach(function (a) { try { if (!a.paused) a.pause(); } catch (e) {} });
+}
+function openChatseedModal() {
+  // 独立页签后保留旧入口名：批量制作页的“ChatTTS 找种子”按钮直接跳到“快速找种子”页签，不再弹模态框
+  if (!S.bid) { toast('先从左侧打开一本书', 'warning'); return; }
+  if (!chatSeedAvailable()) { toast('当前不是 ChatTTS 模式：请先在“朗读设置”里切换 TTS 引擎', 'warning'); return; }
+  switchTab('chatseed');
+}
+function closeCseedModal() {
+  const m = $('chatseedModal'), p = $('panelChatseed');
+  const c = S.cseed;
+  c.open = false; c.token += 1;
+  stopCseedPoll();
+  stopCvPoll();
+  [m, p].forEach(function (root) {
+    if (!root) return;
+    root.querySelectorAll('audio').forEach(function (a) { try { a.pause(); a.removeAttribute('src'); a.load(); } catch (e) {} });
+  });
+  if (p) p.innerHTML = '';
+  if (m) { if (S.modalStack.indexOf(m) >= 0) hideModalEl(m); else m.hidden = true; m.innerHTML = ''; }
+  c.starting = false; c.stopping = false; c.testLoading = false;
+}
+function stopCseedPoll() {
+  const c = S.cseed;
+  if (c.pollTimer) { clearTimeout(c.pollTimer); c.pollTimer = null; }
+}
+function startCseedPoll() {
+  const c = S.cseed;
+  stopCseedPoll();
+  const job = c.job;
+  if (!job || job.status !== 'running') return;
+  const bid = S.bid, jid = job.job_id;
+  const tick = async function () {
+    c.pollTimer = null;
+    if (!c.open || S.bid !== bid) return;
+    try {
+      const ctl = new AbortController();
+      const tm = setTimeout(function () { ctl.abort(); }, 8000);
+      let r = null;
+      try { r = await api('/api/book/' + encodeURIComponent(bid) + '/chatseed', { signal: ctl.signal }); }
+      finally { clearTimeout(tm); }
+      if (!c.open || S.bid !== bid || !c.job || c.job.job_id !== jid) return;
+      const prev = c.job.status;
+      const nj = r.job && r.job.job_id === jid ? r.job : null;
+      if (nj) c.job = nj;
+      if (r.seed_info) applySeedInfo(r.seed_info, bid);
+      updateChatseedDynamic();
+      if (c.job.status !== 'running') {
+        if (prev === 'running') {
+          if (c.job.status === 'done') toast('ChatTTS 找种子完成：成功 ' + ((c.job.items || []).filter(function (x) { return !x.error && x.url; }).length) + ' 个种子，请逐条试听', 'success');
+          else if (c.job.status === 'cancelled') toast('ChatTTS 找种子已停止', 'info');
+          else if (c.job.status === 'error') toast('ChatTTS 找种子失败：' + (c.job.error || ''), 'error');
+        }
+        return;
+      }
+    } catch (e) { /* 超时或断连：下一轮再取 */ }
+    if (c.open && S.bid === bid && c.job && c.job.job_id === jid && c.job.status === 'running')
+      c.pollTimer = setTimeout(tick, 1200);
+  };
+  c.pollTimer = setTimeout(tick, 1200);
+}
+async function startCseedBatch() {
+  const c = S.cseed, bid = S.bid;
+  if (!bid || c.starting || (c.job && c.job.status === 'running')) return;
+  if (!chatSeedAvailable()) { c.error = '当前不是 ChatTTS 模式：请先在“朗读设置”里切换 TTS 引擎'; updateChatseedDynamic(); toast(c.error, 'warning'); return; }
+  const testText = String(c.testText || '').trim();
+  if (!testText) { c.error = '请先在 ② 试听文本里填写本次试听文本'; updateChatseedDynamic(); toast(c.error, 'warning'); const el = $('cseedTestText'); if (el) el.focus(); return; }
+  let seeds = null;
+  const rawSeeds = String(c.seedsText || '').trim();
+  if (rawSeeds) {
+    const parts = rawSeeds.replace(/[，、;；\s]+/g, ',').split(',').filter(function (x) { return x !== ''; });
+    if (!parts.length || parts.length > 20) { c.error = '指定种子 1~20 个'; updateChatseedDynamic(); toast(c.error, 'warning'); return; }
+    seeds = [];
+    for (let i = 0; i < parts.length; i++) {
+      if (!/^\d+$/.test(parts[i]) || Number(parts[i]) > 2147483647) { c.error = '种子必须是 0~2147483647 的整数：' + parts[i]; updateChatseedDynamic(); toast(c.error, 'warning'); return; }
+      const n = Number(parts[i]);
+      if (seeds.indexOf(n) < 0) seeds.push(n);
+    }
+    if (!seeds.length) { c.error = '至少需要 1 个种子'; updateChatseedDynamic(); toast(c.error, 'warning'); return; }
+  }
+  const lo = (c.defaults && c.defaults.seed_min) || 10, hi = (c.defaults && c.defaults.seed_max) || 20;
+  const count = clampNum(parseInt(c.count, 10) || (c.defaults && c.defaults.seed_default) || 12, lo, hi);
+  c.starting = true; c.error = '';
+  updateChatseedDynamic();
+  let seedParams;
+  try { seedParams = clCollectParams('cs'); } catch (e) { c.starting = false; c.error = e.message; updateChatseedDynamic(); toast(e.message, 'error'); return; }
+  try {
+    const body = { test_text: testText, voice: c.voice, params: seedParams };
+    if (seeds) body.seeds = seeds; else body.count = count;
+    const r = await api('/api/book/' + encodeURIComponent(bid) + '/chatseed/start', { method: 'POST', body: body });
+    if (S.bid !== bid || !c.open) return;
+    c.starting = false;
+    c.job = r.job || null;
+    if (r.voices) { c.voices = r.voices; c.voiceCount = r.voice_count || r.voices.length; }
+    if (r.book_voice !== undefined) { c.bookVoice = r.book_voice || ''; c.bookVoiceLabel = r.book_voice_label || ''; c.bookVoiceOk = !!r.book_voice_ok; }
+    const jv = (c.job && c.job.params && c.job.params.voice) || '';
+    const pv = c.voices.find(function (v) { return v.id === jv; });
+    if (jv && pv) { c.voice = jv; c.voiceLabel = pv.label || ''; }
+    if (r.model_label) { c.model = r.model || ''; c.modelLabel = r.model_label; }
+    updateChatseedDynamic();
+    startCseedPoll();
+    toast('已开始 ChatTTS 找种子：' + ((r.job && r.job.total) || 0) + ' 个种子，只换 text_seed，音色与参数取当前表单值', 'info');
+  } catch (e) {
+    c.starting = false; c.error = e.message;
+    updateChatseedDynamic(); toast('开始失败：' + e.message, 'error');
+  }
+}
+async function stopCseedBatch() {
+  const c = S.cseed, bid = S.bid;
+  if (!bid || c.stopping || !c.job || c.job.status !== 'running') return;
+  c.stopping = true; updateChatseedDynamic();
+  try {
+    await api('/api/book/' + encodeURIComponent(bid) + '/chatseed/stop', { method: 'POST', body: {} });
+    toast('已请求停止，等当前这条 ChatTTS 合成结束', 'info');
+  } catch (e) { toast('停止失败：' + e.message, 'error'); }
+  c.stopping = false; updateChatseedDynamic();
+}
+async function useCseedFromResult(seed) {
+  if (!S.bid) return;
+  const info = seedInfoValid();
+  if (info && Number(info.seed) === Number(seed)) { toast('当前已是该种子', 'info'); return; }
+  const c = S.cseed, jp = (c.job && c.job.params) || {};
+  const previewVoice = jp.voice || c.voice || '';
+  const voiceDiff = !!(previewVoice && c.bookVoice && previewVoice !== c.bookVoice);
+  const voiceNote = voiceDiff ? '注意：这批试听用的是音色 ' + previewVoice + '，与本书当前朗读音色 ' + c.bookVoice + ' 不同；选用种子只改全书种子，不改音色（正式合成仍用本书音色，可在「朗读设置 → 音色」修改）。' : '';
+  const synthDone = Number((S.book && S.book.summary && S.book.summary.synth_done) || 0);
+  if (synthDone > 0) {
+    const ok = await confirmDlg({
+      title: '选用种子 ' + seed + '？',
+      body: '本书已合成的 ' + synthDone + ' 章音频将全部作废，需要重新合成后生效。' + (voiceNote ? '\n' + voiceNote : ''),
+      okText: '使用此种子', danger: true
+    });
+    if (!ok) return;
+  }
+  // ChatTTS 不使用 GPT 条件快照，不传 job_id（服务端只对 GPT-SoVITS 写条件）
+  const ok = await selectBookSeed(Number(seed), '');
+  if (ok) {
+    if (voiceDiff) toast('种子已设为全书种子；试听音色 ' + previewVoice + ' 未改本书朗读音色 ' + c.bookVoice + '，正式合成按「朗读设置 → 音色」执行', 'info');
+    updateChatseedDynamic();
+  }
+}
+
+/* ---------------- ChatTTS 随机音色探索（随机采样新说话人向量 → 样板文字合成 → 与样板对比排序） ---------------- */
+function cvDefaults() {
+  const d = (S.cv && S.cv.defaults) || {};
+  return {
+    count_min: d.count_min || 1, count_max: d.count_max || 200, count_default: d.count_default || 12,
+    voice_id_min: d.voice_id_min || 10000, voice_id_max: d.voice_id_max || 2147483647,
+    text_seed_min: d.text_seed_min || 1, text_seed_max: d.text_seed_max || 2147483647, text_seed_default: '',
+    text_max_chars: d.text_max_chars || 160,
+    retest_count_min: d.retest_count_min || 1, retest_count_max: d.retest_count_max || 20,
+    retest_count_default: d.retest_count_default || 5, retest_seed_max: d.retest_seed_max || 20
+  };
+}
+function cvSampleItem() {
+  const c = S.cv;
+  return (c.samples || []).find(function (x) { return x.name === c.sample; }) || null;
+}
+function cvExplainHtml() {
+  const rows = [
+    ['“随机采样”是什么', 'ChatTTS 用一组数字（叫“说话人向量”）描述一个人的嗓音。随机采样就是不给任何参考录音，直接从模型学到的声音分布里随机抽一组全新的向量，相当于在模型见过的海量嗓音里随机抽一个人。抽出来可能是男、可能是女、可能年轻也可能老，也可能根本不像样板——这是正常的，只能多抽一些，再用下面的打分和试听来筛。它不会拿样板录音去克隆声音。'],
+    ['候选号（也是随机种子）', '每个候选分配一个互不重复的数字编号（默认留空，每次从 10000～2147483647 随机抽取）。这个编号既决定抽到哪一组声音（同一个编号＝同一个人，再跑也是同一组声音，可复现），也是以后保存音色时用的编号。候选号从 10000 起，不会占用 speaker 目录里已有的 24 个预置音色。'],
+    ['候选数量（自己填）', '一次要随机抽多少个新音色，自己填任意数字：1 个也行，10 个、15 个、100 个都行（允许范围 1~200，默认 12 只是预填值，随时可改）。每个候选都要单独跑一次完整合成和对比，按条串行不并发，填得越多总耗时越长。'],
+    ['起始候选号', '默认留空：每次随机抽取本批候选号，不按顺序递增。填写具体编号后，只把该编号作为本批第一个候选，其余候选仍随机抽取；同一编号＝同一组声音，可复现。'],
+    ['文本种子 text_seed', '控制“同一个人读同一句话时”的细微变化：哪里停顿、语气轻重、句尾怎么收。它不会换人——同一个候选音色换文本种子还是同一个声音。默认留空：每个候选各自随机抽取一个文本种子，避免固定一个值持续压制某些音色；填写具体值时，本批所有候选都固定使用该值，便于复现。'],
+    ['固定文本种子复测', '在随机结果里看中某个候选（同一音色）后，用「复测文本种子」：候选号固定不变，只换一组固定的文本种子逐条重新合成、打分，比较同一音色在不同文本种子下的朗读表现。可以自己填一串固定种子（逗号或空格分隔，最多 20 个），也可以留空按右侧数量随机抽；结果按总分排序，并给出跨种子的稳定性统计（总分/基频/语速/时长的均值、标准差、极差），配合试听判断该音色稳不稳。复测不改变本书朗读音色，也不会把候选写进 speaker 目录。'],
+    ['温度 temperature', '控制每一步发音选择的随机程度：越低（如 0.3）越保守稳定，每次读法接近；越高越发散多变，容易出怪音、破音或跑调。本页参数区（②）可直接改，默认取当前正式合成配置；只影响本批候选，调好后点「保存为正式合成配置」才会给正式合成用。'],
+    ['累计采样范围 top_p', '模型每吐一个字，都会给所有可能的下一个字算概率。top_p=0.7 意思是：把候选字按概率从高到低排成一队、概率累计占到 70% 为止，只在这批最可能的字里随机挑，后面长尾的小概率字直接排除。数值越小越稳越保守，越大越发散。在参数区（②）直接改，默认取正式配置。'],
+    ['候选词数量 top_k', '在 top_p 之前再加一道限制：每一步最多只在概率最高的 top_k 个候选字里挑，避免生僻字或离谱发音。数值越小越保守，越大越灵活。在参数区（②）直接改，默认取正式配置。'],
+    ['语速 speed', 'ChatTTS 的语速档位（1~9，5 是默认速度，数字越大越快）。在参数区（②）直接改，默认取正式配置。'],
+    ['跳过文本改写 skip_refine', 'ChatTTS 默认会先让另一个模型把输入文字口语化改写一遍（可能增删字、改标点）。正式配置默认 1＝跳过改写，严格按你给的样板文字原样朗读，这样实测语速和时长才能和样板对得上；在参数区（②）直接改，默认取正式配置。'],
+    ['评分怎么算（满分 100）', '每条候选合成后都和样板音频对比：① 特征联合分（占 75%）：音高中心（中位基频与样板相差几个半音）、音高起伏轮廓、音色（共振峰 + 频谱形状 + 频谱质心）、语速、停顿节奏；② 对齐后波形分（占 25%）：先裁掉首尾静音、把两段语音时间轴对齐，再逐点比波形相关度和误差。总分 = 0.75×特征联合分 + 0.25×波形分，按总分从高到低排名。'],
+    ['标记与分数的局限', '“基频偏低 / 时长偏短 / 音高偏离”等标记只是按阈值提醒，帮你快速排除明显不像的。注意：分数高只说明客观声学特征接近样板，不等于人耳听起来就像样板；随机采样也不保证能抽到接近白洁的声音，要靠数量加运气，最终请自己试听对比（上方有原样板可播，每条候选也能单独播）。']
+  ];
+  return '<details class="nr-cv-explain" open><summary>功能与参数说明（这些名词是什么意思、数值代表什么，逐条写在这里）</summary>' +
+    rows.map(function (r) {
+      return '<div class="nr-cv-explain__row"><span class="nr-cv-explain__k">' + esc(r[0]) + '</span><span class="nr-cv-explain__v">' + esc(r[1]) + '</span></div>';
+    }).join('') + '</details>';
+}
+function cvTextSeedRowHtml(compact) {
+  const d = cvDefaults();
+  return '<div class="nr-seedrow"><span class="nr-kv__k">文本种子</span>' +
+    '<input id="cvTextSeed" class="nr-input" type="number" min="' + d.text_seed_min + '" max="' + d.text_seed_max + '" step="1" style="width:' + (compact ? 110 : 120) + 'px" placeholder="留空 = 每条随机" data-change="cv-text-seed" aria-label="文本种子">' +
+    '<span class="nr-hint">默认留空：每个候选各自随机；填写则本批固定</span></div>';
+}
+function cvRetestGroupHtml() {
+  const d = cvDefaults();
+  return '<div class="nr-seedgroup" id="cvRetestGroup">' +
+    '<div class="nr-seedgroup__title">' + icon('headphones', 13) + '③ 固定文本种子复测（同一音色，只换文本种子）</div>' +
+    '<div class="nr-seedgroup__hint">看中某个候选后，点右侧候选卡片的「复测文本种子」自动填入候选号（也可手填）：音色固定不变，只换文本种子逐条重新合成、打分，比较同一音色在不同文本种子下的表现，并统计稳定性。</div>' +
+    '<div class="nr-seedrow"><span class="nr-kv__k" title="复测候选号（同一音色）">复测候选</span><input id="cvRetestVoice" class="nr-input" type="number" min="' + d.voice_id_min + '" max="' + d.voice_id_max + '" step="1" style="width:110px" placeholder="点卡片自动填" data-change="cv-retest-voice" aria-label="复测候选号"><span id="cvRetestVoiceHint" class="nr-hint"></span></div>' +
+    '<div class="nr-seedrow"><span class="nr-kv__k" title="固定文本种子列表">固定种子</span><input id="cvRetestSeeds" class="nr-input nr-qseed-grow" type="text" placeholder="如 42, 1234, 8888（逗号或空格分隔，最多 ' + d.retest_seed_max + ' 个）；留空则随机抽" data-change="cv-retest-seeds" aria-label="固定文本种子列表"></div>' +
+    '<div class="nr-seedrow"><span class="nr-kv__k">随机数量</span><input id="cvRetestCount" class="nr-input" type="number" min="' + d.retest_count_min + '" max="' + d.retest_count_max + '" step="1" style="width:90px" data-change="cv-retest-count" aria-label="随机文本种子数量"><span class="nr-hint">种子列表留空时随机抽几个（' + d.retest_count_min + '~' + d.retest_count_max + '）</span></div>' +
+    '<div class="nr-seedrow"><button id="btnCvRetestStart" class="nr-btn nr-btn--primary nr-btn--sm" data-action="cv-retest-start">' + icon('zap', 12) + '<span>开始固定文本种子复测</span></button><button id="btnCvRetestStop" class="nr-btn nr-btn--danger nr-btn--sm" data-action="cv-retest-stop" hidden>' + icon('stop', 11) + '<span>停止</span></button></div>' +
+    '<div id="cvRetestStatus" class="nr-mt6"></div>' +
+    '<div id="cvRetestErr" class="nr-inlineerr" role="alert" hidden></div>' +
+    '</div>';
+}
+function cvRetestBlockHtml() {
+  return '<div id="cvRetestBlock" class="nr-cs-retest">' +
+    '<div class="nr-cs-main__headrow"><span class="nr-panel__title">固定文本种子复测</span><span id="cvRetestCountTag" class="nr-tag">0 条</span><span class="nr-spacer"></span><span class="nr-hint">同一音色 · 不同文本种子 · 按总分排序</span></div>' +
+    '<div id="cvRetestSummary" class="nr-seedgroup__hint"></div>' +
+    '<div id="cvRetestResults" class="nr-cs-results"></div>' +
+    '</div>';
+}
+function cvSectionHtml() {
+  const d = cvDefaults();
+  return '<div class="nr-seedgroup nr-cv-group" id="cvBlock">' +
+    '<div class="nr-seedgroup__title">' + icon('waveform', 13) + '⑤ 随机音色探索（随机抽新说话人向量 → 用样板文字合成 → 与样板对比排序）</div>' +
+    '<div class="nr-seedgroup__hint">这一块和上面 ①~④ 独立：不是从 24 个预置音色里选，而是随机抽全新的说话人向量；每个候选用<b>你在下面选的样板音频对应的样板文字</b>整段合成一条，再和这条样板做声学 + 波形对比并打分排名。不会克隆样板；点“设为本书音色”才会改本书朗读音色。</div>' +
+    '<div class="nr-seedrow"><span class="nr-kv__k">样板音频</span><select id="cvSample" class="nr-select nr-qseed-grow" data-change="cv-sample" aria-label="选择样板音频"><option value="">正在读取样板列表…</option></select><span id="cvSampleHint" class="nr-hint"></span></div>' +
+    '<div class="nr-seedrow"><audio id="cvSampleAudio" controls preload="metadata" hidden></audio></div>' +
+    '<div class="nr-seedrow"><span class="nr-kv__k">样板文字</span><textarea id="cvSampleText" class="nr-textarea nr-qseed-grow" rows="3" style="display:block;min-width:220px;resize:vertical" placeholder="填写所选样板音频里实际说的原话（要和录音一致，最多 ' + d.text_max_chars + ' 字）；切换上面样板时会自动带出这条样板已保存的文字"></textarea></div>' +
+    '<div class="nr-seedrow nr-seedrow--end"><span id="cvSampleTextCount" class="nr-seedcounter">0 字</span></div>' +
+    '<div class="nr-seedrow"><span class="nr-kv__k">候选数量</span><input id="cvCount" class="nr-input" type="number" min="' + d.count_min + '" max="' + d.count_max + '" step="1" style="width:96px" data-change="cv-count" aria-label="候选数量"><span class="nr-hint">自己填想抽几个（' + d.count_min + '~' + d.count_max + '），1 个也行、10 个、15 个、100 个都行；每个单独合成一次</span></div>' +
+    '<div class="nr-seedrow"><span class="nr-kv__k">起始候选号</span><input id="cvStartVoice" class="nr-input" type="number" min="' + d.voice_id_min + '" max="' + d.voice_id_max + '" step="1" style="width:120px" data-change="cv-start-voice" aria-label="起始候选号"><span class="nr-hint">默认留空随机抽取；填写后仅固定第一个候选，其余仍随机</span></div>' +
+    cvTextSeedRowHtml(false) +
+    cvRetestGroupHtml() +
+    cvExplainHtml() +
+    '<div class="nr-seedrow"><button id="btnCvStart" class="nr-btn nr-btn--primary nr-btn--sm" data-action="cv-start">' + icon('zap', 12) + '<span>开始随机采样并对比</span></button><button id="btnCvStop" class="nr-btn nr-btn--danger nr-btn--sm" data-action="cv-stop" hidden>' + icon('stop', 11) + '<span>停止</span></button><span id="cvFixedHint" class="nr-hint"></span></div>' +
+    '<div id="cvStatus" class="nr-mt6"></div>' +
+    '<div id="cvErr" class="nr-inlineerr" role="alert" hidden></div>' +
+    '<div id="cvSampleInfo" class="nr-seedgroup__hint"></div>' +
+    '<div id="cvResults" class="nr-qseedresults nr-mt6"></div>' +
+    cvRetestBlockHtml() +
+    '<div class="nr-seedgroup__hint">每个候选都以 save_speaker=0 试听，不往 speaker 目录写文件（不会把 24 个预置音色列表灌满候选）；音频保存在 work\\&lt;书号&gt;\\chatvoice\\jobs\\&lt;任务号&gt;\\cv_&lt;候选号&gt;_s&lt;文本种子&gt;.wav。只有你点“设为本书音色”才会把该候选号的说话人向量保存为 speaker\\&lt;候选号&gt;.csv 并切换本书朗读音色（已合成章节会作废）。</div>' +
+    '</div>';
+}
+function cvWorkspaceHtml() {
+  const d = cvDefaults();
+  return '<aside class="nr-cs-side" aria-label="随机音色探索设置">' +
+    '<div class="nr-cs-side__scroll">' +
+      '<div class="nr-seedgroup"><div class="nr-seedgroup__title">' + icon('waveform', 13) + '① 样板与候选（随机抽新说话人向量，不克隆样板）</div>' +
+        '<div class="nr-seedrow"><span class="nr-kv__k">样板音频</span><select id="cvSample" class="nr-select nr-qseed-grow" data-change="cv-sample" aria-label="选择样板音频"><option value="">正在读取样板列表…</option></select></div>' +
+        '<div id="cvSampleHint" class="nr-seedgroup__hint nr-mt4"></div>' +
+        '<div class="nr-seedrow nr-mt4"><audio id="cvSampleAudio" controls preload="metadata" hidden></audio></div>' +
+        '<div class="nr-seedrow nr-seedrow--top"><span class="nr-kv__k">样板文字</span><textarea id="cvSampleText" class="nr-textarea nr-qseed-grow" rows="3" style="display:block;min-width:0;resize:vertical" placeholder="填写所选样板音频里实际说的原话（要和录音一致，最多 ' + d.text_max_chars + ' 字）；切换样板会自动带出已保存文字"></textarea></div>' +
+        '<div class="nr-seedrow nr-seedrow--end"><span id="cvSampleTextCount" class="nr-seedcounter">0 字</span></div>' +
+        '<div class="nr-seedrow"><span class="nr-kv__k">候选数量</span><input id="cvCount" class="nr-input" type="number" min="' + d.count_min + '" max="' + d.count_max + '" step="1" style="width:90px" data-change="cv-count" aria-label="候选数量"><span class="nr-hint">1~' + d.count_max + ' 自己填</span></div>' +
+        '<div class="nr-seedrow"><span class="nr-kv__k">起始候选号</span><input id="cvStartVoice" class="nr-input" type="number" min="' + d.voice_id_min + '" max="' + d.voice_id_max + '" step="1" style="width:110px" data-change="cv-start-voice" aria-label="起始候选号"><span class="nr-hint">留空随机；填写后仅固定第一个</span></div>' +
+        cvTextSeedRowHtml(true) +
+      '</div>' +
+      '<div class="nr-seedgroup"><div class="nr-seedgroup__title">' + icon('sliders', 13) + '② ChatTTS 参数（26 项可自由调整）</div>' +
+        '<div id="cvParamEditor" class="nr-clparams"></div>' +
+        '<div class="nr-clparams-actions">' +
+          '<button class="nr-btn nr-btn--secondary nr-btn--sm" type="button" data-action="cl-reset" data-prefix="cv">' + icon('refresh', 11) + '<span>读回正式配置值</span></button>' +
+          '<button class="nr-btn nr-btn--secondary nr-btn--sm" type="button" data-action="cl-save-formal" data-prefix="cv">' + icon('check', 11) + '<span>保存为正式合成配置</span></button>' +
+        '</div>' +
+      '</div>' +
+      cvRetestGroupHtml() +
+      '<div class="nr-seedgroup"><div class="nr-seedgroup__title">' + icon('file-text', 13) + '④ 功能与参数说明</div>' +
+        cvExplainHtml() +
+        '<div class="nr-seedgroup__hint">每个候选以 save_speaker=0 试听，不往 speaker 目录写文件；音频保存在 work\\&lt;书号&gt;\\chatvoice\\jobs\\&lt;任务号&gt;\\cv_&lt;候选号&gt;_s&lt;文本种子&gt;.wav。只有点「设为本书音色」才会把该候选号保存为 speaker\\&lt;候选号&gt;.csv 并切换本书朗读音色（已合成章节会作废）。</div>' +
+      '</div>' +
+    '</div>' +
+    '<div class="nr-cs-side__foot">' +
+      '<div class="nr-cs-side__acts"><button id="btnCvStart" class="nr-btn nr-btn--primary nr-btn--sm" data-action="cv-start">' + icon('zap', 12) + '<span>开始随机采样并对比</span></button><button id="btnCvStop" class="nr-btn nr-btn--danger nr-btn--sm" data-action="cv-stop" hidden>' + icon('stop', 11) + '<span>停止</span></button></div>' +
+      '<div id="cvFixedHint" class="nr-seedgroup__hint"></div>' +
+      '<div id="cvErr" class="nr-inlineerr" role="alert" hidden></div>' +
+    '</div>' +
+  '</aside>' +
+  '<section class="nr-cs-main" aria-label="随机音色探索候选结果">' +
+    '<div class="nr-cs-main__head">' +
+      '<div class="nr-cs-main__headrow"><span class="nr-panel__title">候选排名</span><span id="cvResultCount" class="nr-tag">0 条</span><span class="nr-spacer"></span><span class="nr-hint">按总分从高到低</span></div>' +
+      '<div id="cvStatus"></div>' +
+      '<div id="cvSampleInfo" class="nr-seedgroup__hint"></div>' +
+    '</div>' +
+    '<div class="nr-cs-scroll">' +
+      '<div id="cvResults" class="nr-cs-results"></div>' +
+      cvRetestBlockHtml() +
+    '</div>' +
+  '</section>';
+}
+function cvProgressHtml() {
+  const c = S.cv, job = c.job;
+  if (c.loading) return '<span class="nr-seedstatus is-loading"><span class="nr-led nr-led--warn nr-led--pulse nr-led--sm"></span><span>正在读取样板列表与本书音色…</span></span>';
+  if (!job || !job.job_id) return '<span class="nr-seedstatus"><span class="nr-led nr-led--off nr-led--sm"></span><span>准备就绪：选好样板音频、核对样板文字、填好候选数量后开始</span></span>';
+  const running = job.status === 'running';
+  const cls = running ? 'is-loading' : (job.status === 'done' ? 'is-ok' : (job.status === 'cancelled' ? '' : 'is-err'));
+  const led = running ? 'warn' : (job.status === 'done' ? 'ok' : (job.status === 'cancelled' ? 'off' : 'err'));
+  const pct = job.total ? Math.round((job.done || 0) * 100 / job.total) : 0;
+  return '<div class="nr-qseed-prog"><div class="nr-qseed-prog__row"><span class="nr-seedstatus ' + cls + '" role="status" aria-live="polite"><span class="nr-led nr-led--' + led + (running ? ' nr-led--pulse' : '') + ' nr-led--sm"></span><span>' + esc(job.message || (running ? '随机音色探索中…' : '')) + '</span></span><span class="nr-qseed-prog__num">' + (job.done || 0) + '/' + (job.total || 0) + '</span></div>' +
+    '<div class="nr-qseed-prog__bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + pct + '"><i style="width:' + pct + '%"></i></div></div>';
+}
+function cvResultsSig(job) {
+  if (!job || !job.job_id) return 'none';
+  const items = job.items || [];
+  return [job.job_id, job.status, 'bv:' + (S.cv.bookVoice || ''), 'sv:' + (S.cv.saving || '')].concat(
+    items.map(function (it) {
+      return [it.voice_id, it.text_seed == null ? '-' : it.text_seed, it.error ? 'e' : '', it.score == null ? '-' : it.score, it.rank == null ? '-' : it.rank, it.url || ''].join(':');
+    })
+  ).join('|');
+}
+function cvScoreClass(s) {
+  s = Number(s) || 0;
+  return s >= 80 ? 'is-great' : (s >= 65 ? 'is-good' : (s >= 50 ? 'is-mid' : 'is-low'));
+}
+function cvResultsHtml() {
+  const c = S.cv, job = c.job;
+  if (!job || !job.job_id) return '<div class="nr-empty nr-empty--small"><div class="nr-empty__desc">结果会显示在这里：按总分从高到低排名，每条可试听、可看分项分；只有点“设为本书音色”才会改本书朗读音色</div></div>';
+  if (job.status === 'error') return '<div class="nr-inlineerr" role="alert">' + icon('alert-circle', 13) + '<span>' + esc(job.error || job.message || '上一批随机音色探索失败') + '</span></div>';
+  if (job.status === 'cancelled') return '<div class="nr-hint">上一批随机音色探索已停止，结果未完成；已出来的候选仍列在下方，可继续试听或重新开始。</div>' + cvItemsHtml(job);
+  return cvItemsHtml(job);
+}
+function cvItemsHtml(job) {
+  const c = S.cv;
+  const anyRunning = !!((job && job.status === 'running') || (c.retestJob && c.retestJob.status === 'running') || c.starting || c.retestStarting);
+  const busy = anyRunning || !!c.saving;
+  const items = (job.items || []).slice();
+  if (!items.length) return job.status === 'running' ? '<div class="nr-hint">正在等待第一条候选结果（先分析样板、再启动 ChatTTS，第一条可能要等几十秒）…</div>' : '<div class="nr-hint">没有返回试听音频</div>';
+  const sample = job.sample || {};
+  const rows = [];
+  items.forEach(function (it, idx) {
+    if (it.error != null || !it.url) {
+      rows.push('<div class="nr-qseedres is-error"><div class="nr-qseedres__head"><span class="nr-qseedres__seed">候选号 ' + esc(String(it.voice_id)) + (it.text_seed != null ? ' · 文本种子 ' + esc(String(it.text_seed)) : '') + '</span><span class="nr-tag nr-tag--err">合成失败</span></div><div class="nr-qseedres__err">' + esc(it.error || '（未返回音频）') + '</div></div>');
+      return;
+    }
+    const sc = it.scores || {};
+    const rank = it.rank != null ? it.rank : (idx + 1);
+    const curBook = String(c.bookVoice || '') === ('ChatTTS:' + it.voice_id) || String((S.book && S.book.voice) || '') === ('ChatTTS:' + it.voice_id);
+    const saving = c.saving === it.voice_id;
+    let badges = '';
+    if (curBook) badges += '<span class="nr-tag nr-tag--seed">当前本书音色</span>';
+    (it.warnings || []).forEach(function (w) { badges += '<span class="nr-cv-warn">' + esc(w) + '</span>'; });
+    const metas = [];
+    metas.push('文本种子 ' + (it.text_seed != null ? esc(String(it.text_seed)) : '—'));
+    metas.push('基频 ' + (it.f0 != null ? esc(String(it.f0)) + ' Hz' + (it.f0_diff_st != null ? '（与样板差 ' + esc(String(it.f0_diff_st)) + ' 半音）' : '') : '未测到'));
+    metas.push('语速 ' + (it.rate != null ? esc(String(it.rate)) + ' 字/秒' : '—'));
+    metas.push('时长 ' + (it.duration_s != null ? esc(String(it.duration_s)) + ' 秒' : '—') + (sample.duration_s != null ? '（样板 ' + esc(String(sample.duration_s)) + ' 秒）' : ''));
+    if (it.pauses && it.pauses.ratio != null) metas.push('停顿占比 ' + esc(String(Math.round(Number(it.pauses.ratio) * 100))) + '%');
+    if (it.elapsed_s != null) metas.push('合成耗时 ' + esc(String(it.elapsed_s)) + ' 秒');
+    const parts = [];
+    if (sc.feature_score != null) parts.push('特征联合 ' + esc(String(sc.feature_score)));
+    if (sc.pitch_score != null) parts.push('音高 ' + esc(String(sc.pitch_score)));
+    if (sc.timbre_score != null) parts.push('音色 ' + esc(String(sc.timbre_score)));
+    if (sc.rhythm_score != null) parts.push('节奏 ' + esc(String(sc.rhythm_score)));
+    if (sc.contour_score != null) parts.push('音高轮廓 ' + esc(String(sc.contour_score)));
+    if (sc.waveform_score != null) parts.push('波形 ' + esc(String(sc.waveform_score)) + (sc.wave_local_corr != null ? '（对齐相关 ' + esc(Number(sc.wave_local_corr).toFixed(2)) + '）' : ''));
+    rows.push('<div class="nr-qseedres ' + cvScoreClass(it.score) + '"><div class="nr-qseedres__head">' +
+      '<span class="nr-qseedres__rank" title="按总分排名">' + rank + '</span>' +
+      '<span class="nr-qseedres__score">' + esc(String(it.score)) + '<small>分</small></span>' +
+      '<span class="nr-qseedres__seed">候选号 ' + esc(String(it.voice_id)) + '</span>' + badges +
+      '<span class="nr-spacer"></span>' +
+      '<button class="nr-btn nr-btn--secondary nr-btn--sm" data-action="cv-retest" data-voice="' + esc(String(it.voice_id)) + '"' + (busy ? ' disabled' : '') + ' title="锁定该候选号（同一音色），只换固定文本种子复测">复测文本种子</button>' +
+      '<button class="nr-btn ' + (curBook ? 'nr-btn--secondary' : 'nr-btn--primary') + ' nr-btn--sm" data-action="cv-save-voice" data-voice="' + esc(String(it.voice_id)) + '"' + (curBook || saving || anyRunning ? ' disabled' : '') + '>' +
+      (saving ? '<span class="nr-spin"></span>正在保存…' : (curBook ? '当前本书音色' : '设为本书音色')) + '</button></div>' +
+      '<div class="nr-qseedres__meta">' + metas.join(' · ') + '</div>' +
+      (parts.length ? '<div class="nr-qseedres__meta">分项：' + parts.join(' · ') + '</div>' : '') +
+      '<audio controls preload="none" data-qseed-audio="1" data-src="' + esc(it.url) + '" src="' + esc(it.url) + '"></audio></div>');
+  });
+  return rows.join('');
+}
+function cvRetestProgressHtml() {
+  const c = S.cv, job = c.retestJob;
+  if (!job || !job.job_id) return '<span class="nr-seedstatus"><span class="nr-led nr-led--off nr-led--sm"></span><span>准备就绪：填好复测候选号与固定文本种子后开始</span></span>';
+  const running = job.status === 'running';
+  const cls = running ? 'is-loading' : (job.status === 'done' ? 'is-ok' : (job.status === 'cancelled' ? '' : 'is-err'));
+  const led = running ? 'warn' : (job.status === 'done' ? 'ok' : (job.status === 'cancelled' ? 'off' : 'err'));
+  const pct = job.total ? Math.round((job.done || 0) * 100 / job.total) : 0;
+  return '<div class="nr-qseed-prog"><div class="nr-qseed-prog__row"><span class="nr-seedstatus ' + cls + '" role="status" aria-live="polite"><span class="nr-led nr-led--' + led + (running ? ' nr-led--pulse' : '') + ' nr-led--sm"></span><span>' + esc(job.message || (running ? '固定文本种子复测中…' : '')) + '</span></span><span class="nr-qseed-prog__num">' + (job.done || 0) + '/' + (job.total || 0) + '</span></div>' +
+    '<div class="nr-qseed-prog__bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + pct + '"><i style="width:' + pct + '%"></i></div></div>';
+}
+function cvRetestSig(job) {
+  if (!job || !job.job_id) return 'none';
+  const items = job.items || [];
+  return [job.job_id, job.status].concat(
+    items.map(function (it) {
+      return [it.voice_id, it.text_seed, it.error ? 'e' : '', it.score == null ? '-' : it.score, it.rank == null ? '-' : it.rank, it.url || ''].join(':');
+    })
+  ).join('|');
+}
+function cvStabilityText(job) {
+  const st = (job && job.stability) || null;
+  if (!st || !st.n) return '';
+  const parts = [];
+  let verdict = '';
+  if (st.score) {
+    const sd = Number(st.score.std) || 0;
+    verdict = sd <= 2 ? '总分波动小（较稳定）' : (sd <= 5 ? '总分波动一般' : '总分波动较大（换种子容易变）');
+    parts.push('总分均值 ' + st.score.mean + ' · 标准差 ' + st.score.std + ' · 极差 ' + st.score.range + '（' + st.score.min + '~' + st.score.max + '）');
+  }
+  if (st.f0) parts.push('基频均值 ' + st.f0.mean + ' Hz · 标准差 ' + st.f0.std + ' Hz · 极差 ' + st.f0.range + ' Hz');
+  if (st.duration_s) parts.push('时长均值 ' + st.duration_s.mean + ' 秒 · 标准差 ' + st.duration_s.std + ' 秒');
+  if (st.rate) parts.push('语速均值 ' + st.rate.mean + ' 字/秒 · 标准差 ' + st.rate.std);
+  if (st.pause_ratio) parts.push('停顿占比均值 ' + Math.round(Number(st.pause_ratio.mean) * 100) + '% · 标准差 ' + Math.round(Number(st.pause_ratio.std) * 100) + '%');
+  if (st.feature_score) parts.push('特征联合分标准差 ' + st.feature_score.std);
+  if (st.waveform_score) parts.push('波形分标准差 ' + st.waveform_score.std);
+  return '稳定性（成功 ' + st.n + ' 个种子）：' + (verdict ? verdict + ' · ' : '') + parts.join(' · ')
+    + (st.best_seed != null ? ' · 最高分种子 ' + st.best_seed + '（' + st.best_score + ' 分）' : '')
+    + (st.worst_seed != null ? ' · 最低分种子 ' + st.worst_seed + '（' + st.worst_score + ' 分）' : '');
+}
+function cvRetestItemsHtml(job) {
+  const items = (job.items || []).slice();
+  if (!items.length) return job.status === 'running' ? '<div class="nr-hint">正在等待第一条复测结果（先分析样板、再启动 ChatTTS，第一条可能要等几十秒）…</div>' : '<div class="nr-hint">没有返回试听音频</div>';
+  const rows = [];
+  items.forEach(function (it, idx) {
+    if (it.error != null || !it.url) {
+      rows.push('<div class="nr-qseedres is-error"><div class="nr-qseedres__head"><span class="nr-qseedres__seed">文本种子 ' + esc(String(it.text_seed)) + '</span><span class="nr-tag nr-tag--err">合成失败</span></div><div class="nr-qseedres__err">' + esc(it.error || '（未返回音频）') + '</div></div>');
+      return;
+    }
+    const sc = it.scores || {};
+    const rank = it.rank != null ? it.rank : (idx + 1);
+    let badges = '';
+    (it.warnings || []).forEach(function (w) { badges += '<span class="nr-cv-warn">' + esc(w) + '</span>'; });
+    const metas = [];
+    metas.push('候选号 ' + esc(String(it.voice_id)));
+    metas.push('基频 ' + (it.f0 != null ? esc(String(it.f0)) + ' Hz' + (it.f0_diff_st != null ? '（与样板差 ' + esc(String(it.f0_diff_st)) + ' 半音）' : '') : '未测到'));
+    metas.push('语速 ' + (it.rate != null ? esc(String(it.rate)) + ' 字/秒' : '—'));
+    metas.push('时长 ' + (it.duration_s != null ? esc(String(it.duration_s)) + ' 秒' : '—'));
+    if (it.elapsed_s != null) metas.push('合成耗时 ' + esc(String(it.elapsed_s)) + ' 秒');
+    const parts = [];
+    if (sc.feature_score != null) parts.push('特征联合 ' + esc(String(sc.feature_score)));
+    if (sc.pitch_score != null) parts.push('音高 ' + esc(String(sc.pitch_score)));
+    if (sc.timbre_score != null) parts.push('音色 ' + esc(String(sc.timbre_score)));
+    if (sc.rhythm_score != null) parts.push('节奏 ' + esc(String(sc.rhythm_score)));
+    if (sc.waveform_score != null) parts.push('波形 ' + esc(String(sc.waveform_score)));
+    rows.push('<div class="nr-qseedres ' + cvScoreClass(it.score) + '"><div class="nr-qseedres__head">' +
+      '<span class="nr-qseedres__rank" title="按总分排名">' + rank + '</span>' +
+      '<span class="nr-qseedres__score">' + esc(String(it.score)) + '<small>分</small></span>' +
+      '<span class="nr-qseedres__seed">文本种子 ' + esc(String(it.text_seed)) + '</span>' + badges +
+      '</div>' +
+      '<div class="nr-qseedres__meta">' + metas.join(' · ') + '</div>' +
+      (parts.length ? '<div class="nr-qseedres__meta">分项：' + parts.join(' · ') + '</div>' : '') +
+      '<audio controls preload="none" data-qseed-audio="1" data-src="' + esc(it.url) + '" src="' + esc(it.url) + '"></audio></div>');
+  });
+  return rows.join('');
+}
+function cvRetestResultsHtml() {
+  const job = S.cv.retestJob;
+  if (!job || !job.job_id) return '<div class="nr-empty nr-empty--small"><div class="nr-empty__desc">复测结果会显示在这里：同一候选号（同一音色）换不同固定文本种子，逐条试听 + 自动评分 + 稳定性统计</div></div>';
+  if (job.status === 'error') return '<div class="nr-inlineerr" role="alert">' + icon('alert-circle', 13) + '<span>' + esc(job.error || job.message || '上一批复测失败') + '</span></div>';
+  if (job.status === 'cancelled') return '<div class="nr-hint">上一批复测已停止，结果未完成；已出来的种子仍列在下方，可继续试听或重新开始。</div>' + cvRetestItemsHtml(job);
+  return cvRetestItemsHtml(job);
+}
+function updateChatvoiceDynamic() {
+  const pageEl = $('panelChatseed'); if (!pageEl || !S.cseed.open) return;
+  const c = S.cv;
+  if (!c) return;
+  const d = cvDefaults();
+  const job = c.job;
+  const retestJob = c.retestJob;
+  const running = !!(job && job.status === 'running');
+  const retestRunning = !!(retestJob && retestJob.status === 'running');
+  const busy = !!(c.starting || c.retestStarting || running || retestRunning);
+  const sel = $('cvSample');
+  if (sel) {
+    const sig = (c.samples || []).map(function (x) { return x.name + '|' + (x.ref_text || '').length; }).join('§');
+    if (sel.dataset.sig !== sig) {
+      sel.dataset.sig = sig;
+      sel.innerHTML = (c.samples || []).length ? c.samples.map(function (x) {
+        return '<option value="' + esc(x.name) + '">' + esc(x.name) + '（' + esc(fmtSize(x.size)) + '）' + (x.ref_text ? ' · 已存样板文字' : ' · 未存样板文字') + '</option>';
+      }).join('') : '<option value="">样本目录里还没有音频文件</option>';
+    }
+    if (sel.value !== (c.sample || '')) sel.value = c.sample || '';
+    sel.disabled = !!(busy || c.loading);
+  }
+  const sh = $('cvSampleHint');
+  if (sh) {
+    if (c.loading) sh.textContent = '正在读取样板列表…';
+    else if (!(c.samples || []).length) sh.textContent = '样本目录里还没有音频文件';
+    else if (!c.sample) sh.textContent = '请选择一条样板音频';
+    else {
+      const it = cvSampleItem();
+      sh.textContent = it ? ('样本目录：' + (c.samplesDir || '样本') + (it.ref_text ? ' · 这条样板已存样板文字' : ' · 这条样板还没存样板文字，请在下方填写')) : '';
+    }
+  }
+  const ra = $('cvSampleAudio');
+  if (ra) {
+    const want = c.sample ? '/api/seed/sample/audio?name=' + encodeURIComponent(c.sample) : '';
+    if (ra.dataset.src !== want) {
+      ra.dataset.src = want;
+      if (want) { ra.src = want; ra.hidden = false; } else { ra.removeAttribute('src'); ra.hidden = true; }
+    }
+    ra.disabled = !want;
+  }
+  const tt = $('cvSampleText');
+  if (tt) {
+    if (document.activeElement !== tt) tt.value = c.sampleText || '';
+    tt.disabled = busy || c.loading;
+  }
+  const cnt = $('cvSampleTextCount');
+  if (cnt) {
+    const n = (c.sampleText || '').length;
+    cnt.textContent = n + ' / ' + d.text_max_chars + ' 字';
+    cnt.className = 'nr-seedcounter' + (n > d.text_max_chars ? ' is-err' : (n >= d.text_max_chars - 10 ? ' is-warn' : ''));
+  }
+  const ci = $('cvCount'); if (ci && document.activeElement !== ci) ci.value = c.count || '';
+  const si = $('cvStartVoice'); if (si && document.activeElement !== si) si.value = c.startVoice || '';
+  const ti = $('cvTextSeed'); if (ti && document.activeElement !== ti) ti.value = c.textSeed || '';
+  const cntInput = $('cvCount'); if (cntInput) cntInput.disabled = busy || c.loading;
+  if (si) si.disabled = busy || c.loading;
+  if (ti) { ti.disabled = busy || c.loading; ti.placeholder = '留空 = 每条随机'; }
+  const btnStart = $('btnCvStart');
+  const hasSample = !!(c.sample && (c.samples || []).some(function (x) { return x.name === c.sample; }));
+  const textOk = !!(String(c.sampleText || '').trim()) && String(c.sampleText || '').trim().length <= d.text_max_chars;
+  const nCount = parseInt(c.count, 10);
+  const countOk = Number.isFinite(nCount) && nCount >= d.count_min && nCount <= d.count_max;
+  if (btnStart) {
+    const canStart = !!(chatSeedAvailable() && hasSample && textOk && countOk && clMeta());
+    btnStart.disabled = !(canStart && !busy && !c.loading);
+    btnStart.title = !chatSeedAvailable() ? '当前不是 ChatTTS 模式' : (!clMeta() ? 'ChatTTS 参数说明尚未加载完成' : (!hasSample ? '请先选择样板音频' : (!textOk ? ('样板文字不能为空，且不超过 ' + d.text_max_chars + ' 字') : (!countOk ? ('候选数量需在 ' + d.count_min + '~' + d.count_max + ' 之间（自己填）') : ''))));
+    btnStart.innerHTML = c.starting ? '<span class="nr-spin"></span><span>正在启动…</span>' : (running ? '<span class="nr-spin"></span><span>随机音色探索中 ' + (job.done || 0) + '/' + (job.total || 0) + '…</span>' : icon('zap', 12) + '<span>开始随机采样并对比</span>');
+  }
+  const btnStop = $('btnCvStop');
+  if (btnStop) {
+    btnStop.hidden = !running;
+    btnStop.disabled = !!c.stopping;
+    btnStop.innerHTML = c.stopping ? '<span class="nr-spin"></span><span>停止中…</span>' : icon('stop', 11) + '<span>停止</span>';
+  }
+  const fh = $('cvFixedHint');
+  if (fh) fh.textContent = '本批表单参数：' + (clParamSummary('cv') || '—') + '（只影响本批候选，不改正式配置；调好可点 ② 里的「保存为正式合成配置」）';
+  const errEl = $('cvErr');
+  if (errEl) {
+    const em = !chatSeedAvailable() ? '当前不是 ChatTTS 模式：请先在「批量制作 → 朗读设置」里切换 TTS 引擎'
+      : (c.error || (job && job.status === 'error' ? (job.error || '随机音色探索失败') : ''));
+    errEl.hidden = !em;
+    errEl.innerHTML = em ? icon('alert-circle', 13) + '<span>' + esc(em) + '</span>' : '';
+  }
+  const stEl = $('cvStatus'); if (stEl) stEl.innerHTML = cvProgressHtml();
+  const infoEl = $('cvSampleInfo');
+  if (infoEl) {
+    const lines = [];
+    if (job && job.params && job.params.sample) {
+      const jp = job.params;
+      const tseeds = Array.isArray(jp.text_seeds) ? jp.text_seeds : [];
+      let seedDesc;
+      if (jp.text_seed_mode === '固定') {
+        const fixedVal = tseeds.length ? tseeds[0] : jp.text_seed;
+        seedDesc = '文本种子 固定 ' + (fixedVal != null ? fixedVal : '—') + '（本批所有候选同值）';
+      } else if (tseeds.length) {
+        seedDesc = '文本种子 每条随机 [' + tseeds.join(', ') + ']';
+      } else {
+        seedDesc = '文本种子 ' + (jp.text_seed != null ? jp.text_seed : (jp.text_seed_mode || '—'));
+      }
+      let s = '上批样板：' + (jp.sample || '—') + '（候选 ' + (jp.count || 0) + ' 个 · 起始候选号 ' + (jp.start_voice || '随机') + ' · ' + seedDesc
+        + ' · 参数 T' + jp.temperature + ' top_p ' + jp.top_p + ' top_k ' + jp.top_k + ' 重复惩罚 ' + (jp.repetition_penalty != null ? jp.repetition_penalty : '—') + ' speed ' + jp.speed + ' skip_refine ' + jp.skip_refine + '）';
+      const sm = job.sample || {};
+      if (sm.duration_s != null) s += ' · 样板实测：时长 ' + sm.duration_s + ' 秒 / 基频 ' + (sm.f0 != null ? sm.f0 + ' Hz' : '未测到') + ' / 语速 ' + (sm.rate != null ? sm.rate + ' 字/秒' : '—');
+      lines.push(s);
+      lines.push('样板文字：' + (jp.sample_text || ''));
+    } else {
+      lines.push('样板取左侧下拉框（来自样本目录，可换），合成文字取左侧「样板文字」，参数取左侧 ② 表单（默认当前正式配置，可临时改）；尚未跑过随机音色探索任务。');
+    }
+    infoEl.textContent = lines.join(' ');
+  }
+  const cvCntEl = $('cvResultCount');
+  if (cvCntEl) cvCntEl.textContent = (job && job.job_id ? ((job.items || []).length + ' 条' + (job.total ? ' / 计划 ' + job.total : '')) : '0 条');
+  clRenderEditor('cvParamEditor', 'cv', c);
+  const resEl = $('cvResults');
+  if (resEl) {
+    const sig = cvResultsSig(job);
+    if (resEl.dataset.sig !== sig) {
+      const playing = cseedCaptureAudio();
+      resEl.dataset.sig = sig;
+      resEl.innerHTML = cvResultsHtml();
+      cseedRestoreAudio(resEl, playing);
+    }
+  }
+  // 固定文本种子复测区
+  const rv = $('cvRetestVoice'); if (rv && document.activeElement !== rv) rv.value = c.retestVoice || '';
+  const rs = $('cvRetestSeeds'); if (rs && document.activeElement !== rs) rs.value = c.retestSeeds || '';
+  const rc = $('cvRetestCount'); if (rc && document.activeElement !== rc) rc.value = c.retestCount || '';
+  if (rv) rv.disabled = busy || c.loading;
+  if (rs) rs.disabled = busy || c.loading;
+  if (rc) rc.disabled = busy || c.loading;
+  const rvRaw = String(c.retestVoice == null ? '' : c.retestVoice).trim();
+  const rvNum = parseInt(rvRaw, 10);
+  const retestVidOk = rvRaw !== '' && Number.isFinite(rvNum) && Number.isInteger(Number(rvRaw)) && rvNum >= d.voice_id_min && rvNum <= d.voice_id_max;
+  const rvh = $('cvRetestVoiceHint');
+  if (rvh) {
+    if (rvRaw === '') rvh.textContent = '';
+    else if (!retestVidOk) rvh.textContent = '候选号需是 ' + d.voice_id_min + '~' + d.voice_id_max + ' 的整数';
+    else {
+      const inLast = ((job && job.items) || []).some(function (x) { return Number(x.voice_id) === rvNum && !x.error; });
+      rvh.textContent = inLast ? '来自上批候选' : '手动填写（未在上批结果中）';
+    }
+  }
+  const btnRStart = $('btnCvRetestStart');
+  if (btnRStart) {
+    const seedsRaw = String(c.retestSeeds || '').trim();
+    let rtCountOk = true;
+    if (!seedsRaw) { const n = parseInt(c.retestCount, 10); rtCountOk = Number.isFinite(n) && n >= d.retest_count_min && n <= d.retest_count_max; }
+    const canR = !!(chatSeedAvailable() && hasSample && textOk && retestVidOk && rtCountOk && clMeta());
+    btnRStart.disabled = !(canR && !busy && !c.loading);
+    btnRStart.title = !chatSeedAvailable() ? '当前不是 ChatTTS 模式' : (!clMeta() ? 'ChatTTS 参数说明尚未加载完成' : (!hasSample ? '请先选择样板音频' : (!textOk ? ('样板文字不能为空，且不超过 ' + d.text_max_chars + ' 字') : (!retestVidOk ? '请填写复测候选号（或点右侧候选卡片的「复测文本种子」）' : (!rtCountOk ? ('随机文本种子数量需在 ' + d.retest_count_min + '~' + d.retest_count_max + ' 之间') : '')))));
+    btnRStart.innerHTML = c.retestStarting ? '<span class="nr-spin"></span><span>正在启动…</span>' : (retestRunning ? '<span class="nr-spin"></span><span>复测中 ' + (retestJob.done || 0) + '/' + (retestJob.total || 0) + '…</span>' : icon('zap', 12) + '<span>开始固定文本种子复测</span>');
+  }
+  const btnRStop = $('btnCvRetestStop');
+  if (btnRStop) {
+    btnRStop.hidden = !retestRunning;
+    btnRStop.disabled = !!c.retestStopping;
+    btnRStop.innerHTML = c.retestStopping ? '<span class="nr-spin"></span><span>停止中…</span>' : icon('stop', 11) + '<span>停止</span>';
+  }
+  const rErrEl = $('cvRetestErr');
+  if (rErrEl) {
+    const em = !chatSeedAvailable() ? '当前不是 ChatTTS 模式：请先在「批量制作 → 朗读设置」里切换 TTS 引擎'
+      : (c.retestError || (retestJob && retestJob.status === 'error' ? (retestJob.error || '固定文本种子复测失败') : ''));
+    rErrEl.hidden = !em;
+    rErrEl.innerHTML = em ? icon('alert-circle', 13) + '<span>' + esc(em) + '</span>' : '';
+  }
+  const rStatEl = $('cvRetestStatus'); if (rStatEl) rStatEl.innerHTML = cvRetestProgressHtml();
+  const rSumEl = $('cvRetestSummary');
+  if (rSumEl) {
+    const j = retestJob;
+    if (j && j.job_id && j.params && j.params.voice_id != null) {
+      const jp = j.params;
+      const st = cvStabilityText(j);
+      const head = '上批复测：候选 ' + jp.voice_id + ' · 文本种子（' + (jp.text_seed_mode || '—') + '）' + ((jp.text_seeds || []).join(', ') || '—')
+        + ' · 参数 T' + jp.temperature + ' top_p ' + jp.top_p + ' top_k ' + jp.top_k + ' speed ' + jp.speed + ' skip_refine ' + jp.skip_refine
+        + (jp.voice_id_taken ? ' · 候选已落盘为 speaker 音色（同号同向量）' : ' · 候选为随机采样（未落盘，同号可复现）');
+      rSumEl.textContent = head + (st ? ' ｜ ' + st : '');
+    } else {
+      rSumEl.textContent = '复测锁定同一候选号（同一音色），只换文本种子；固定种子填在左侧「固定文本种子」，留空则按「随机数量」随机抽；音频存 work\\<书号>\\chatvoice\\jobs\\<任务号>\\cv_<候选号>_s<文本种子>.wav。';
+    }
+  }
+  const rTagEl = $('cvRetestCountTag');
+  if (rTagEl) rTagEl.textContent = (retestJob && retestJob.job_id ? ((retestJob.items || []).length + ' 条' + (retestJob.total ? ' / 计划 ' + retestJob.total : '')) : '0 条');
+  const rResEl = $('cvRetestResults');
+  if (rResEl) {
+    const sig = cvRetestSig(retestJob);
+    if (rResEl.dataset.sig !== sig) {
+      const playing = cseedCaptureAudio();
+      rResEl.dataset.sig = sig;
+      rResEl.innerHTML = cvRetestResultsHtml();
+      cseedRestoreAudio(rResEl, playing);
+    }
+  }
+}
+async function loadChatvoiceState() {
+  const c = S.cv, bid = S.bid;
+  if (!c || !bid) return;
+  const my = ++c.token;
+  c.loading = true; c.loadError = ''; c.error = '';
+  updateChatvoiceDynamic();
+  try {
+    const r = await api('/api/book/' + encodeURIComponent(bid) + '/chatvoice');
+    if (my !== c.token || !S.cseed.open || S.bid !== bid) return;
+    c.loading = false;
+    c.defaults = r.defaults || c.defaults;
+    c.config = r.config || null;
+    if (r.config && r.config.params) {
+      c.configParams = r.config.params;
+      if (!c.paramForm && clMeta()) clInitForm('cv', c, r.config.params);
+    }
+    c.samples = r.samples || [];
+    c.samplesDir = r.samples_dir || '';
+    c.bookVoice = r.book_voice || '';
+    const d = cvDefaults();
+    if (!c.count) c.count = String(d.count_default);
+    if (!c.startVoice) c.startVoice = '';
+    if (c.textSeed == null) c.textSeed = '';
+    if (!c.retestCount) c.retestCount = String(d.retest_count_default);
+    if (c.retestVoice == null) c.retestVoice = '';
+    if (c.retestSeeds == null) c.retestSeeds = '';
+    c.job = r.job && r.job.job_id ? r.job : null;
+    c.retestJob = r.retest_job && r.retest_job.job_id ? r.retest_job : null;
+    const names = c.samples.map(function (x) { return x.name; });
+    if (c.job && c.job.params && c.job.params.sample && names.indexOf(c.job.params.sample) >= 0) {
+      c.sample = c.job.params.sample;
+      if (c.job.params.sample_text && !c.sampleTextDirty) c.sampleText = c.job.params.sample_text;
+    } else if (!c.sample || names.indexOf(c.sample) < 0) {
+      const withText = c.samples.find(function (x) { return x.ref_text; });
+      c.sample = (withText && withText.name) || names[0] || '';
+      c.sampleText = withText ? (withText.ref_text || '') : '';
+      c.sampleTextDirty = false;
+    } else if (!c.sampleTextDirty) {
+      const it = cvSampleItem();
+      if (it && it.ref_text) c.sampleText = it.ref_text;
+    }
+    if ((c.job && c.job.status === 'running') || (c.retestJob && c.retestJob.status === 'running')) startCvPoll();
+    updateChatvoiceDynamic();
+  } catch (e) {
+    if (my !== c.token) return;
+    c.loading = false; c.loadError = e.message || String(e);
+    updateChatvoiceDynamic();
+  }
+}
+function onCvSampleChange(name) {
+  const c = S.cv, d = cvDefaults();
+  if (c.starting || (c.job && c.job.status === 'running')) return;
+  c.sample = name || '';
+  c.sampleTextDirty = false;
+  c.error = '';
+  const it = cvSampleItem();
+  c.sampleText = it ? (it.ref_text || '') : '';
+  updateChatvoiceDynamic();
+  void d;
+}
+function stopCvPoll() {
+  const c = S.cv;
+  if (c && c.pollTimer) { clearTimeout(c.pollTimer); c.pollTimer = null; }
+}
+function startCvPoll() {
+  const c = S.cv;
+  stopCvPoll();
+  const runJ = c.job && c.job.status === 'running' ? c.job : null;
+  const runR = c.retestJob && c.retestJob.status === 'running' ? c.retestJob : null;
+  if (!runJ && !runR) return;
+  const bid = S.bid, jid = runJ ? runJ.job_id : '', rid = runR ? runR.job_id : '';
+  const tick = async function () {
+    c.pollTimer = null;
+    if (!S.cseed.open || S.bid !== bid) return;
+    try {
+      const ctl = new AbortController();
+      const tm = setTimeout(function () { ctl.abort(); }, 8000);
+      let r = null;
+      try { r = await api('/api/book/' + encodeURIComponent(bid) + '/chatvoice', { signal: ctl.signal }); }
+      finally { clearTimeout(tm); }
+      if (!S.cseed.open || S.bid !== bid) return;
+      if (r.samples) c.samples = r.samples;
+      if (r.book_voice !== undefined) c.bookVoice = r.book_voice || '';
+      if (jid && c.job && c.job.job_id === jid) {
+        const prev = c.job.status;
+        if (r.job && r.job.job_id === jid) c.job = r.job;
+        if (prev === 'running' && c.job.status !== 'running') {
+          if (c.job.status === 'done') toast('随机音色探索完成：成功 ' + ((c.job.items || []).filter(function (x) { return !x.error && x.url; }).length) + ' 个候选，已按总分排名', 'success');
+          else if (c.job.status === 'cancelled') toast('随机音色探索已停止', 'info');
+          else if (c.job.status === 'error') toast('随机音色探索失败：' + (c.job.error || ''), 'error');
+        }
+      }
+      if (rid && c.retestJob && c.retestJob.job_id === rid) {
+        const prevR = c.retestJob.status;
+        if (r.retest_job && r.retest_job.job_id === rid) c.retestJob = r.retest_job;
+        if (prevR === 'running' && c.retestJob.status !== 'running') {
+          if (c.retestJob.status === 'done') toast('固定文本种子复测完成：成功 ' + ((c.retestJob.items || []).filter(function (x) { return !x.error && x.url; }).length) + ' 个种子，已给出稳定性统计', 'success');
+          else if (c.retestJob.status === 'cancelled') toast('固定文本种子复测已停止', 'info');
+          else if (c.retestJob.status === 'error') toast('固定文本种子复测失败：' + (c.retestJob.error || ''), 'error');
+        }
+      }
+      updateChatvoiceDynamic();
+    } catch (e) { /* 超时或断连：下一轮再取 */ }
+    const still = (c.job && c.job.job_id === jid && c.job.status === 'running')
+      || (c.retestJob && c.retestJob.job_id === rid && c.retestJob.status === 'running');
+    if (S.cseed.open && S.bid === bid && still) c.pollTimer = setTimeout(tick, 1200);
+  };
+  c.pollTimer = setTimeout(tick, 1200);
+}
+async function startCvBatch() {
+  const c = S.cv, bid = S.bid;
+  if (!bid || c.starting || c.retestStarting || (c.job && c.job.status === 'running') || (c.retestJob && c.retestJob.status === 'running')) return;
+  if (!chatSeedAvailable()) { c.error = '当前不是 ChatTTS 模式：请先在“朗读设置”里切换 TTS 引擎'; updateChatvoiceDynamic(); toast(c.error, 'warning'); return; }
+  const d = cvDefaults();
+  if (!c.sample) { c.error = '请先选择样板音频'; updateChatvoiceDynamic(); toast(c.error, 'warning'); return; }
+  const text = String(c.sampleText || '').trim();
+  if (!text) { c.error = '请先在“样板文字”里填写所选样板音频中实际朗读的文字'; updateChatvoiceDynamic(); toast(c.error, 'warning'); const el = $('cvSampleText'); if (el) el.focus(); return; }
+  if (text.length > d.text_max_chars) { c.error = '样板文字需在 ' + d.text_max_chars + ' 字以内（当前 ' + text.length + ' 字）'; updateChatvoiceDynamic(); toast(c.error, 'warning'); return; }
+  const count = parseInt(c.count, 10);
+  if (!Number.isFinite(count) || count < d.count_min || count > d.count_max) { c.error = '候选数量请填写 ' + d.count_min + '~' + d.count_max + ' 之间的整数（自己填，1 个也行）'; updateChatvoiceDynamic(); toast(c.error, 'warning'); const el = $('cvCount'); if (el) el.focus(); return; }
+  const svRaw = String(c.startVoice == null ? '' : c.startVoice).trim();
+  const startVoice = parseInt(svRaw, 10);
+  if (svRaw !== '' && (!Number.isFinite(startVoice) || !Number.isInteger(Number(svRaw)) || startVoice < d.voice_id_min || startVoice > d.voice_id_max)) { c.error = '起始候选号需是 ' + d.voice_id_min + '~' + d.voice_id_max + ' 的整数，或留空随机'; updateChatvoiceDynamic(); toast(c.error, 'warning'); const el = $('cvStartVoice'); if (el) el.focus(); return; }
+  const tsRaw = String(c.textSeed == null ? '' : c.textSeed).trim();
+  const textSeed = tsRaw === '' ? null : parseInt(tsRaw, 10);
+  if (tsRaw !== '' && (!Number.isFinite(textSeed) || !Number.isInteger(Number(tsRaw)) || textSeed < d.text_seed_min || textSeed > d.text_seed_max)) { c.error = '文本种子需是 ' + d.text_seed_min + '~' + d.text_seed_max + ' 的整数，或留空每条随机'; updateChatvoiceDynamic(); toast(c.error, 'warning'); const el = $('cvTextSeed'); if (el) el.focus(); return; }
+  c.starting = true; c.error = '';
+  updateChatvoiceDynamic();
+  let cvParams;
+  try { cvParams = clCollectParams('cv'); } catch (e) { c.starting = false; c.error = e.message; updateChatvoiceDynamic(); toast(e.message, 'error'); return; }
+  try {
+    const r = await api('/api/book/' + encodeURIComponent(bid) + '/chatvoice/start', {
+      method: 'POST',
+      body: { sample: c.sample, sample_text: text, count: count, start_voice: svRaw === '' ? null : startVoice, text_seed: textSeed, params: cvParams }
+    });
+    if (S.bid !== bid || !S.cseed.open) return;
+    c.starting = false;
+    c.job = r.job || null;
+    if (r.samples) c.samples = r.samples;
+    updateChatvoiceDynamic();
+    startCvPoll();
+    const jp = (r.job && r.job.params) || {};
+    const seedText = jp.text_seed_mode === '固定' ? ('固定 ' + jp.text_seed) : '每个候选各自随机';
+    toast('已开始随机音色探索：' + ((r.job && r.job.total) || count) + ' 个随机候选，文本种子' + seedText + '，完成后按总分排名', 'info');
+  } catch (e) {
+    c.starting = false; c.error = e.message;
+    updateChatvoiceDynamic(); toast('开始失败：' + e.message, 'error');
+  }
+}
+function selectCvRetestTarget(vid) {
+  const c = S.cv;
+  c.retestVoice = String(vid); c.retestError = '';
+  updateChatvoiceDynamic();
+  const grp = $('cvRetestGroup'); if (grp && grp.scrollIntoView) { try { grp.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (e) {} }
+  const el = $('cvRetestSeeds'); if (el) { try { el.focus(); } catch (e) {} }
+  toast('已选中候选 ' + vid + ' 作为复测对象（音色固定）：填固定文本种子或留空随机抽，再点「开始固定文本种子复测」', 'info');
+}
+async function startCvRetest() {
+  const c = S.cv, bid = S.bid;
+  if (!bid || c.retestStarting || c.starting || (c.job && c.job.status === 'running') || (c.retestJob && c.retestJob.status === 'running')) return;
+  if (!chatSeedAvailable()) { c.retestError = '当前不是 ChatTTS 模式：请先在“朗读设置”里切换 TTS 引擎'; updateChatvoiceDynamic(); toast(c.retestError, 'warning'); return; }
+  const d = cvDefaults();
+  if (!c.sample) { c.retestError = '请先选择样板音频'; updateChatvoiceDynamic(); toast(c.retestError, 'warning'); return; }
+  const text = String(c.sampleText || '').trim();
+  if (!text) { c.retestError = '请先在“样板文字”里填写所选样板音频中实际朗读的文字'; updateChatvoiceDynamic(); toast(c.retestError, 'warning'); const el = $('cvSampleText'); if (el) el.focus(); return; }
+  if (text.length > d.text_max_chars) { c.retestError = '样板文字需在 ' + d.text_max_chars + ' 字以内（当前 ' + text.length + ' 字）'; updateChatvoiceDynamic(); toast(c.retestError, 'warning'); return; }
+  const rvRaw = String(c.retestVoice == null ? '' : c.retestVoice).trim();
+  const vid = parseInt(rvRaw, 10);
+  if (rvRaw === '' || !Number.isFinite(vid) || !Number.isInteger(Number(rvRaw)) || vid < d.voice_id_min || vid > d.voice_id_max) {
+    c.retestError = '请填写复测候选号（' + d.voice_id_min + '~' + d.voice_id_max + ' 的整数，或点右侧候选卡片的「复测文本种子」自动填入）';
+    updateChatvoiceDynamic(); toast(c.retestError, 'warning'); const el = $('cvRetestVoice'); if (el) el.focus(); return;
+  }
+  const seedsRaw = String(c.retestSeeds == null ? '' : c.retestSeeds).trim();
+  let seedsArr = null;
+  if (seedsRaw !== '') {
+    const parts = seedsRaw.split(/[\s,，;；、]+/).filter(function (x) { return x !== ''; });
+    const out = [], seen = {};
+    for (let i = 0; i < parts.length; i++) {
+      const s = parts[i], n = Number(s);
+      if (!Number.isInteger(n) || n < d.text_seed_min || n > d.text_seed_max) {
+        c.retestError = '固定文本种子里的「' + s + '」不是 ' + d.text_seed_min + '~' + d.text_seed_max + ' 的整数';
+        updateChatvoiceDynamic(); toast(c.retestError, 'warning'); const el = $('cvRetestSeeds'); if (el) el.focus(); return;
+      }
+      if (!seen[n]) { seen[n] = 1; out.push(n); }
+    }
+    if (out.length > d.retest_seed_max) {
+      c.retestError = '固定文本种子一次最多 ' + d.retest_seed_max + ' 个（当前 ' + out.length + ' 个）';
+      updateChatvoiceDynamic(); toast(c.retestError, 'warning'); const el = $('cvRetestSeeds'); if (el) el.focus(); return;
+    }
+    seedsArr = out;
+  }
+  const rcount = parseInt(c.retestCount, 10);
+  if (!seedsArr && (!Number.isFinite(rcount) || rcount < d.retest_count_min || rcount > d.retest_count_max)) {
+    c.retestError = '随机文本种子数量需在 ' + d.retest_count_min + '~' + d.retest_count_max + ' 之间';
+    updateChatvoiceDynamic(); toast(c.retestError, 'warning'); const el = $('cvRetestCount'); if (el) el.focus(); return;
+  }
+  c.retestStarting = true; c.retestError = '';
+  updateChatvoiceDynamic();
+  let cvParams;
+  try { cvParams = clCollectParams('cv'); } catch (e) { c.retestStarting = false; c.retestError = e.message; updateChatvoiceDynamic(); toast(e.message, 'error'); return; }
+  try {
+    const r = await api('/api/book/' + encodeURIComponent(bid) + '/chatvoice/retest/start', {
+      method: 'POST',
+      body: { sample: c.sample, sample_text: text, voice_id: vid, seeds: seedsArr, count: seedsArr ? null : rcount, params: cvParams }
+    });
+    if (S.bid !== bid || !S.cseed.open) return;
+    c.retestStarting = false;
+    c.retestJob = r.job || null;
+    if (r.samples) c.samples = r.samples;
+    updateChatvoiceDynamic();
+    startCvPoll();
+    const jp = (r.job && r.job.params) || {};
+    toast('已开始固定文本种子复测：候选 ' + vid + ' · ' + ((r.job && r.job.total) || 0) + ' 个文本种子（' + (jp.text_seed_mode || '') + '），完成后按总分排名并给出稳定性统计', 'info');
+  } catch (e) {
+    c.retestStarting = false; c.retestError = e.message;
+    updateChatvoiceDynamic(); toast('开始复测失败：' + e.message, 'error');
+  }
+}
+async function stopCvRetest() {
+  const c = S.cv, bid = S.bid;
+  if (!bid || c.retestStopping || !c.retestJob || c.retestJob.status !== 'running') return;
+  c.retestStopping = true; updateChatvoiceDynamic();
+  try {
+    await api('/api/book/' + encodeURIComponent(bid) + '/chatvoice/stop', { method: 'POST', body: {} });
+    toast('已请求停止复测，等当前这条合成结束', 'info');
+  } catch (e) { toast('停止失败：' + e.message, 'error'); }
+  c.retestStopping = false; updateChatvoiceDynamic();
+}
+async function stopCvBatch() {
+  const c = S.cv, bid = S.bid;
+  if (!bid || c.stopping || !c.job || c.job.status !== 'running') return;
+  c.stopping = true; updateChatvoiceDynamic();
+  try {
+    await api('/api/book/' + encodeURIComponent(bid) + '/chatvoice/stop', { method: 'POST', body: {} });
+    toast('已请求停止，等当前这条候选合成结束', 'info');
+  } catch (e) { toast('停止失败：' + e.message, 'error'); }
+  c.stopping = false; updateChatvoiceDynamic();
+}
+async function useCvVoice(vid) {
+  if (!S.bid) return;
+  const c = S.cv, bid = S.bid;
+  const voice = 'ChatTTS:' + vid;
+  if (String(c.bookVoice || '') === voice || String((S.book && S.book.voice) || '') === voice) { toast('当前本书音色已是该候选', 'info'); return; }
+  const synthDone = Number((S.book && S.book.summary && S.book.summary.synth_done) || 0);
+  const lines = [];
+  lines.push('将把候选号 ' + vid + ' 的说话人向量保存到 speaker\\' + vid + '.csv，并把本书朗读音色切换为 ChatTTS:' + vid + '。');
+  lines.push('该候选是按候选号 ' + vid + ' 复现出来的同一组随机声音（同一数字种子，同一个人）。');
+  if (synthDone > 0) lines.push('本书已合成的 ' + synthDone + ' 章音频将全部作废，需要重新合成后生效。');
+  const ok = await confirmDlg({ title: '把候选 ' + vid + ' 设为本书朗读音色？', body: lines.join('\n'), okText: '设为本书音色', danger: synthDone > 0 });
+  if (!ok) return;
+  c.saving = vid; updateChatvoiceDynamic();
+  try {
+    const r = await api('/api/book/' + encodeURIComponent(bid) + '/chatvoice/save-voice', { method: 'POST', body: { voice_id: vid } });
+    toast('已把候选 ' + vid + ' 设为本书朗读音色（' + (r.voice || voice) + '）', 'success');
+    await refreshBook(true);
+    if (S.cseed.open) {
+      await loadChatseedState(++S.cseed.token);
+      await loadChatvoiceState();
+    }
+  } catch (e) {
+    toast('设为本书音色失败：' + e.message, 'error');
+  }
+  c.saving = ''; updateChatvoiceDynamic();
+}
+function cvOnInput(t) {
+  const c = S.cv;
+  if (t.id === 'cvSampleText') { c.sampleText = t.value; c.sampleTextDirty = true; c.error = ''; updateChatvoiceDynamic(); return; }
+  if (t.id === 'cvCount') { c.count = t.value; return; }
+  if (t.id === 'cvStartVoice') { c.startVoice = t.value; return; }
+  if (t.id === 'cvTextSeed') { c.textSeed = t.value; return; }
+  if (t.id === 'cvRetestVoice') { c.retestVoice = t.value; c.retestError = ''; return; }
+  if (t.id === 'cvRetestSeeds') { c.retestSeeds = t.value; c.retestError = ''; return; }
+  if (t.id === 'cvRetestCount') { c.retestCount = t.value; c.retestError = ''; return; }
+}
+
 /* ---------------- 导入书籍 ---------------- */
 function importErrorHtml(prefix) {
   return S.imp.error ? '<div class="nr-inlineerr" role="alert">' + icon('alert-circle', 13) + '<span class="nr-selectable">' + esc(S.imp.error) + '</span></div>' : '';
@@ -6214,20 +7969,24 @@ function refreshVisiblePanel() {
   if (S.tab === 'read') renderBook();
   else if (S.tab === 'chapters') { renderChaptersPanel(); }
   else if (S.tab === 'batch') { renderBatchParams(); renderJob(S.ov && S.ov.job); }
+  else if (S.tab === 'chatseed') { if (!S.cseed.open) openChatseedPage(); else updateChatseedDynamic(); }
   else if (S.tab === 'logs') { loadLog(false); }
 }
 function switchTab(tab, opts) {
+  const prevTab = S.tab;
   tab = sanitizeTab(tab);
   S.tab = tab;
   saveLS(LS_KEYS.tab, tab);
   setTabButtons();
-  const panels = { read: $('panelRead'), chapters: $('panelChapters'), batch: $('panelBatch'), logs: $('panelLogs') };
+  const panels = { read: $('panelRead'), chapters: $('panelChapters'), batch: $('panelBatch'), chatseed: $('panelChatseed'), logs: $('panelLogs') };
   Object.keys(panels).forEach(function (k) { if (panels[k]) panels[k].hidden = k !== tab; });
+  if (prevTab === 'chatseed' && tab !== 'chatseed') pauseCseedAudio();
   applyInspectorUI();
   if (S.book) {
     if (tab === 'read') { renderBook(); }
     else if (tab === 'chapters') { renderChaptersPanel(); renderChapters(); }
     else if (tab === 'batch') { renderBatchParams(); renderJob(S.ov && S.ov.job); }
+    else if (tab === 'chatseed') { openChatseedPage(); }
     else if (tab === 'logs') { loadLog(false); }
   }
   updateJobBar(S.ov && S.ov.job);
@@ -6501,6 +8260,7 @@ async function pollOnce() {
       renderTop();
       // 首次加载或切换引擎后，批量制作页的 TTS 引擎下拉与顶部模型栏保持同一状态
       if (ttsChanged && S.book && S.tab === 'batch') renderBatchParams();
+      if (ttsChanged && S.cseed.open) updateChatseedDynamic();
       const job = ov.job;
       if (job) {
         const st = job.status;
@@ -6631,6 +8391,36 @@ async function handleAction(action, el, ev) {
     }
     case 'scope-all': toggleAll(true); break;
     case 'scope-none': toggleAll(false); break;
+    case 'open-scope-modal': openScopeModal(); break;
+    case 'close-scope-modal': closeScopeModal(); break;
+    case 'scope-goto-chapters': closeScopeModal(); switchTab('chapters'); break;
+    case 'scope-modal-all': toggleAll(true); break;
+    case 'scope-modal-none': toggleAll(false); break;
+    case 'scope-open-book': {
+      const b = el.dataset.bid; closeScopeModal();
+      if (b) { const ok = await openBook(b); if (ok) switchTab('batch'); }
+      break;
+    }
+    case 'scope-other-empty': {
+      const b = el.dataset.bid;
+      if (b) {
+        try { localStorage.setItem('nr_lite_sel_' + b, '[]'); } catch (e) {}
+        if (b === S.bid) { ensureSelForCurrentBook(); S.sel = new Set(); S.selVer += 1; saveSel(); syncScopeUI(); }
+        renderScopeModal();
+        if (S.tab === 'batch') renderBatchParams();
+      }
+      break;
+    }
+    case 'scope-other-all': {
+      const b = el.dataset.bid;
+      if (b) {
+        try { localStorage.removeItem('nr_lite_sel_' + b); } catch (e) {}
+        if (b === S.bid) { ensureSelForCurrentBook(); S.sel = null; S.selVer += 1; saveSel(); syncScopeUI(); }
+        renderScopeModal();
+        if (S.tab === 'batch') renderBatchParams();
+      }
+      break;
+    }
     case 'play-picked': playPicked(); break;
     case 'clear-pick': clearPick(); break;
     case 'play-from': { const idx = Number(el.dataset.idx), li = Number(el.dataset.li); if (Number.isFinite(idx) && Number.isFinite(li)) playFrom(idx, li); break; }
@@ -6661,7 +8451,7 @@ async function handleAction(action, el, ev) {
     case 'seed-use': { const s = Number(el.dataset.seed); if (Number.isFinite(s)) await useSeedFromResult(s); break; }
     case 'seed-direct': await setSeedDirect(); break;
     case 'seed-reset': await resetBookSeed(); break;
-    case 'open-qseed': if (gptSeedAvailable()) await openGseedModal(); else await openQseedModal(); break;
+    case 'open-qseed': if (gptSeedAvailable()) await openGseedModal(); else if (chatSeedAvailable()) await openChatseedModal(); else await openQseedModal(); break;
     case 'close-qseed': closeQseedModal(); break;
     case 'close-gseed': closeGseedModal(); break;
     case 'gseed-save': await saveGseedConfig(); break;
@@ -6670,6 +8460,21 @@ async function handleAction(action, el, ev) {
     case 'gseed-count': { const g = S.gseed, lo = (g.defaults && g.defaults.seed_min) || 10, hi = (g.defaults && g.defaults.seed_max) || 20; let c = parseInt(g.count, 10); if (!(c >= lo)) c = lo; c = clampNum(c + (parseInt(el.dataset.delta, 10) || 0), lo, hi); g.count = String(c); updateGseedDynamic(); break; }
     case 'gseed-use': { const s = Number(el.dataset.seed); if (Number.isFinite(s)) await useSeedFromResult(s); break; }
     case 'gseed-ref-refresh': await refreshGseedSamples(true); break;
+    case 'close-cseed': closeCseedModal(); break;
+    case 'cseed-start': await startCseedBatch(); break;
+    case 'cseed-stop': await stopCseedBatch(); break;
+    case 'cseed-count': { const c = S.cseed, lo = (c.defaults && c.defaults.seed_min) || 10, hi = (c.defaults && c.defaults.seed_max) || 20; let n = parseInt(c.count, 10); if (!(n >= lo)) n = lo; n = clampNum(n + (parseInt(el.dataset.delta, 10) || 0), lo, hi); c.count = String(n); updateChatseedDynamic(); break; }
+    case 'cseed-use': { const s = Number(el.dataset.seed); if (Number.isFinite(s)) await useCseedFromResult(s); break; }
+    case 'cseed-load-test': await loadCseedTestText(true); break;
+    case 'cseed-view': { const v = el.dataset.view === 'voice' ? 'voice' : 'seed'; if (S.cseed.view !== v) { S.cseed.view = v; updateChatseedView(); if (v === 'voice' && S.cseed.open && !(S.cv.samples || []).length) loadChatvoiceState(); if (v === 'voice') updateChatvoiceDynamic(); else updateChatseedDynamic(); } break; }
+    case 'cl-reset': await clResetForm(el.dataset.prefix === 'cv' ? 'cv' : 'cs'); break;
+    case 'cl-save-formal': await clSaveFormal(el.dataset.prefix === 'cv' ? 'cv' : 'cs'); break;
+    case 'cv-start': await startCvBatch(); break;
+    case 'cv-stop': await stopCvBatch(); break;
+    case 'cv-retest': selectCvRetestTarget(btn.dataset.voice); break;
+    case 'cv-retest-start': await startCvRetest(); break;
+    case 'cv-retest-stop': await stopCvRetest(); break;
+    case 'cv-save-voice': { const v = parseInt(el.dataset.voice, 10); if (Number.isFinite(v)) await useCvVoice(v); break; }
     case 'qseed-upload': { const f = $('qseedSampleFile'); if (f) f.click(); break; }
     case 'qseed-load-test': await loadQseedTestText(true); break;
     case 'qseed-count': { const q = S.qseed, lo = q.defaults.seed_min || 10, hi = q.defaults.seed_max || 20; let c = parseInt(q.count, 10); if (!(c >= lo)) c = lo; c = clampNum(c + (parseInt(el.dataset.delta, 10) || 0), lo, hi); q.count = String(c); updateQseedDynamic(); break; }
@@ -6706,6 +8511,7 @@ function handleChange(ev) {
   if (!t.dataset) return;
   const kind = t.dataset.change;
   if (kind === 'toggle-one') { const idx = Number(t.dataset.idx); if (Number.isFinite(idx)) toggleOne(idx, t.checked, ev.shiftKey); }
+  else if (kind === 'scope-row-toggle') { const idx = Number(t.dataset.idx); if (Number.isFinite(idx)) toggleOne(idx, t.checked, false); }
   else if (t.id === 'svcLlmModelSel') { changeLlmModel(t.value); return; }
   else if (t.id === 'ttsEngineSel') { changeTtsEngine(t.value); return; }
   else if (t.id === 'ttsVoiceSel') { changeBookVoice(t.value); return; }
@@ -6754,6 +8560,37 @@ function handleChange(ev) {
     v = clampNum(v, lo, hi);
     g.count = String(v); t.value = String(v); updateGseedDynamic();
   }
+  else if (kind === 'cseed-voice') {
+    const c = S.cseed, v = t.value;
+    const hit = (c.voices || []).find(function (x) { return x.id === v; });
+    if (hit) { c.voice = v; c.voiceLabel = hit.label || ''; c.error = ''; }
+    updateChatseedDynamic();
+  }
+  else if (kind === 'cseed-count') {
+    const c = S.cseed, lo = (c.defaults && c.defaults.seed_min) || 10, hi = (c.defaults && c.defaults.seed_max) || 20;
+    let v = parseInt(t.value, 10);
+    if (!Number.isFinite(v)) v = (c.defaults && c.defaults.seed_default) || 12;
+    v = clampNum(v, lo, hi);
+    c.count = String(v); t.value = String(v); updateChatseedDynamic();
+  }
+  else if (kind === 'cv-sample') { onCvSampleChange(t.value); }
+  else if (kind === 'cv-count') { const c = S.cv; c.count = t.value; updateChatvoiceDynamic(); }
+  else if (kind === 'cv-start-voice') { const c = S.cv; c.startVoice = t.value; updateChatvoiceDynamic(); }
+  else if (kind === 'cv-text-seed') { const c = S.cv; c.textSeed = t.value; updateChatvoiceDynamic(); }
+  else if (kind === 'cv-retest-voice') { const c = S.cv; c.retestVoice = t.value; c.retestError = ''; updateChatvoiceDynamic(); }
+  else if (kind === 'cv-retest-seeds') { const c = S.cv; c.retestSeeds = t.value; c.retestError = ''; updateChatvoiceDynamic(); }
+  else if (kind === 'cv-retest-count') { const c = S.cv; c.retestCount = t.value; c.retestError = ''; updateChatvoiceDynamic(); }
+  else if (kind === 'clparam') { clOnParamInput(t, true); }
+}
+function cseedOnInput(t) {
+  const c = S.cseed;
+  if (t.id === 'cseedTestText') {
+    c.testText = t.value; c.error = '';
+    updateChatseedDynamic();
+    return;
+  }
+  if (t.id === 'cseedSeeds') { c.seedsText = t.value; return; }
+  if (t.id === 'cseedCount') { c.count = t.value; return; }
 }
 function gseedOnInput(t) {
   const g = S.gseed;
@@ -6774,7 +8611,14 @@ function gseedOnInput(t) {
 function handleInput(ev) {
   const t = ev.target;
   if (!t) return;
+  if (t.id === 'scopeFilter') {
+    if (S.scopeModal && S.scopeModal.open) { S.scopeModal.q = t.value; updateScopeModalList(); }
+    return;
+  }
+  if (t.dataset && t.dataset.change === 'clparam' && t.type !== 'checkbox' && t.tagName !== 'SELECT') { clOnParamInput(t, false); return; }
+  if (t.id && (t.id === 'cvSampleText' || t.id === 'cvCount' || t.id === 'cvStartVoice' || t.id === 'cvTextSeed' || t.id === 'cvRetestVoice' || t.id === 'cvRetestSeeds' || t.id === 'cvRetestCount')) { cvOnInput(t); return; }
   if (t.id && t.id.indexOf('gseed') === 0) { gseedOnInput(t); return; }
+  if (t.id && t.id.indexOf('cseed') === 0) { cseedOnInput(t); return; }
   if (t.id === 'playRate') { handlePlaybackRateInput(t); return; }
   if (t.id === 'globalQ' || t.id === 'libQ') {
     toggleClearBtn(t, $(t.id === 'globalQ' ? 'globalQClear' : 'libQClear'));
@@ -6884,9 +8728,14 @@ function handleKeydown(ev) {
     if (S.confirmState) { ev.preventDefault(); resolveConfirm(false); return; }
     if (closePopovers()) { return; }
     if (S.ui.explorerDrawer || S.ui.chapterDrawer) { ev.preventDefault(); closeDrawers(); return; }
+    if (S.scopeModal && S.scopeModal.open) { ev.preventDefault(); closeScopeModal(); return; }
     if (S.edit) { ev.preventDefault(); requestCloseEdit(); return; }
     if (S.qseed.open) { ev.preventDefault(); closeQseedModal(); return; }
     if (S.gseed.open) { ev.preventDefault(); closeGseedModal(); return; }
+    if (S.cseed.open) {
+      const cm = $('chatseedModal');
+      if (cm && S.modalStack.indexOf(cm) >= 0) { ev.preventDefault(); closeCseedModal(); return; }
+    }
     if (S.seed.open) { ev.preventDefault(); closeSeedModal(); return; }
     if (S.imp.open) { ev.preventDefault(); requestCloseImport(); return; }
     if (active && active.id === 'bkSearch') { active.blur(); return; }
@@ -7083,7 +8932,7 @@ async function init() {
   renderExplorerTabs();
   applyExplorerPane();
   setTabButtons();
-  const panels = { read: $('panelRead'), chapters: $('panelChapters'), batch: $('panelBatch'), logs: $('panelLogs') };
+  const panels = { read: $('panelRead'), chapters: $('panelChapters'), batch: $('panelBatch'), chatseed: $('panelChatseed'), logs: $('panelLogs') };
   Object.keys(panels).forEach(function (k) { if (panels[k]) panels[k].hidden = k !== S.tab; });
   applyInspectorUI();
   syncPrefetchUI();

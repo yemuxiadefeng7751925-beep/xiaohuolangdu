@@ -104,6 +104,48 @@ check("硬切-段数最少", len(hard_parts) == 3, str(lens))
 check("硬切-长度均衡且不超限", max(lens) <= 160 and max(lens) - min(lens) <= 1, str(lens))
 progseg.validate_segments(hard_src, hard_parts, allow_short_tail=True)
 
+# 含停顿长句但单个停顿单元超限：该单元内均衡硬切应放行（块2/2231 同类形态）
+mixed = "甲" * 40 + "，" + "乙" * 180 + "，" + "丙" * 40 + "。"
+mixed_parts = progseg.split_long_sentence(mixed, 160, 30)
+check("混排-超限停顿单元硬切结果不超限", all(nlen(x) <= 160 for x in mixed_parts) and nlen("".join(mixed_parts)) == nlen(mixed),
+      str([nlen(x) for x in mixed_parts]))
+progseg.validate_segments(mixed, mixed_parts, allow_short_tail=True)
+check("混排-超限停顿单元内硬切放行", True)
+
+# 4.1 多样文本边缘形态
+many = "，".join(["甲" * 90] * 20) + "。"
+many_segs = progseg.segment_text(many)
+progseg.validate_segments(many, many_segs, allow_short_tail=True)
+check("多样-多停顿单元全部按停顿成段", len(many_segs) == 20 and all(nlen(x) == 91 for x in many_segs),
+      str([nlen(x) for x in many_segs]))
+short_mid = "甲" * 150 + "，" + "乙" * 25 + "，" + "丙" * 150 + "。"
+short_mid_segs = progseg.segment_text(short_mid)
+progseg.validate_segments(short_mid, short_mid_segs, allow_short_tail=False)
+check("多样-停顿切法产生低于下限碎片时整句均衡硬切",
+      all(30 <= nlen(x) <= 160 for x in short_mid_segs) and "".join(short_mid_segs) == short_mid,
+      str([nlen(x) for x in short_mid_segs]))
+quote_atom = "甲" * 85 + "”" + "乙" * 85
+quote_parts = progseg._hard_parts(quote_atom, 160, 30)
+check("多样-硬切优先落在右引号收尾",
+      quote_parts[0].endswith("”") and all(30 <= nlen(x) <= 160 for x in quote_parts),
+      str([nlen(x) for x in quote_parts]))
+lead_punct = "。" + "甲" * 100 + "，" + "乙" * 100 + "。"
+lead_segs = progseg.segment_text(lead_punct)
+progseg.validate_segments(lead_punct, lead_segs, allow_short_tail=True)
+check("多样-句首游离标点不丢弃不超限",
+      "".join(lead_segs) == lead_punct and all(nlen(x) <= 160 for x in lead_segs),
+      str([nlen(x) for x in lead_segs]))
+nl_mid = "甲" * 80 + "\n\t" + "乙" * 80 + "，丙" * 20 + "。"
+nl_segs = progseg.segment_text(nl_mid)
+progseg.validate_segments(nl_mid, nl_segs, allow_short_tail=True)
+check("多样-续行合并后按非空白流定位通过", all(nlen(x) <= 160 for x in nl_segs),
+      str([nlen(x) for x in nl_segs]))
+try:
+    progseg.segment_text("、……\n，")
+    check("多样-纯标点自然段明确报错", False, "未抛错")
+except progseg.SegValidationError:
+    check("多样-纯标点自然段明确报错", True)
+
 # 段落组合不超过上限且不留尾部碎片
 para = "短句一。短句二。短句三。" + "长句内容" * 52 + "。"
 seg2 = progseg.segment_text(para)
@@ -239,6 +281,24 @@ if ch2470_path.exists():
               and annotate.load_script(wd, 2470, gpt=True) is not None
               and annotate.script_ready(wd, 2470, gpt=True, chapter=ch))
         print(f"INFO 第2470章实际重切条数={len(d2470.get('lines', []))}（旧稿317；跨行截断共10处全部续行合并）")
+
+# 9. 第2231章真实重切（从零开始；块2为1909字无句末标点长句，其中178字停顿单元超160必须硬切）
+ch2231_path = ROOT / "work" / "从零开始_-_雷云风暴_-_3423CHS_beaedeba" / "chapters.json"
+if ch2231_path.exists():
+    chs = json.loads(ch2231_path.read_text(encoding="utf-8"))
+    ch = next(x for x in chs if int(x["index"]) == 2231)
+    blocks = annotate.gpt_chapter_blocks(ch)
+    for i, b in enumerate(blocks):
+        segs = progseg.segment_text(b["text"])
+        progseg.validate_segments(b["text"], segs, allow_short_tail=(i == len(blocks) - 1))
+    with tempfile.TemporaryDirectory() as td:
+        wd = Path(td)
+        d2231 = annotate.gen_chapter_gpt(wd, ch)
+        check("2231-超长停顿单元硬切整章端到端通过", d2231.get("mode") == "program_seg"
+              and len(d2231.get("lines", [])) > 0
+              and annotate.script_ready(wd, 2231, gpt=True, chapter=ch),
+              f"lines={len(d2231.get('lines', []))} blocks={d2231.get('blocks')}")
+        print(f"INFO 第2231章实际重切条数={len(d2231.get('lines', []))}（5块；块2=1909字长句）")
 
 print("=" * 40)
 if FAILS:
