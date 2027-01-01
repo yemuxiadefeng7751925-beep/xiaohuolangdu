@@ -1,159 +1,105 @@
-# 项目经验台账使用与维护规则
+# 台账维护规则（v2 四层结构）
 
-本目录是「小说实时朗读（novel_reader_lite）」的跨平台、跨会话经验台账。目标不是替代 README 或源码，而是让换机器、换会话、别人接手时，先看这里就知道：**这类文本/CHM 经历过什么、哪些方案已验证、哪些坑不能重踩、改动与备份在哪里、还有什么没解决。**
+本目录是「小说实时朗读（novel_reader_lite）」跨任务、跨会话的台账。台账只写**结论、判据、根因、控制措施、验证证据与未解决项**，不写作文、不堆实现细节。实现细节看 `docs/技术文档.md` 与源码。
 
-## 1. 目录与唯一事实源
+## 1. 边界（硬规定）
 
-| 文件 | 作用 | 是否手改 |
+- `H:\工具设计通用规则` 是上游规范库，本项目**只读参考，不修改、不新增、不升级、不改写任何内容**。
+- 仅借鉴**工程控制论**的闭环方法（目标→检测→偏差判定→控制动作→回归验证）。
+- 模型推理、语音合成、生成控制、参数实验、项目特例**全部只留在本项目台账**，不进入通用规则，也不移植工具类项目的实现或参数。
+- 当前行为以源码与 `README.md` 为准；三者冲突时先核对代码和实际运行，再改台账。
+
+## 2. 文件清单
+
+| 文件 | 作用 | 维护方式 |
 | --- | --- | --- |
-| `docs/ledger/ledger.json` | **唯一事实源**：状态词表、原则、约束、多格式统一方法论、全部经验条目 | 手动编辑（UTF-8、2 空格缩进、保留中文） |
-| `docs/ledger/LEDGER.md` | 由 `tools/ledger.py render` 生成的人读总览 | **禁止手改**；改完 JSON 后重新生成 |
-| `docs/ledger/README.md` | 本文件：使用与维护规则 | 手动维护 |
-| `tools/ledger.py` | 跨平台 Python 标准库工具：`check` / `render` / `query` / `list` | 手动维护代码 |
+| `docs/ledger/ledger.json` | **唯一事实源**：项目事实、控制链、问题卡片、借鉴说明、方法论、变更记录 | 只改这里（UTF-8、2 空格缩进、保留中文） |
+| `docs/ledger/LEDGER.md` | 人读总览：控制台、项目事实、控制闭环、问题卡片、借鉴说明 | `render` 生成，禁止手改 |
+| `docs/ledger/METHOD.md` | 项目专属方法论（由问题根因与控制证据归纳） | `render` 生成，禁止手改 |
+| `docs/ledger/CHANGELOG.md` | 台账与文档体系变更记录 | `render` 生成，禁止手改 |
+| `docs/ledger/README.md` | 本文件：维护规则 | 手动维护 |
+| `docs/ledger/archive/ledger-v1.json`、`LEDGER-v1.md` | 旧版台账全文归档（证据原文） | 只读，不修改 |
+| `tools/ledger.py` | 校验 / 生成 / 检索 / 控制台 | 手动维护（仅标准库） |
 
-> 当前行为以源码和 `README.md` 为准；台账是经验、决策史与验证证据。三者冲突时先核对源码/实际运行，再修正台账，不能凭台账臆造当前行为。
+项目入口文档：仓库根 `README.md`；详细实现与历史实测：`docs/技术文档.md`。
 
-## 2. 什么时候必须先查台账
+## 3. 四层结构
 
-动手前先执行（把 `<关键词>` 换成书名、格式、目录特征、报错现象、平台关键词）：
+| 层 | JSON 字段 | 写什么 | 不写什么 |
+| --- | --- | --- | --- |
+| ① 项目事实 | `facts` | 硬约束、环境与路径、格式画像 | 过程叙述、未验证猜测 |
+| ② 控制闭环 | `controls` | 8 个阶段、检查点判据、检测方式、偏差控制动作 | 无判据的「要注意」 |
+| ③ 问题证据 | `issues` | 问题、根因、控制、实测证据、失败数据、未解决项 | 长摘要、代码逐行过程、作文式展开 |
+| ④ 通用规则借鉴 | `borrowings` | 只读借鉴的工程控制论方法与应用位置 | 工具类项目的实现/参数/机制；任何写入上游的内容 |
 
-```bash
-python tools/ledger.py query <关键词>
-```
+另有 `methodology`（生成 `METHOD.md`）与 `changes`（生成 `CHANGELOG.md`）。
 
-并打开 `docs/ledger/LEDGER.md` 的 **METHOD-001（小说朗读工程方法论）**。
+## 4. 控制链（工程控制论闭环）
 
-必须查的场景：
+闭环：**目标（给定值）→ 检测 → 偏差判定 → 控制动作 → 回归验证**。
 
-- 放入新的 CHM / EPUB / TXT，或遇到陌生目录结构、乱码、标题全是 `ggz` / `H1-H6` 之类的代码；
-- 改解析器（`app/parsers/*`）、索引/分片/懒加载/搜索/前端目录展示；
-- 处理 `work/<bid>/` 下的重解析、迁移、缓存失效；
-- 换机器、换平台、跨环境运行验证或恢复备份；
-- 想尝试 OCR、旧方案或“看起来能省事”的捷径时——先看条目里的 `rejected` / `paused` / `do_not_redo`。
+| 阶段 | 目标 | 典型检查点 |
+| --- | --- | --- |
+| S1 源书库与输入 | 源文件只读、结构可识别、受保护资产有清单 | 源文件只读、新书格式画像、受保护资产清单 |
+| S2 解析与目录索引 | 还原目录层级与真实标题，按需读取不卡顿 | 目录名、标题恢复、首开耗时、章号稳定 |
+| S3 正文清洗与切段 | 清洗不误删，切段可回取原文且长度合规 | 清洗不删正文、切段回取原文、段长切点、块挡位、空章、旧稿复用 |
+| S4 情绪标注 | 标注粒度完整、配置匹配、情绪稿受保护 | 条粒度、失败回退策略、情绪稿保护、模型配置匹配 |
+| S5 语音合成 | 音色与条件可控、可中断、显存可控、日志可读脱敏 | 引擎版本、条件一致、音色种子、显存、日志、停止响应、缓存键 |
+| S6 成品输出与缓存保护 | 受保护成品不动，输出按书分目录 | 成品不变、缓存键一致、输出命名 |
+| S7 网页交互与播放 | 范围不串书、目录稳定、播放器可用、重启可恢复 | 勾选范围、目录刷新、播放器、结果恢复、实机验收 |
+| S8 运行环境与服务 | 启动环境正确、依赖锁定、日志可控、台账同步 | 启动环境、依赖版本、日志分级、台账同步、跨机验证 |
 
-确认过的结论可直接引用条目 ID（如 `CHM-001`、`CHM-006`、`CHM-007`、`METHOD-001`、`CONSTRAINT-002`），不要重复试验已标记 `rejected` 的方案（例如 `Windows.Media.Ocr` 识别 269 封面已失败）。
+使用：动手前读相关阶段检查点与关联问题；发现偏差时定位到具体阶段与检查点，按「控制动作」处理，再用「检测方式」回归，结果回写卡片。
 
-## 3. 统一解析链路（所有格式共用检查项，不共用单本结论）
+## 5. 问题卡片写法（`issues` 每项）
 
-**METHOD-001** 定义 10 个阶段：
+| 字段 | 内容 | 上限 |
+| --- | --- | --- |
+| `id` | 稳定编号，永不复用：`CHM-00x` / `TTS-00x` / `GPT-00x` / `UI-00x` / `LOG-00x` / `ENV-00x` / `LEDGER-00x`。一卡一事或一条决策；自动截断：检查 `^[A-Z]+-\d{3}$` | — |
+| `title` | 一句话标题 | 32 字 |
+| `type` | 缺陷 / 决策 / 实验 / 迁移 / 核查 | — |
+| `status` | verified / partial / paused / unresolved / rejected / obsolete | — |
+| `stage` | 主控制阶段 `S1`–`S8` | — |
+| `result` | 一句话结论 | 80 字 |
+| `findings` | `[{symptom, cause, control}]`，现象→根因→控制配对 | 现象 100 / 根因 120 / 控制 180 字，最多 8 条 |
+| `evidence` | `[{date, method, result, status}]`，`status` ∈ verified / partial / 未执行 / failed | 方法 100 / 结果 220 字，最多 5 条 |
+| `failures` | 失败数据、否定结论（保留不删） | 每条 140 字 |
+| `do_not_redo` | 禁止重做的动作 | 每条 100 字 |
+| `unresolved` | `[{item, next_step}]` | 各 120 字 |
+| `files` / `backups` / `links` | 项目相对路径（POSIX）；`files`/`links` 必须存在 | — |
+| `tags` | 检索关键词 | 最多 8 个 |
+| `legacy_ref` | `v1:<旧ID>`，一旧条目只能归属一次 | 必填 |
 
-1. 识别与格式画像
-2. 目录层级还原
-3. 章节索引建立
-4. 目录页/封面页/广告页剔除
-5. 标题恢复
-6. 正文读取
-7. 分页渲染
-8. 状态保留与兼容
-9. 验证与回归
-10. 经验沉淀与回写
+写法纪律：
 
-每种格式在方法论里有独立 `format_profiles`：TXT、EPUB、CHM 标准 `.hhc`、CHM 书库模板、CHM 模板化导航（`.hhc` 全 `ggz` + `H1-H6` 代码目录）。**新格式/新 CHM 先做画像，再选规则；各格式保留自身真实结构，禁止把 269 单本规则硬套过去。** 新格式查不到画像时，先做小样本探查，把新的真实结构、坑和验证写回台账，再改代码。
+- 只写实测：结论能追到命令、脚本或网页操作；没跑就写「未执行」并进 `unresolved`。
+- 现象、根因、控制分开写；实现细节放源码或 `docs/技术文档.md`，不塞进卡片。
+- 失败与过时方案保留，标 `rejected` / `paused` / `obsolete` 并写明替代条目。
+- 总篇幅硬预算：`LEDGER.md` ≤ 60000 字，`METHOD.md` ≤ 12000 字，超出即校验失败。
 
-语音生成遵循“生成条件一致”：批量找种子筛选的是整套条件下的音色，正式合成必须沿用同一条件快照，不能只保存种子而替换采样参数；缓存键包含条件签名，条件变化后旧缓存不得复用。
+## 6. 方法论文档（`methodology` → `METHOD.md`）
 
-## 4. 条目结构（`ledger.json` 的 entry 字段）
+- 每条方法：`id`（`M-00x`）、`name`、`when`（适用场景）、`steps`（条目化做法）、`standard`（可判定标准）、`evidence`（问题 ID）。
+- 方法必须从已记录的问题、控制措施与实测证据归纳，不写空泛原则，不写未验证结论。
+- 新增方法前先查已有条目；能并入现有方法就补充步骤与证据，不重复造条目。
 
-新增/修改条目必须包含以下键（`check` 会验证）：
+## 7. 维护流程
 
-```json
-{
-  "id": "CHM-00x",
-  "title": "一句话标题",
-  "kind": "experience | decision | migration | constraint-check | experiment",
-  "status": "verified | partial | paused | unresolved | rejected | obsolete",
-  "scope": ["CHM", "目录解析"],
-  "first_seen": "YYYY-MM-DD",
-  "last_verified": "YYYY-MM-DD",
-  "summary": "这段经历解决什么问题、结果是什么",
-  "verified_facts": ["只能写实际检查/运行得到的事实"],
-  "pitfalls": [
-    {"symptom": "现象", "cause": "原因", "avoid": "下次怎么做"}
-  ],
-  "do_not_redo": ["不要重复的动作/结论"],
-  "attempts": [
-    {"date": "YYYY-MM-DD", "intent": "方案目的", "actual": "实际改动/探查", "outcome": "结果", "verdict": "kept | paused | rejected | partial | reverted"}
-  ],
-  "changed_files": ["仓库相对路径，如 app/parsers/chm.py"],
-  "backups": [
-    {"id": "BAK-YYYYMMDD-TOPIC", "path": ".cache/bak/...", "contents": "备份了什么", "persistence": "local-cache | repo", "note": "跨机能否依赖"}
-  ],
-  "verification": [
-    {"date": "YYYY-MM-DD", "method": "怎么测的（命令/脚本/接口）", "result": "实测结果", "status": "verified | partial | 未执行"}
-  ],
-  "unresolved": [
-    {"item": "未解决项", "impact": "影响", "next_step": "下次先做什么"}
-  ],
-  "tags": ["便于 query 的关键词"],
-  "links": [{"label": "相关文档", "path": "README.md"}]
-}
-```
-
-写法约定：
-
-- **只写实测**：性能、章数、验证结论必须来自实际运行；没跑就写“未执行”，不能编造。
-- **事实与推测分开**：不确定的结论写进 `unresolved` 或注明“推测”，不要写成 `verified_facts`。
-- **不记密钥/个人隐私/大段正文**；不把整本小说内容或大文件复制进台账。
-- **时间统一 ISO 日期** `YYYY-MM-DD`；ID 稳定且永不复用：`CHM-00x` / `EPUB-00x` / `TXT-00x` / `ENV-00x` / `LEDGER-00x`。
-- **状态语义**见 `ledger.json.status_vocab`；过时条目标 `obsolete` 并指向替代条目，不删除历史。
-
-## 5. 维护流程（每次实质改动照做）
-
-1. **先查**：`python tools/ledger.py query <关键词>`；读相关条目和 `METHOD-001`，确认不重复已否决的方案。
-2. **评估保护边界**：查 `CONSTRAINT-001~006`：源书库/CHM 只读；331/雷云等有情绪稿/成品的书禁止改章号或重解析；固定 seed/音色/800 字规则不改；备份与原子替换；逐层/分页体验验收；单本手工映射不是长期方案。
-3. **改前备份**：受影响代码/工作数据备份到 `.cache/bak/<日期>_<主题>/`；文档用临时文件 + 原子替换。记录备份路径、内容、是否跨机可用（`.cache` 一般标 `local-cache`）。
-4. **实施并实测**：至少验证首开、翻层/翻页、读单章、相关格式回归、受保护书未变；性能数字记录环境和日期，不写成跨机承诺。新格式必须用**新样例/fixture**验证，不能只看旧书缓存。
-5. **回写**：
-   - 在 `ledger.json` 对应条目更新 `last_verified`、`verified_facts`、`attempts`（写清意图 vs 实际改动）、`changed_files`、`backups`、`verification`、`unresolved`；
-   - 新坑/新格式新增条目，并在 `methodology.format_profiles` 补该格式画像/禁止套用项；
-   - 若结论改变旧条目状态（如通用自动提取完成），旧条目降级/标 `obsolete` 或说明替代关系，不删历史。
-6. **生成与校验（必须通过）**：
-
-```bash
-python tools/ledger.py render
-python tools/ledger.py check
-```
-
-`check` 会验证：JSON 可解析、必填字段齐全、ID 唯一、状态/日期合法、路径不含盘符/反斜杠、`LEDGER.md` 与 JSON 生成结果一致。`render` 会原子替换 `docs/ledger/LEDGER.md`。
-
-7. **交付说明**：在给用户的说明/README 里写清更新了哪些台账条目和路径；如果只改了 `.cache` 备份，要明确它不跨机器。
-
-## 6. 典型场景操作卡
-
-### 新放入同型 CHM（如又一个 `.hhc` 全 ggz）
-
-- 先查 `CHM-001`、`CHM-002`、`CHM-005`、`CHM-006`、`CHM-007`、`METHOD-001` 的模板化导航画像；标题出现 `>>>`/`HTMLBUILERPART0`/正文首句时先读 `CHM-006`，标题出现整行 `< 二. 筠梦>` 这类尖括号排版被剥空时先读 `CHM-007`。
-- 注意 `CHM-005` 状态是 `paused`：通用自动提取尚未实现，`chm_dir_names.json` 只绑定 269，**不要复制表硬套**。
-- 先做只读结构嗅探（`.hhc` Name 分布、文件夹名、index/bbb/aaa 页面、正文首行），记录新发现；如需实现通用方案，构造新同型 fixture 验证并更新 `CHM-005` 状态与证据。
-
-### 新格式/新平台迁移
-
-- 先查 `METHOD-001` 与 `ENV-001`；按格式画像做小样本验证。
-- 路径只写项目相对路径与 POSIX 斜杠；外部书库用 `<LIBRARY_DIRS>/...` 逻辑位置，执行时按当前机器解析。
-- 重建或重测关键链路（不能只复用旧缓存性能）；在 `verification` 记录新环境结果，并标注原机数值仅作历史参考。
-
-### 失败/被否决的尝试
-
-- 不要删；新增/更新条目，状态 `rejected` 或 `paused`，写清做了什么都失败/暂停、为什么，加入 `do_not_redo` 与 `pitfalls`，避免下次换人重复投入。
-
-### 恢复暂停项（如 CHM-005）
-
-- 先读该条目的 `unresolved` 与 `do_not_redo`；把恢复条件写成可验证的 fixture（新文件、新目录、缓存清空），完成后更新状态为 `verified`/`partial`，并在 `attempts` 记录真实改动与结果。
-
-## 7. 与其他文档/约束的边界
-
-- **不替代**：源 CHM/书库保护、331/雷云成品不动、固定 seed/音色一致性、800 字长条方案、备份/原子替换、不擅自 git push、逐层分页体验——这些是约束（`CONSTRAINT-001~006` + README + 源码），台账只引用和提醒。
-- **与 README 互补**：README 记录当前使用方式与历史实测；台账记录“为什么这样做、踩过什么坑、哪些不能重做、证据与未解决项”。新增 README 记录时，同步在台账留条目/链接。
-- **`.cache` 不是台账**：备份与临时脚本放在 `.cache/bak`、`.cache/tmp` 仅本机有效；跨机器/跨会话必须依赖仓库内 `docs/ledger/`、源码与 README。
+1. **查**：`python tools/ledger.py query <关键词>`、`show <ID>`、`controls`；确认不重踩 `rejected` / `paused` / `do_not_redo`。
+2. **备份**：改代码或工作数据前备份到 `.cache/bak/<日期>_<主题>/`，写入卡片 `backups`；`.cache` 仅本机，不跨机。
+3. **改并实测**：按控制链检查点取证，记录命令与关键数字；离线验证与网页实机验证分开记。
+4. **回写**：改 `ledger.json`——更新 `result`、`findings`、`evidence`、`unresolved`，必要时新增卡片/检查点/方法；状态变化写清原因。
+5. **生成与校验**：`python tools/ledger.py render` → `python tools/ledger.py check`，必须通过。
+6. **变更记录**：结构或体系变化写入 `changes`（生成 `CHANGELOG.md`）；普通卡片修改靠卡片内的日期与证据留痕。
 
 ## 8. 常用命令
 
-```bash
-python tools/ledger.py list
-python tools/ledger.py query CHM
-python tools/ledger.py query 分页
-python tools/ledger.py render
-python tools/ledger.py check
+```powershell
+python tools/ledger.py check          # 校验字段、字数、引用、旧条目归属、生成文件同步与篇幅预算
+python tools/ledger.py render         # 生成 LEDGER.md / METHOD.md / CHANGELOG.md（原子替换）
+python tools/ledger.py list           # 列出 46 张卡片
+python tools/ledger.py show TTS-027   # 查看单卡 JSON
+python tools/ledger.py query 切段     # 关键词检索卡片/事实/控制点
+python tools/ledger.py controls       # 看控制链检查点与关联问题
+python tools/ledger.py status         # 看各阶段状态与未解决项
 ```
-
-工具只用 Python 3 标准库，Windows / Linux / macOS 通用；在项目根目录或任意目录运行都可以（脚本按自身位置定位 `docs/ledger/ledger.json`）。
